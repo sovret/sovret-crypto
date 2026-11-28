@@ -30,14 +30,15 @@ pub mod api {
     use serde::de::DeserializeSeed;
     use serde::{Deserialize, Serialize};
     use sovret_crypto_core::{
-        Argon2idBudget, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, Ed25519VerifyingKey,
-        EnvelopeContext, EnvelopeFlags, EnvelopeKind, MAX_RECIPIENTS, MAX_SHAMIR_SHARES,
-        MAX_SKL_ENTRIES, PrivacyTier, RCENC_FORMAT_VERSION_V1, RCSTR_FORMAT_VERSION_V1,
-        RecipientSpec, RecipientType, RecoveryMasterSecret, SHAMIR_SHARE_VERSION_V1,
-        SKL_ENTRY_VERSION_V1, STAFF_GRANT_VERSION_V1, ShamirShare, SklCheckpoint, SklEntryV1,
-        StrictAccountId, VaultRole, VipInviteFragment, XWING_PUBLIC_KEY_LEN, XWingPublicKey,
-        combine_recovery_shares, decrypt_private_product_password_with_budget,
-        decrypt_private_product_vip_fragment, encrypt, split_recovery_secret, verify_skl_chain,
+        AEAD_TAG_LEN, Argon2idBudget, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN,
+        Ed25519VerifyingKey, EnvelopeContext, EnvelopeFlags, EnvelopeKind, MAX_RECIPIENTS,
+        MAX_SHAMIR_SHARES, MAX_SKL_ENTRIES, MIN_CHUNK_SIZE, PrivacyTier, RCENC_FORMAT_VERSION_V1,
+        RCSTR_FORMAT_VERSION_V1, RcstrDecryptor, RecipientCredential, RecipientSpec, RecipientType,
+        RecoveryMasterSecret, SHAMIR_SHARE_VERSION_V1, SKL_ENTRY_VERSION_V1,
+        STAFF_GRANT_VERSION_V1, ShamirShare, SklCheckpoint, SklEntryV1, StrictAccountId, VaultRole,
+        VipInviteFragment, XWING_PUBLIC_KEY_LEN, XWingPublicKey, combine_recovery_shares,
+        decrypt_private_product_password_with_budget, decrypt_private_product_vip_fragment,
+        encrypt, split_recovery_secret, verify_skl_chain,
     };
     use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -492,6 +493,98 @@ pub mod api {
         encrypt(plaintext, &ctx, EnvelopeFlags::default(), &specs).map_err(|e| e.to_string())
     }
 
+    /// Upper bound on in-browser `RCSTR` plaintext reassembly (`32 MiB`).
+    const MAX_WASM_RCSTR_PLAINTEXT_LEN: usize = 32 * 1024 * 1024;
+    /// Upper bound on raw `RCSTR` stream size accepted before X-Wing decapsulation.
+    const MAX_WASM_RCSTR_STREAM_LEN: usize = MAX_WASM_RCSTR_PLAINTEXT_LEN
+        + (MAX_WASM_RCSTR_PLAINTEXT_LEN / (MIN_CHUNK_SIZE as usize) + 1) * AEAD_TAG_LEN
+        + 16_384;
+
+    fn decrypt_rcstr_with_credential(
+        stream_bytes: &[u8],
+        ctx: &EnvelopeContext,
+        cred: &RecipientCredential<'_>,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        if stream_bytes.len() > MAX_WASM_RCSTR_STREAM_LEN {
+            return Err(String::from("RCSTR stream exceeds 32 MiB browser cap"));
+        }
+        let (mut dec, hdr_len) =
+            RcstrDecryptor::new(stream_bytes, ctx, cred).map_err(|e| e.to_string())?;
+        let body = &stream_bytes[hdr_len..];
+        if body.is_empty() {
+            return Err(String::from("RCSTR stream missing chunks"));
+        }
+        let ct_chunk_len = dec.ciphertext_chunk_len();
+        let pt_chunk_len = ct_chunk_len
+            .checked_sub(AEAD_TAG_LEN)
+            .ok_or_else(|| String::from("invalid RCSTR chunk size"))?;
+        let full_chunks = body.len() / ct_chunk_len;
+        let rem = body.len() % ct_chunk_len;
+        if rem != 0 && rem < AEAD_TAG_LEN {
+            return Err(String::from("RCSTR final chunk shorter than AEAD tag"));
+        }
+        let expected_pt_len = if rem == 0 {
+            full_chunks.checked_mul(pt_chunk_len)
+        } else {
+            full_chunks
+                .checked_mul(pt_chunk_len)
+                .and_then(|v| v.checked_add(rem - AEAD_TAG_LEN))
+        }
+        .ok_or_else(|| String::from("RCSTR plaintext length overflow"))?;
+        if expected_pt_len > MAX_WASM_RCSTR_PLAINTEXT_LEN {
+            return Err(String::from("RCSTR plaintext exceeds 32 MiB browser cap"));
+        }
+
+        let mut out = Zeroizing::new(Vec::with_capacity(expected_pt_len));
+        let mut offset = 0_usize;
+        while offset < body.len() {
+            let remaining = body.len() - offset;
+            let is_final = remaining <= ct_chunk_len;
+            let take = if is_final { remaining } else { ct_chunk_len };
+            let pt_chunk = dec
+                .decrypt_chunk(&body[offset..offset + take], is_final)
+                .map_err(|e| e.to_string())?;
+            out.extend_from_slice(&pt_chunk);
+            offset += take;
+        }
+        if !dec.is_finished() {
+            return Err(String::from(
+                "RCSTR stream missing authenticated final chunk",
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Decrypts an `RCSTR` v1 E2EE digital download or encrypted media file strictly inside WASM
+    /// for a Strict buyer account (`portal.js`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decrypt_rcstr_strict_customer(
+        stream_bytes: &[u8],
+        account_id: &str,
+        tenant_id_hex: &str,
+        file_id_hex: &str,
+        envelope_kind: u8,
+        privacy_tier: u8,
+        schema_version: u16,
+        customer_key_version: u32,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        let tenant_id = decode_hex_exact::<16>(tenant_id_hex, "tenant_id")?;
+        let file_id = decode_hex_exact::<16>(file_id_hex, "file_id")?;
+        let kind = EnvelopeKind::from_u8(envelope_kind).map_err(|e| e.to_string())?;
+        let tier = PrivacyTier::from_u8(privacy_tier).map_err(|e| e.to_string())?;
+        let id = StrictAccountId::parse(account_id).map_err(|e| e.to_string())?;
+        let vault = id.derive_vault(&tenant_id).map_err(|e| e.to_string())?;
+        let ctx = EnvelopeContext {
+            envelope_kind: kind,
+            tenant_id,
+            resource_id: file_id,
+            privacy_tier: tier,
+            schema_version,
+        };
+        let cred = vault.recipient_credential(customer_key_version);
+        decrypt_rcstr_with_credential(stream_bytes, &ctx, &cred)
+    }
+
     /// Decrypts a dual-wrapped Strict customer `RCENC` v1 envelope strictly inside WASM memory.
     #[allow(clippy::too_many_arguments)]
     pub fn decrypt_rcenc_strict_customer(
@@ -782,6 +875,34 @@ pub fn encrypt_rcenc_xwing(
     .map_err(|e| JsValue::from_str(&e))
 }
 
+/// Decrypts an `RCSTR` v1 encrypted digital file stream for a Strict customer inside WASM.
+/// Callers MUST wipe the returned `Uint8Array` via [`wipe_bytes`] / `buf.fill(0)` once saved.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_rcstr_strict_customer(
+    stream_bytes: &[u8],
+    account_id: &str,
+    tenant_id_hex: &str,
+    file_id_hex: &str,
+    envelope_kind: u8,
+    privacy_tier: u8,
+    schema_version: u16,
+    customer_key_version: u32,
+) -> Result<Vec<u8>, JsValue> {
+    api::decrypt_rcstr_strict_customer(
+        stream_bytes,
+        account_id,
+        tenant_id_hex,
+        file_id_hex,
+        envelope_kind,
+        privacy_tier,
+        schema_version,
+        customer_key_version,
+    )
+    .map(unwrap_zeroizing_vec)
+    .map_err(|e| JsValue::from_str(&e))
+}
+
 /// Decrypts a Strict customer `RCENC` envelope and returns plaintext as a wipeable `Uint8Array`.
 /// Callers MUST wipe the returned buffer via [`wipe_bytes`] / `buf.fill(0)` once rendered.
 #[wasm_bindgen]
@@ -928,9 +1049,10 @@ pub fn combine_shamir_shares_to_mnemonic_bytes(
 mod tests {
     use super::api;
     use sovret_crypto_core::{
-        Argon2idParams, Ed25519SigningKey, EnvelopeContext, EnvelopeFlags, EnvelopeKind,
-        MIN_ARGON2_M_COST_KIB, MIN_ARGON2_P_COST, MIN_ARGON2_T_COST, PrivacyTier, SklEntryV1,
-        VaultRole, VipInviteFragment, XWingSecretKey, encrypt_private_product_password,
+        Argon2idParams, DEFAULT_CHUNK_SIZE, Ed25519SigningKey, EnvelopeContext, EnvelopeFlags,
+        EnvelopeKind, MIN_ARGON2_M_COST_KIB, MIN_ARGON2_P_COST, MIN_ARGON2_T_COST, PrivacyTier,
+        RcstrEncryptor, RecipientSpec, RecipientType, SklEntryV1, StrictAccountId, VaultRole,
+        VipInviteFragment, XWingSecretKey, encrypt_private_product_password,
         encrypt_private_product_vip,
     };
 
@@ -1153,6 +1275,181 @@ mod tests {
         let recovered_bytes =
             api::combine_shamir_shares_to_mnemonic_bytes(&tenant_hex, &subset_json)?;
         assert_eq!(recovered_bytes.as_slice(), phrase.as_bytes());
+
+        // 6. RCSTR E2EE digital download decrypt inside WASM for Strict buyer.
+        let file_id = [0x55_u8; 16];
+        let file_hex = hex::encode(file_id);
+        let parsed_strict = StrictAccountId::parse(&account_id).map_err(|e| e.to_string())?;
+        let vault = parsed_strict
+            .derive_vault(&tenant_id)
+            .map_err(|e| e.to_string())?;
+        let file_ctx = EnvelopeContext {
+            envelope_kind: EnvelopeKind::PortalMessage,
+            tenant_id,
+            resource_id: file_id,
+            privacy_tier: PrivacyTier::Strict,
+            schema_version: 1,
+        };
+        let (mut rcstr_enc, mut stream) = RcstrEncryptor::new(
+            &file_ctx,
+            DEFAULT_CHUNK_SIZE,
+            &[RecipientSpec::XWing {
+                recipient_type: RecipientType::XWingCustomerVault,
+                key_id: vault.xwing_public().key_id(),
+                key_version: 1,
+                public_key: vault.xwing_public(),
+            }],
+        )
+        .map_err(|e| e.to_string())?;
+        stream.extend_from_slice(
+            &rcstr_enc
+                .encrypt_chunk(b"e2ee-digital-pdf-payload", true)
+                .map_err(|e| e.to_string())?,
+        );
+        let stream_pt = api::decrypt_rcstr_strict_customer(
+            &stream,
+            &account_id,
+            &tenant_hex,
+            &file_hex,
+            EnvelopeKind::PortalMessage.as_u8(),
+            PrivacyTier::Strict.as_u8(),
+            1,
+            1,
+        )?;
+        assert_eq!(stream_pt.as_slice(), b"e2ee-digital-pdf-payload");
+
+        // 7. M-2 + H-4 regressions:
+        //    a) SKL checkpoint pinning rejects forged seq=0 chain signed by a different identity key.
+        let (attacker_id_sk, _attacker_id_vk) =
+            Ed25519SigningKey::generate().map_err(|e| e.to_string())?;
+        let (_attacker_org_sk, attacker_org_pk) =
+            XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let forged_e0 = SklEntryV1::sign_genesis(
+            tenant_id,
+            VaultRole::OrgMaster,
+            attacker_org_pk,
+            &attacker_id_sk,
+            1_795_400_100,
+        )
+        .map_err(|e| e.to_string())?;
+        let forged_skl_json = serde_json::json!({
+            "entries": [{
+                "tenant_id_hex": tenant_hex,
+                "seq": forged_e0.seq(),
+                "vault_role": forged_e0.vault_role().as_u8(),
+                "key_version": forged_e0.key_version(),
+                "xwing_pk_hex": hex::encode(forged_e0.xwing_pk().to_bytes()),
+                "identity_ed25519_pk_hex": hex::encode(forged_e0.identity_ed25519_pk().to_bytes()),
+                "issued_at_unix": forged_e0.issued_at_unix(),
+                "prev_entry_hash_hex": hex::encode(forged_e0.prev_entry_hash()),
+                "signature_hex": hex::encode(forged_e0.signature()),
+                "rotation_cross_signature_hex": null
+            }]
+        })
+        .to_string();
+        let pinned_cp_json = serde_json::json!({
+            "seq": verified["latest_seq"],
+            "entry_hash_hex": verified["latest_entry_hash_hex"],
+            "identity_ed25519_pk_hex": verified["current_identity_pk_hex"],
+        })
+        .to_string();
+        assert!(api::verify_skl_json(&tenant_hex, &skl_json, Some(&pinned_cp_json)).is_ok());
+        assert!(
+            api::verify_skl_json(&tenant_hex, &forged_skl_json, Some(&pinned_cp_json)).is_err()
+        );
+
+        //    b) Exact-chunk-multiple RCSTR streams (both without and with 0-byte final chunk)
+        //       decrypt cleanly with exact pre-allocated capacity, and >32 MiB streams fail fast.
+        let min_chunk = sovret_crypto_core::MIN_CHUNK_SIZE;
+        let min_chunk_usize = usize::try_from(min_chunk).map_err(|e| e.to_string())?;
+        let exact_block = vec![0xAB_u8; min_chunk_usize];
+
+        // Exact chunk multiple WITHOUT 0-byte final chunk (rem == 0).
+        let (mut enc_exact, mut stream_exact) = RcstrEncryptor::new(
+            &file_ctx,
+            min_chunk,
+            &[RecipientSpec::XWing {
+                recipient_type: RecipientType::XWingCustomerVault,
+                key_id: vault.xwing_public().key_id(),
+                key_version: 1,
+                public_key: vault.xwing_public(),
+            }],
+        )
+        .map_err(|e| e.to_string())?;
+        stream_exact.extend_from_slice(
+            &enc_exact
+                .encrypt_chunk(&exact_block, false)
+                .map_err(|e| e.to_string())?,
+        );
+        stream_exact.extend_from_slice(
+            &enc_exact
+                .encrypt_chunk(&exact_block, true)
+                .map_err(|e| e.to_string())?,
+        );
+        let dec_exact = api::decrypt_rcstr_strict_customer(
+            &stream_exact,
+            &account_id,
+            &tenant_hex,
+            &file_hex,
+            EnvelopeKind::PortalMessage.as_u8(),
+            PrivacyTier::Strict.as_u8(),
+            1,
+            1,
+        )?;
+        assert_eq!(dec_exact.len(), min_chunk_usize * 2);
+        assert_eq!(dec_exact.capacity(), dec_exact.len());
+
+        // Exact chunk multiple WITH 0-byte final chunk (rem == AEAD_TAG_LEN).
+        let (mut enc_zero_tail, mut stream_zero_tail) = RcstrEncryptor::new(
+            &file_ctx,
+            min_chunk,
+            &[RecipientSpec::XWing {
+                recipient_type: RecipientType::XWingCustomerVault,
+                key_id: vault.xwing_public().key_id(),
+                key_version: 1,
+                public_key: vault.xwing_public(),
+            }],
+        )
+        .map_err(|e| e.to_string())?;
+        stream_zero_tail.extend_from_slice(
+            &enc_zero_tail
+                .encrypt_chunk(&exact_block, false)
+                .map_err(|e| e.to_string())?,
+        );
+        stream_zero_tail.extend_from_slice(
+            &enc_zero_tail
+                .encrypt_chunk(b"", true)
+                .map_err(|e| e.to_string())?,
+        );
+        let dec_zero_tail = api::decrypt_rcstr_strict_customer(
+            &stream_zero_tail,
+            &account_id,
+            &tenant_hex,
+            &file_hex,
+            EnvelopeKind::PortalMessage.as_u8(),
+            PrivacyTier::Strict.as_u8(),
+            1,
+            1,
+        )?;
+        assert_eq!(dec_zero_tail.as_slice(), exact_block.as_slice());
+        assert_eq!(dec_zero_tail.capacity(), dec_zero_tail.len());
+
+        // Oversized (>32 MiB) stream rejected before X-Wing decapsulation.
+        let oversized_len = 33 * 1024 * 1024;
+        let oversized_stream = vec![0_u8; oversized_len];
+        let oversized_err = api::decrypt_rcstr_strict_customer(
+            &oversized_stream,
+            &account_id,
+            &tenant_hex,
+            &file_hex,
+            EnvelopeKind::PortalMessage.as_u8(),
+            PrivacyTier::Strict.as_u8(),
+            1,
+            1,
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(oversized_err.contains("32 MiB"));
 
         Ok(())
     }

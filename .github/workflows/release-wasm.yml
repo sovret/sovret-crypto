@@ -11,6 +11,7 @@ permissions: {}
 jobs:
   build-deterministic-wasm:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
@@ -32,8 +33,13 @@ jobs:
       - name: Compute release metadata
         id: meta
         run: |
-          RELEASE_VERSION="${GITHUB_REF_NAME#v}"
-          if ! [[ "${RELEASE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RELEASE_VERSION="${GITHUB_REF_NAME#v}"
+            if ! [[ "${RELEASE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+              echo "ERROR: invalid semver release tag '${GITHUB_REF_NAME}'" >&2
+              exit 1
+            fi
+          else
             RELEASE_VERSION="0.1.0-dev"
           fi
           echo "release_version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
@@ -42,11 +48,15 @@ jobs:
 
       - name: Build digest-pinned deterministic WASM builder image
         id: builder
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+          META_RELEASE_VERSION: ${{ steps.meta.outputs.release_version }}
         run: |
           docker build -f builder/Dockerfile.wasm -t sovret-wasm-builder:release .
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-            IMAGE_REF="ghcr.io/${GITHUB_REPOSITORY,,}/wasm-builder:${{ steps.meta.outputs.release_version }}"
+            printf '%s\n' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_ACTOR}" --password-stdin
+            IMAGE_REF="ghcr.io/${GITHUB_REPOSITORY,,}/wasm-builder:${META_RELEASE_VERSION}"
             docker tag sovret-wasm-builder:release "${IMAGE_REF}"
             docker push "${IMAGE_REF}"
             BUILDER_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE_REF}" | cut -d'@' -f2)"
@@ -61,14 +71,20 @@ jobs:
           cargo vendor --locked vendor > .cargo/config.toml
 
       - name: Run dual-path (/build-a vs /build-b) offline deterministic WASM build
+        env:
+          META_SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+          META_RELEASE_VERSION: ${{ steps.meta.outputs.release_version }}
+          META_GIT_COMMIT: ${{ steps.meta.outputs.git_commit }}
+          META_BUILDER_DIGEST: ${{ steps.builder.outputs.digest }}
         run: |
           mkdir -p dist
-          chmod 0777 dist
+          chmod 0755 dist
+          sudo chown 10001:10001 dist
           docker run --rm --network=none \
-            -e SOURCE_DATE_EPOCH="${{ steps.meta.outputs.source_date_epoch }}" \
-            -e RELEASE_VERSION="${{ steps.meta.outputs.release_version }}" \
-            -e GIT_COMMIT="${{ steps.meta.outputs.git_commit }}" \
-            -e BUILDER_IMAGE_DIGEST="${{ steps.builder.outputs.digest }}" \
+            -e SOURCE_DATE_EPOCH="${META_SOURCE_DATE_EPOCH}" \
+            -e RELEASE_VERSION="${META_RELEASE_VERSION}" \
+            -e GIT_COMMIT="${META_GIT_COMMIT}" \
+            -e BUILDER_IMAGE_DIGEST="${META_BUILDER_DIGEST}" \
             --mount "type=bind,source=${PWD},target=/src,readonly" \
             --mount "type=bind,source=${PWD}/dist,target=/out" \
             sovret-wasm-builder:release
@@ -83,6 +99,7 @@ jobs:
     needs: build-deterministic-wasm
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
@@ -98,6 +115,53 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: "1.97.1"
+
+      - name: Verify downloaded dist artifacts against release-manifest.json before signing
+        run: |
+          set -euo pipefail
+          EXPECTED_VER="${GITHUB_REF_NAME#v}"
+          if ! [[ "${EXPECTED_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "ERROR: invalid semver release tag '${GITHUB_REF_NAME}'" >&2
+            exit 1
+          fi
+          MANIFEST="dist/release-manifest.json"
+          [ -f "${MANIFEST}" ] || { echo "ERROR: missing ${MANIFEST}" >&2; exit 1; }
+          MANIFEST_COMMIT="$(jq -er '.git_commit' "${MANIFEST}")"
+          MANIFEST_VER="$(jq -er '.release_version' "${MANIFEST}")"
+          if [ "${MANIFEST_COMMIT}" != "${GITHUB_SHA}" ]; then
+            echo "ERROR: manifest git_commit (${MANIFEST_COMMIT}) != GITHUB_SHA (${GITHUB_SHA})" >&2
+            exit 1
+          fi
+          if [ "${MANIFEST_VER}" != "${EXPECTED_VER}" ]; then
+            echo "ERROR: manifest release_version (${MANIFEST_VER}) != ${EXPECTED_VER}" >&2
+            exit 1
+          fi
+          EXPECTED_FILES=(
+            "checkout.js"
+            "datastar.js"
+            "portal.js"
+            "sovret_crypto_wasm.js"
+            "sovret_crypto_wasm_bg.wasm"
+            "storefront-live.js"
+          )
+          ARTIFACT_COUNT="$(jq -er '.artifacts | length' "${MANIFEST}")"
+          if [ "${ARTIFACT_COUNT}" -ne "${#EXPECTED_FILES[@]}" ]; then
+            echo "ERROR: unexpected manifest artifact count ${ARTIFACT_COUNT}" >&2
+            exit 1
+          fi
+          for fname in "${EXPECTED_FILES[@]}"; do
+            fpath="dist/${fname}"
+            [ -f "${fpath}" ] || { echo "ERROR: missing ${fpath}" >&2; exit 1; }
+            expected_path="/assets/v${EXPECTED_VER}/${fname}"
+            declared_sha="$(jq -er --arg p "${expected_path}" '.artifacts[] | select(.path == $p) | .sha256' "${MANIFEST}")"
+            declared_size="$(jq -er --arg p "${expected_path}" '.artifacts[] | select(.path == $p) | .size_bytes' "${MANIFEST}")"
+            actual_sha="$(sha256sum "${fpath}" | awk '{print $1}')"
+            actual_size="$(stat -c%s "${fpath}")"
+            if [ "${actual_sha}" != "${declared_sha}" ] || [ "${actual_size}" != "${declared_size}" ]; then
+              echo "ERROR: artifact digest/size mismatch for ${fname}" >&2
+              exit 1
+            fi
+          done
 
       - name: Install pinned Sigstore Cosign v3 (Rekor v2 + RFC 3161 TSA v0.3 bundle)
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
@@ -124,6 +188,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
+            dist/checkout.js \
+            dist/datastar.js \
+            dist/portal.js \
+            dist/storefront-live.js \
             dist/sovret_crypto_wasm.js \
             dist/sovret_crypto_wasm_bg.wasm \
             dist/release-manifest.json \

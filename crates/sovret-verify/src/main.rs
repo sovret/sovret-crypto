@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -11,12 +11,16 @@ use sovret_verify::{
     DEFAULT_GITHUB_OIDC_ISSUER, DEFAULT_SOVRET_SAN_PREFIX, MAX_AUDIT_BODY_LEN,
     MAX_CHECKPOINT_JSON_LEN, MAX_MANIFEST_JSON_LEN, MAX_SKL_JSON_LEN, ReleaseManifestV1,
     SigstorePolicy, SigstoreTrustRoot, ToolchainVersions, VerifyError, audit_live_site,
-    compute_sha256_hex, extract_origin, fetch_bounded, hash_manifest_artifact,
-    parse_checkpoint_json, run_deterministic_rebuild, verify_sigstore_bundle, verify_skl_document,
+    compute_sha256_hex, decrypt_merchant_with_recovery_offline, decrypt_private_password_offline,
+    decrypt_private_vip_offline, decrypt_strict_offline, extract_origin, fetch_bounded,
+    hash_manifest_artifact, parse_checkpoint_json, parse_envelope_kind, parse_privacy_tier,
+    parse_vault_role, run_deterministic_rebuild, verify_sigstore_bundle, verify_skl_document,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_BUNDLE_FILE_LEN: usize = 4 * 1024 * 1024;
 const MAX_TRUST_ROOT_FILE_LEN: usize = 2 * 1024 * 1024;
+const MAX_SECRET_INPUT_LEN: usize = 4096;
 
 #[derive(Parser)]
 #[command(
@@ -41,6 +45,91 @@ enum Commands {
     Rebuild(RebuildArgs),
     /// End-to-end live site audit: Sigstore Rekor v2 manifest + CSP + HTML scripts + WASM + SKL (+ optional --rebuild).
     Site(SiteArgs),
+    /// Offline Strict buyer decryption of an `RCENC` order/message/license or `RCSTR` download (reads Account ID from --secret-file or stdin).
+    DecryptStrict(DecryptStrictArgs),
+    /// Offline merchant decryption of an `RCENC`/`RCSTR` order/archive using a 24-word BIP-39 Recovery Kit + `RCREC` backup (reads phrase from --secret-file or stdin).
+    DecryptRecovery(DecryptRecoveryArgs),
+    /// Offline decryption of a password-protected or `#k=...` VIP `RCENC` private product/blog envelope (reads password/fragment from --secret-file or stdin).
+    DecryptPrivate(DecryptPrivateArgs),
+}
+
+#[derive(clap::Args)]
+struct DecryptStrictArgs {
+    /// Path to encrypted `.rcenc` or `.rcstr` file.
+    #[arg(long)]
+    input: PathBuf,
+    /// Optional path to write raw decrypted bytes (defaults to sanitized UTF-8 stdout).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Optional file containing the 28-char Crockford Strict Account ID (defaults to stdin).
+    #[arg(long)]
+    secret_file: Option<PathBuf>,
+    #[arg(long)]
+    tenant_id: String,
+    #[arg(long)]
+    resource_id: String,
+    #[arg(long, default_value = "order_fulfillment")]
+    kind: String,
+    #[arg(long, default_value = "strict")]
+    privacy_tier: String,
+    #[arg(long, default_value_t = 1)]
+    schema_version: u16,
+    #[arg(long, default_value_t = 1)]
+    customer_key_version: u32,
+}
+
+#[derive(clap::Args)]
+struct DecryptRecoveryArgs {
+    /// Path to the store's `RCREC` v1 recovery backup `.rcenc` file.
+    #[arg(long)]
+    recovery_backup: PathBuf,
+    /// Path to encrypted order/archive `.rcenc` or `.rcstr` file.
+    #[arg(long)]
+    input: PathBuf,
+    /// Optional path to write raw decrypted bytes (defaults to sanitized UTF-8 stdout).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Optional file containing the 24-word BIP-39 recovery mnemonic (defaults to stdin).
+    #[arg(long)]
+    secret_file: Option<PathBuf>,
+    #[arg(long)]
+    tenant_id: String,
+    #[arg(long)]
+    resource_id: String,
+    #[arg(long, default_value_t = 1)]
+    recovery_version: u32,
+    #[arg(long, default_value = "org_master")]
+    vault_role: String,
+    #[arg(long, default_value = "order_fulfillment")]
+    kind: String,
+    #[arg(long, default_value = "strict")]
+    privacy_tier: String,
+    #[arg(long, default_value_t = 1)]
+    schema_version: u16,
+}
+
+#[derive(clap::Args)]
+struct DecryptPrivateArgs {
+    /// Path to encrypted private product/blog `.rcenc` file.
+    #[arg(long)]
+    input: PathBuf,
+    /// Optional path to write raw decrypted bytes (defaults to sanitized UTF-8 stdout).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Optional file containing unlock password or `#k=...` VIP fragment (defaults to stdin).
+    #[arg(long)]
+    secret_file: Option<PathBuf>,
+    #[arg(long)]
+    tenant_id: String,
+    #[arg(long)]
+    resource_id: String,
+    /// Set for VIP `#k=...` decryption; omit for password decryption.
+    #[arg(long)]
+    vip_group_id: Option<String>,
+    #[arg(long, default_value = "enhanced")]
+    privacy_tier: String,
+    #[arg(long, default_value_t = 1)]
+    schema_version: u16,
 }
 
 #[derive(clap::Args)]
@@ -391,6 +480,145 @@ fn cmd_site(args: &SiteArgs) -> Result<(), VerifyError> {
     Ok(())
 }
 
+fn read_secret_zeroizing(secret_file: Option<&Path>) -> Result<Zeroizing<String>, VerifyError> {
+    let mut raw = Zeroizing::new(Vec::new());
+    if let Some(p) = secret_file {
+        let f = File::open(p).map_err(|e| VerifyError::Io(format!("{}: {e}", p.display())))?;
+        f.take((MAX_SECRET_INPUT_LEN as u64).saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| VerifyError::Io(format!("{}: {e}", p.display())))?;
+    } else {
+        io::stdin()
+            .take((MAX_SECRET_INPUT_LEN as u64).saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| VerifyError::Io(format!("reading secret from stdin: {e}")))?;
+    }
+    if raw.len() > MAX_SECRET_INPUT_LEN {
+        return Err(VerifyError::InputTooLarge("secret input"));
+    }
+    let s = String::from_utf8(core::mem::take(&mut *raw)).map_err(|e| {
+        let mut bad = e.into_bytes();
+        bad.zeroize();
+        VerifyError::DecryptionFailed("secret input must be valid UTF-8".to_owned())
+    })?;
+    Ok(Zeroizing::new(s))
+}
+
+fn write_private_file(path: &Path, plaintext: &[u8]) -> Result<(), VerifyError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| VerifyError::Io(format!("writing {}: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| VerifyError::Io(format!("chmod 0600 {}: {e}", path.display())))?;
+    }
+    file.write_all(plaintext)
+        .map_err(|e| VerifyError::Io(format!("writing {}: {e}", path.display())))?;
+    file.sync_all()
+        .map_err(|e| VerifyError::Io(format!("syncing {}: {e}", path.display())))?;
+    Ok(())
+}
+
+fn emit_decrypted_output(plaintext: &[u8], out_path: Option<&Path>) -> Result<(), VerifyError> {
+    if let Some(p) = out_path {
+        write_private_file(p, plaintext)?;
+        println!(
+            "OK: decrypted {} bytes offline to {}",
+            plaintext.len(),
+            sanitize_terminal_str(&p.display().to_string())
+        );
+    } else {
+        let text = core::str::from_utf8(plaintext).map_err(|_| {
+            VerifyError::DecryptionFailed(
+                "decrypted payload is binary; pass --out <FILE> to save safely".to_owned(),
+            )
+        })?;
+        let sanitized = Zeroizing::new(sanitize_terminal_str(text));
+        println!("{}", sanitized.as_str());
+    }
+    Ok(())
+}
+
+fn cmd_decrypt_strict(args: &DecryptStrictArgs) -> Result<(), VerifyError> {
+    let ct = read_file_bounded(&args.input, MAX_AUDIT_BODY_LEN, "encrypted envelope")?;
+    let secret = read_secret_zeroizing(args.secret_file.as_deref())?;
+    let kind = parse_envelope_kind(&args.kind)?;
+    let tier = parse_privacy_tier(&args.privacy_tier)?;
+    let pt = decrypt_strict_offline(
+        &ct,
+        &secret,
+        &args.tenant_id,
+        &args.resource_id,
+        kind,
+        tier,
+        args.schema_version,
+        args.customer_key_version,
+    )?;
+    emit_decrypted_output(&pt, args.out.as_deref())
+}
+
+fn cmd_decrypt_recovery(args: &DecryptRecoveryArgs) -> Result<(), VerifyError> {
+    let backup = read_file_bounded(
+        &args.recovery_backup,
+        MAX_BUNDLE_FILE_LEN,
+        "recovery backup",
+    )?;
+    let ct = read_file_bounded(&args.input, MAX_AUDIT_BODY_LEN, "encrypted envelope")?;
+    let phrase = read_secret_zeroizing(args.secret_file.as_deref())?;
+    let role = parse_vault_role(&args.vault_role)?;
+    let kind = parse_envelope_kind(&args.kind)?;
+    let tier = parse_privacy_tier(&args.privacy_tier)?;
+    let pt = decrypt_merchant_with_recovery_offline(
+        &backup,
+        &phrase,
+        args.recovery_version,
+        role,
+        &ct,
+        &args.tenant_id,
+        &args.resource_id,
+        kind,
+        tier,
+        args.schema_version,
+    )?;
+    emit_decrypted_output(&pt, args.out.as_deref())
+}
+
+fn cmd_decrypt_private(args: &DecryptPrivateArgs) -> Result<(), VerifyError> {
+    let ct = read_file_bounded(&args.input, MAX_AUDIT_BODY_LEN, "encrypted envelope")?;
+    let secret = read_secret_zeroizing(args.secret_file.as_deref())?;
+    let tier = parse_privacy_tier(&args.privacy_tier)?;
+    let pt = if let Some(ref vip_id) = args.vip_group_id {
+        decrypt_private_vip_offline(
+            &ct,
+            vip_id,
+            &secret,
+            &args.tenant_id,
+            &args.resource_id,
+            tier,
+            args.schema_version,
+        )?
+    } else {
+        decrypt_private_password_offline(
+            &ct,
+            secret.trim_end_matches(['\r', '\n']),
+            &args.tenant_id,
+            &args.resource_id,
+            tier,
+            args.schema_version,
+        )?
+    };
+    emit_decrypted_output(&pt, args.out.as_deref())
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -399,6 +627,9 @@ fn main() -> ExitCode {
         Commands::Skl(args) => cmd_skl(&args),
         Commands::Rebuild(args) => cmd_rebuild(&args),
         Commands::Site(args) => cmd_site(&args),
+        Commands::DecryptStrict(args) => cmd_decrypt_strict(&args),
+        Commands::DecryptRecovery(args) => cmd_decrypt_recovery(&args),
+        Commands::DecryptPrivate(args) => cmd_decrypt_private(&args),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -409,5 +640,57 @@ fn main() -> ExitCode {
             );
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{emit_decrypted_output, read_secret_zeroizing};
+    use sovret_verify::VerifyError;
+
+    #[test]
+    fn m3_invalid_utf8_secret_fails_cleanly_and_out_file_uses_mode_0600()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+
+        // 1. Invalid UTF-8 secret fails cleanly without panicking.
+        let bad_secret_path = tmp.path().join("bad-secret.bin");
+        std::fs::write(&bad_secret_path, [0xFF_u8, 0xFE, 0xFD, 0x80])?;
+        let err = read_secret_zeroizing(Some(&bad_secret_path));
+        assert!(matches!(err, Err(VerifyError::DecryptionFailed(_))));
+
+        // Valid UTF-8 secret succeeds.
+        let good_secret_path = tmp.path().join("good-secret.txt");
+        std::fs::write(&good_secret_path, b"strict-secret-line\n")?;
+        let loaded = read_secret_zeroizing(Some(&good_secret_path))?;
+        assert_eq!(loaded.as_str(), "strict-secret-line\n");
+
+        // 2. Binary output without --out is rejected cleanly without cloning into String::from_utf8.
+        assert!(matches!(
+            emit_decrypted_output(&[0xFF_u8, 0x00, 0xFE], None),
+            Err(VerifyError::DecryptionFailed(_))
+        ));
+
+        // 3. --out creates file with 0o600 permissions on Unix (and tightens pre-existing 0o644).
+        let out_file = tmp.path().join("decrypted-order.json");
+        emit_decrypted_output(b"{\"ok\":true}", Some(&out_file))?;
+        assert_eq!(std::fs::read(&out_file)?, b"{\"ok\":true}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&out_file)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected mode 0600 on --out, got {mode:o}");
+
+            // Pre-existing permissive file must also be tightened to 0600 on overwrite.
+            let preexisting = tmp.path().join("preexisting.json");
+            std::fs::write(&preexisting, b"old")?;
+            std::fs::set_permissions(&preexisting, std::fs::Permissions::from_mode(0o644))?;
+            emit_decrypted_output(b"new-secret", Some(&preexisting))?;
+            let tightened = std::fs::metadata(&preexisting)?.permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o600);
+        }
+
+        Ok(())
     }
 }

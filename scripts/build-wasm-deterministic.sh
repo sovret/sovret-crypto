@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deterministic dual-path (/build-a vs /build-b) WASM builder & manifest generator.
-# Fails hard if even 1 bit differs between two independent workspace paths.
+# Deterministic dual-path (/build-a vs /build-b) WASM + Storefront JS builder & manifest generator.
+# Fails hard if even 1 bit differs between two independent workspace paths or if browsing JS exceeds budget.
 
 SRC_DIR="${SRC_DIR:-/src}"
 OUT_DIR="${OUT_DIR:-/out}"
@@ -29,6 +29,22 @@ export LC_ALL=C.UTF-8
 export LANG=C.UTF-8
 export CARGO_INCREMENTAL=0
 
+STOREFRONT_JS_FILES=(
+  "checkout.js"
+  "datastar.js"
+  "portal.js"
+  "storefront-live.js"
+)
+
+ALL_ARTIFACTS=(
+  "checkout.js"
+  "datastar.js"
+  "portal.js"
+  "sovret_crypto_wasm.js"
+  "sovret_crypto_wasm_bg.wasm"
+  "storefront-live.js"
+)
+
 build_in_path() {
   local label="$1"
   local work_root="$2"
@@ -43,6 +59,9 @@ build_in_path() {
   # Copy only source files needed for the workspace (never host target/ or .git/).
   cp "${SRC_DIR}/Cargo.toml" "${SRC_DIR}/Cargo.lock" "${SRC_DIR}/rust-toolchain.toml" "${work_src}/"
   cp -R "${SRC_DIR}/crates" "${work_src}/crates"
+  if [ -d "${SRC_DIR}/storefront-js" ]; then
+    cp -R "${SRC_DIR}/storefront-js" "${work_src}/storefront-js"
+  fi
   if [ -d "${SRC_DIR}/vendor" ]; then
     cp -R "${SRC_DIR}/vendor" "${work_src}/vendor"
   fi
@@ -81,9 +100,18 @@ build_in_path() {
     "${dist_dir}/sovret_crypto_wasm_bg.wasm"
   mv "${dist_dir}/sovret_crypto_wasm_bg.wasm.opt" "${dist_dir}/sovret_crypto_wasm_bg.wasm"
 
-  touch -d "@${SOURCE_DATE_EPOCH}" \
-    "${dist_dir}/sovret_crypto_wasm.js" \
-    "${dist_dir}/sovret_crypto_wasm_bg.wasm"
+  for js_file in "${STOREFRONT_JS_FILES[@]}"; do
+    if [ ! -f "${work_src}/storefront-js/${js_file}" ]; then
+      echo "FATAL: missing required storefront JS file storefront-js/${js_file}" >&2
+      exit 1
+    fi
+    # Normalize CRLF -> LF deterministically so Windows/Linux checkouts produce identical digests.
+    tr -d '\r' < "${work_src}/storefront-js/${js_file}" > "${dist_dir}/${js_file}"
+  done
+
+  for fname in "${ALL_ARTIFACTS[@]}"; do
+    touch -d "@${SOURCE_DATE_EPOCH}" "${dist_dir}/${fname}"
+  done
 }
 
 # Build in two deliberately different directory depths & path lengths!
@@ -91,7 +119,7 @@ build_in_path "build-a" "/build-a/workspace"
 build_in_path "build-b" "/build-b/alt-repro-path-check/workspace"
 
 echo "=== Dual-Path Determinism Gate (/build-a vs /build-b) ==="
-for fname in sovret_crypto_wasm.js sovret_crypto_wasm_bg.wasm; do
+for fname in "${ALL_ARTIFACTS[@]}"; do
   hash_a="$(sha256sum "/build-a/workspace/dist/${fname}" | awk '{print $1}')"
   hash_b="$(sha256sum "/build-b/alt-repro-path-check/workspace/dist/${fname}" | awk '{print $1}')"
   echo "  ${fname}:"
@@ -104,20 +132,14 @@ for fname in sovret_crypto_wasm.js sovret_crypto_wasm_bg.wasm; do
 done
 
 mkdir -p "${OUT_DIR}"
-cp "/build-a/workspace/dist/sovret_crypto_wasm.js" "${OUT_DIR}/sovret_crypto_wasm.js"
-cp "/build-a/workspace/dist/sovret_crypto_wasm_bg.wasm" "${OUT_DIR}/sovret_crypto_wasm_bg.wasm"
-touch -d "@${SOURCE_DATE_EPOCH}" "${OUT_DIR}/sovret_crypto_wasm.js" "${OUT_DIR}/sovret_crypto_wasm_bg.wasm"
-
-js_size="$(stat -c%s "${OUT_DIR}/sovret_crypto_wasm.js")"
-js_sha256="$(sha256sum "${OUT_DIR}/sovret_crypto_wasm.js" | awk '{print $1}')"
-js_sri="sha384-$(openssl dgst -sha384 -binary "${OUT_DIR}/sovret_crypto_wasm.js" | openssl base64 -A)"
-
-wasm_size="$(stat -c%s "${OUT_DIR}/sovret_crypto_wasm_bg.wasm")"
-wasm_sha256="$(sha256sum "${OUT_DIR}/sovret_crypto_wasm_bg.wasm" | awk '{print $1}')"
-wasm_sri="sha384-$(openssl dgst -sha384 -binary "${OUT_DIR}/sovret_crypto_wasm_bg.wasm" | openssl base64 -A)"
+for fname in "${ALL_ARTIFACTS[@]}"; do
+  cp "/build-a/workspace/dist/${fname}" "${OUT_DIR}/${fname}"
+  touch -d "@${SOURCE_DATE_EPOCH}" "${OUT_DIR}/${fname}"
+done
 
 # Emit canonical sorted release-manifest.json matching `sovret-verify::ReleaseManifestV1`.
-cat > "${OUT_DIR}/release-manifest.json" <<EOF
+{
+  cat <<EOF
 {
   "schema_version": 1,
   "release_version": "${RELEASE_VERSION}",
@@ -130,31 +152,56 @@ cat > "${OUT_DIR}/release-manifest.json" <<EOF
     "binaryen": "${BINARYEN_VER}"
   },
   "artifacts": [
+EOF
+
+  last_idx=$(( ${#ALL_ARTIFACTS[@]} - 1 ))
+  for i in "${!ALL_ARTIFACTS[@]}"; do
+    fname="${ALL_ARTIFACTS[$i]}"
+    media_type="text/javascript"
+    if [[ "${fname}" == *.wasm ]]; then
+      media_type="application/wasm"
+    fi
+    fsize="$(stat -c%s "${OUT_DIR}/${fname}")"
+    fsha256="$(sha256sum "${OUT_DIR}/${fname}" | awk '{print $1}')"
+    fsri="sha384-$(openssl dgst -sha384 -binary "${OUT_DIR}/${fname}" | openssl base64 -A)"
+    comma=","
+    if [ "${i}" -eq "${last_idx}" ]; then
+      comma=""
+    fi
+    cat <<EOF
     {
-      "path": "/assets/v${RELEASE_VERSION}/sovret_crypto_wasm.js",
-      "media_type": "text/javascript",
-      "size_bytes": ${js_size},
-      "sha256": "${js_sha256}",
-      "sri_sha384": "${js_sri}"
-    },
-    {
-      "path": "/assets/v${RELEASE_VERSION}/sovret_crypto_wasm_bg.wasm",
-      "media_type": "application/wasm",
-      "size_bytes": ${wasm_size},
-      "sha256": "${wasm_sha256}",
-      "sri_sha384": "${wasm_sri}"
-    }
+      "path": "/assets/v${RELEASE_VERSION}/${fname}",
+      "media_type": "${media_type}",
+      "size_bytes": ${fsize},
+      "sha256": "${fsha256}",
+      "sri_sha384": "${fsri}"
+    }${comma}
+EOF
+  done
+
+  cat <<EOF
   ]
 }
 EOF
+} > "${OUT_DIR}/release-manifest.json"
 touch -d "@${SOURCE_DATE_EPOCH}" "${OUT_DIR}/release-manifest.json"
 
 if command -v brotli >/dev/null 2>&1; then
-  js_br="$(brotli -q 11 -c "${OUT_DIR}/sovret_crypto_wasm.js" | wc -c)"
-  wasm_br="$(brotli -q 11 -c "${OUT_DIR}/sovret_crypto_wasm_bg.wasm" | wc -c)"
   echo "=== Deterministic Output Sizes ==="
-  echo "  sovret_crypto_wasm.js:      ${js_size} B raw / ${js_br} B brotli-11"
-  echo "  sovret_crypto_wasm_bg.wasm: ${wasm_size} B raw / ${wasm_br} B brotli-11"
+  browsing_br_total=0
+  for fname in "${ALL_ARTIFACTS[@]}"; do
+    fsize="$(stat -c%s "${OUT_DIR}/${fname}")"
+    fbr="$(brotli -q 11 -c "${OUT_DIR}/${fname}" | wc -c)"
+    printf "  %-28s %8s B raw / %6s B brotli-11\n" "${fname}:" "${fsize}" "${fbr}"
+    if [[ "${fname}" == "datastar.js" || "${fname}" == "storefront-live.js" ]]; then
+      browsing_br_total=$(( browsing_br_total + fbr ))
+    fi
+  done
+  echo "  Browsing JS total (datastar.js + storefront-live.js): ${browsing_br_total} B brotli-11"
+  if [ "${browsing_br_total}" -gt 20480 ]; then
+    echo "FATAL: browsing JS brotli footprint (${browsing_br_total} B) exceeded 20 KiB sub-budget!" >&2
+    exit 1
+  fi
 fi
 
-echo "PASS: dual-path deterministic WASM build verified and release-manifest.json emitted."
+echo "PASS: dual-path deterministic WASM + storefront-js build verified and release-manifest.json emitted."

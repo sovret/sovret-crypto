@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::de::DeserializeSeed;
 
+pub mod decrypt;
 pub mod error;
 pub mod manifest;
 pub mod rebuild;
@@ -107,6 +108,12 @@ pub(crate) fn reject_duplicate_json_keys(raw: &[u8]) -> Result<(), VerifyError> 
     Ok(())
 }
 
+pub use decrypt::{
+    MAX_OFFLINE_DECRYPT_BYTES, MAX_OFFLINE_RCSTR_STREAM_BYTES,
+    decrypt_merchant_with_recovery_offline, decrypt_private_password_offline,
+    decrypt_private_vip_offline, decrypt_rcstr_bytes, decrypt_strict_offline, parse_envelope_kind,
+    parse_privacy_tier, parse_vault_role,
+};
 pub use error::VerifyError;
 pub use manifest::{
     MAX_MANIFEST_ARTIFACTS, MAX_MANIFEST_JSON_LEN, ManifestArtifact, RELEASE_MANIFEST_SCHEMA_V1,

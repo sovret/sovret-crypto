@@ -29,6 +29,8 @@ pub enum VerifyError {
     SklVerificationFailed(String),
     /// Deterministic Docker `--rebuild` execution or output comparison failed.
     RebuildVerificationFailed(String),
+    /// Offline E2EE decryption failed.
+    DecryptionFailed(String),
     /// Network or filesystem I/O error.
     Io(String),
 }
@@ -54,6 +56,7 @@ impl fmt::Display for VerifyError {
             Self::RebuildVerificationFailed(msg) => {
                 write!(f, "deterministic rebuild verification failed: {msg}")
             }
+            Self::DecryptionFailed(msg) => write!(f, "offline decryption failed: {msg}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
     }

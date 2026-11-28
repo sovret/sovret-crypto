@@ -183,6 +183,45 @@ fn check_strict_csp_policy(directives: &BTreeMap<String, Vec<String>>) -> Result
         ));
     }
 
+    // Effective connect-src must be strictly 'none' or 'self' (same-origin fetch + WS only, ADR-027/032).
+    let connect_vals = directives
+        .get("connect-src")
+        .or_else(|| directives.get("default-src"))
+        .ok_or_else(|| {
+            VerifyError::InvalidCsp(
+                "CSP must restrict connect-src (or default-src) to 'none' or 'self'".to_owned(),
+            )
+        })?;
+    if connect_vals.as_slice() != ["'none'"] && connect_vals.as_slice() != ["'self'"] {
+        return Err(VerifyError::InvalidCsp(format!(
+            "CSP effective connect-src must be strictly 'none' or 'self', got '{}'",
+            connect_vals.join(" ")
+        )));
+    }
+
+    // Navigation directives do NOT fall back to default-src in W3C CSP3; both must be explicit.
+    let form_vals = directives.get("form-action").ok_or_else(|| {
+        VerifyError::InvalidCsp("CSP must explicitly set form-action 'none' or 'self'".to_owned())
+    })?;
+    if form_vals.as_slice() != ["'none'"] && form_vals.as_slice() != ["'self'"] {
+        return Err(VerifyError::InvalidCsp(format!(
+            "CSP form-action must be strictly 'none' or 'self', got '{}'",
+            form_vals.join(" ")
+        )));
+    }
+
+    let frame_vals = directives.get("frame-ancestors").ok_or_else(|| {
+        VerifyError::InvalidCsp(
+            "CSP must explicitly set frame-ancestors 'none' or 'self'".to_owned(),
+        )
+    })?;
+    if frame_vals.as_slice() != ["'none'"] && frame_vals.as_slice() != ["'self'"] {
+        return Err(VerifyError::InvalidCsp(format!(
+            "CSP frame-ancestors must be strictly 'none' or 'self', got '{}'",
+            frame_vals.join(" ")
+        )));
+    }
+
     Ok(())
 }
 
@@ -644,11 +683,21 @@ pub fn fetch_bounded(
 
     let mut headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (k, v) in resp.headers() {
-        if let Ok(val_str) = v.to_str() {
-            headers
-                .entry(k.as_str().to_ascii_lowercase())
-                .or_default()
-                .push(val_str.to_owned());
+        let name = k.as_str().to_ascii_lowercase();
+        let is_security_critical = matches!(
+            name.as_str(),
+            "content-type" | "content-security-policy" | "cache-control" | "location"
+        );
+        match v.to_str() {
+            Ok(val_str) if val_str.is_ascii() => {
+                headers.entry(name).or_default().push(val_str.to_owned());
+            }
+            _ if is_security_critical => {
+                return Err(VerifyError::ServedAssetViolation(format!(
+                    "response from {url} contained non-ASCII security header '{name}'"
+                )));
+            }
+            _ => {}
         }
     }
 

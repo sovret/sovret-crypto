@@ -1080,28 +1080,33 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
 
     // Strict allowlist CSP passes (including `'wasm-unsafe-eval'` + multi-header intersection).
     audit_csp_header(
-        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; script-src-elem 'self'; script-src-attr 'none'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'",
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; script-src-elem 'self'; script-src-attr 'none'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
     )?;
     audit_csp_headers(&[
         "default-src 'self'",
-        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'none'; frame-ancestors 'self'",
     ])?;
 
-    // CSP attacks (Critical #2 regressions): comma-splitting, script-src-elem/attr overrides,
-    // external HTTPS hosts, nonces, hashes, missing worker-src fallback!
+    // CSP attacks (Critical #2 + H-6 regressions): comma-splitting, script-src-elem/attr overrides,
+    // external HTTPS hosts, nonces, hashes, missing worker-src fallback, missing/external form-action & frame-ancestors!
     for bad_csp in [
         "",
-        "default-src 'none'; script-src 'self' https://evil.example; object-src 'none'; base-uri 'none'; worker-src 'none'",
-        "default-src 'none'; script-src 'self' 'nonce-abc123'; object-src 'none'; base-uri 'none'; worker-src 'none'",
-        "default-src 'none'; script-src 'self' 'sha256-abcdef'; object-src 'none'; base-uri 'none'; worker-src 'none'",
-        "default-src 'none'; script-src 'self'; script-src-elem 'unsafe-inline'; object-src 'none'; base-uri 'none'; worker-src 'none'",
-        "default-src 'none'; script-src 'self'; script-src-attr 'unsafe-inline'; object-src 'none'; base-uri 'none'; worker-src 'none'",
+        "default-src 'none'; script-src 'self' https://evil.example; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self' 'nonce-abc123'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self' 'sha256-abcdef'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self'; script-src-elem 'unsafe-inline'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self'; script-src-attr 'unsafe-inline'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
         // Missing worker-src falls back to script-src 'self' -> MUST FAIL!
-        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        // H-6: Missing form-action, external form-action, missing frame-ancestors, external frame-ancestors -> MUST FAIL!
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action https://evil.example; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors https://evil.example",
         // Comma-smuggled multi-policy with permissive second policy and weak first policy -> MUST FAIL!
-        "x foo, script-src 'unsafe-inline' https://evil.example; default-src 'none'; object-src 'none'; base-uri 'none'; worker-src 'none'",
+        "x foo, script-src 'unsafe-inline' https://evil.example; default-src 'none'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
         // Duplicate directive -> MUST FAIL!
-        "default-src 'none'; script-src 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; worker-src 'none'",
+        "default-src 'none'; script-src 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
     ] {
         assert!(
             audit_csp_header(bad_csp).is_err(),
@@ -1298,7 +1303,7 @@ fn live_http_no_redirects_skl_and_hardened_rebuild_checks() -> Result<(), Box<dy
                 let (ct, extra_hdr, body): (&str, &str, &[u8]) = match path {
                     "/checkout" => (
                         "text/html; charset=utf-8",
-                        "Content-Security-Policy: default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'\r\n",
+                        "Content-Security-Policy: default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'\r\n",
                         &html_clone,
                     ),
                     "/assets/v0.1.0/sovret_crypto_wasm.js" => (
@@ -1352,6 +1357,28 @@ fn live_http_no_redirects_skl_and_hardened_rebuild_checks() -> Result<(), Box<dy
         .is_err()
     );
     let _ = redir_server.join();
+
+    // 2b. H-6 regression: non-ASCII security headers (Content-Type / Content-Security-Policy) MUST fail fetch_bounded!
+    for raw_bad_hdr in [
+        &b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Type: text/plain\xff\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"[..],
+        &b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'\xfe\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"[..],
+    ] {
+        let hdr_listener = TcpListener::bind("127.0.0.1:0")?;
+        let hdr_addr = hdr_listener.local_addr()?;
+        let payload = raw_bad_hdr.to_vec();
+        let hdr_server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = hdr_listener.accept() {
+                let mut buf = [0_u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&payload);
+            }
+        });
+        assert!(matches!(
+            sovret_verify::fetch_bounded(&format!("http://{hdr_addr}/checkout"), true),
+            Err(VerifyError::ServedAssetViolation(_))
+        ));
+        let _ = hdr_server.join();
+    }
 
     // Strict origin validation rejects non-http(s), credentials, backslashes, port 0.
     for bad_url in [
@@ -1493,6 +1520,739 @@ fn live_http_no_redirects_skl_and_hardened_rebuild_checks() -> Result<(), Box<dy
         );
     }
     assert_eq!(compute_sha256_hex(b"").len(), 64);
+
+    Ok(())
+}
+
+#[test]
+fn s52_offline_decryptor_strict_rcenc_rcstr_recovery_private_and_connect_src_csp()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sovret_crypto_core::{
+        Argon2idParams, DEFAULT_CHUNK_SIZE, EnvelopeContext, EnvelopeFlags, EnvelopeKind,
+        MIN_ARGON2_M_COST_KIB, MIN_ARGON2_P_COST, MIN_ARGON2_T_COST, OrgKeyBackupEntry,
+        PrivacyTier, RcstrEncryptor, RecipientSpec, RecipientType, RecoveryMasterSecret,
+        StrictAccountId, VipInviteFragment, encrypt, encrypt_private_product_password,
+        encrypt_private_product_vip, wrap_recovery_backup,
+    };
+    use sovret_verify::{
+        decrypt_merchant_with_recovery_offline, decrypt_private_password_offline,
+        decrypt_private_vip_offline, decrypt_strict_offline,
+    };
+
+    // 1. connect-src + form-action + frame-ancestors CSP enforcement rejects arbitrary external origins and wildcards.
+    assert!(audit_csp_header(
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'"
+    ).is_ok());
+    assert!(audit_csp_header(
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src https://exfil.invalid; form-action 'self'; frame-ancestors 'none'"
+    ).is_err());
+    assert!(audit_csp_header(
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src *; form-action 'self'; frame-ancestors 'none'"
+    ).is_err());
+
+    // 2. Offline Strict RCENC + RCSTR decryption & Merchant BIP-39 Recovery offline decryption.
+    let tenant_id = [0x61_u8; 16];
+    let tenant_hex = hex::encode(tenant_id);
+    let order_id = [0x62_u8; 16];
+    let order_hex = hex::encode(order_id);
+    let file_id = [0x63_u8; 16];
+    let file_hex = hex::encode(file_id);
+
+    let (store_id_sk, _store_id_vk) = Ed25519SigningKey::generate()?;
+    let (org_sk, org_pk) = XWingSecretKey::generate()?;
+    let recovery_secret = RecoveryMasterSecret::generate()?;
+    let recovery_phrase = recovery_secret.to_mnemonic();
+    let recovery_backup = wrap_recovery_backup(
+        &recovery_secret,
+        tenant_id,
+        PrivacyTier::Strict,
+        1,
+        &store_id_sk,
+        &[OrgKeyBackupEntry {
+            vault_role: VaultRole::OrgMaster,
+            key_version: 1,
+            xwing_secret: &org_sk,
+        }],
+    )?;
+
+    let strict_id = StrictAccountId::generate()?;
+    let strict_id_str = strict_id.to_formatted_string();
+    let buyer_vault = strict_id.derive_vault(&tenant_id)?;
+
+    let order_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::OrderFulfillment,
+        tenant_id,
+        resource_id: order_id,
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 1,
+    };
+    let recipients = [
+        RecipientSpec::XWing {
+            recipient_type: RecipientType::XWingOrgKey,
+            key_id: org_pk.key_id(),
+            key_version: 1,
+            public_key: &org_pk,
+        },
+        RecipientSpec::XWing {
+            recipient_type: RecipientType::XWingCustomerVault,
+            key_id: buyer_vault.xwing_public().key_id(),
+            key_version: 1,
+            public_key: buyer_vault.xwing_public(),
+        },
+    ];
+    let order_pt = b"{\"order\":\"SOV-2026-0001\",\"license\":\"LIC-ABCD-1234\"}";
+    let order_ct = encrypt(order_pt, &order_ctx, EnvelopeFlags::default(), &recipients)?;
+
+    // Buyer decrypts offline with Strict Account ID.
+    let buyer_dec = decrypt_strict_offline(
+        &order_ct,
+        &strict_id_str,
+        &tenant_hex,
+        &order_hex,
+        EnvelopeKind::OrderFulfillment,
+        PrivacyTier::Strict,
+        1,
+        1,
+    )?;
+    assert_eq!(buyer_dec.as_slice(), order_pt);
+
+    // Merchant decrypts offline with 24-word BIP-39 Recovery Kit + RCREC backup (zero Admin needed).
+    let merchant_dec = decrypt_merchant_with_recovery_offline(
+        &recovery_backup,
+        &recovery_phrase,
+        1,
+        VaultRole::OrgMaster,
+        &order_ct,
+        &tenant_hex,
+        &order_hex,
+        EnvelopeKind::OrderFulfillment,
+        PrivacyTier::Strict,
+        1,
+    )?;
+    assert_eq!(merchant_dec.as_slice(), order_pt);
+
+    // Buyer decrypts multi-chunk RCSTR encrypted digital download offline.
+    let file_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::PortalMessage,
+        tenant_id,
+        resource_id: file_id,
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 1,
+    };
+    let (mut enc, mut stream_bytes) =
+        RcstrEncryptor::new(&file_ctx, DEFAULT_CHUNK_SIZE, &recipients)?;
+    let chunk_0 = vec![0x42_u8; usize::try_from(DEFAULT_CHUNK_SIZE)?];
+    let chunk_1 = b"final-digital-asset-tail".to_vec();
+    stream_bytes.extend_from_slice(&enc.encrypt_chunk(&chunk_0, false)?);
+    stream_bytes.extend_from_slice(&enc.encrypt_chunk(&chunk_1, true)?);
+    let mut expected_file = chunk_0;
+    expected_file.extend_from_slice(&chunk_1);
+    let stream_dec = decrypt_strict_offline(
+        &stream_bytes,
+        &strict_id_str,
+        &tenant_hex,
+        &file_hex,
+        EnvelopeKind::PortalMessage,
+        PrivacyTier::Strict,
+        1,
+        1,
+    )?;
+    assert_eq!(stream_dec.as_slice(), expected_file.as_slice());
+
+    // 3. Offline Private Product / Blog password & VIP #k= decrypt.
+    let prod_id = [0x64_u8; 16];
+    let prod_hex = hex::encode(prod_id);
+    let prod_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::PrivateProduct,
+        tenant_id,
+        resource_id: prod_id,
+        privacy_tier: PrivacyTier::Enhanced,
+        schema_version: 1,
+    };
+    let params = Argon2idParams::new(MIN_ARGON2_M_COST_KIB, MIN_ARGON2_T_COST, MIN_ARGON2_P_COST)?;
+    let pw_ct = encrypt_private_product_password(
+        b"offline-private-blog-post",
+        &prod_ctx,
+        EnvelopeFlags::default(),
+        b"secret-pass-42",
+        1,
+        params,
+        &[],
+    )?;
+    assert_eq!(
+        decrypt_private_password_offline(
+            &pw_ct,
+            "secret-pass-42",
+            &tenant_hex,
+            &prod_hex,
+            PrivacyTier::Enhanced,
+            1,
+        )?
+        .as_slice(),
+        b"offline-private-blog-post"
+    );
+
+    let vip_group_id = [0x65_u8; 16];
+    let vip_hex = hex::encode(vip_group_id);
+    let (vip_sk, vip_pk) = XWingSecretKey::generate()?;
+    let frag = VipInviteFragment::from_secret_key(1, &vip_sk)?;
+    let vip_ct = encrypt_private_product_vip(
+        b"offline-vip-secret",
+        &prod_ctx,
+        EnvelopeFlags::default(),
+        vip_group_id,
+        1,
+        &vip_pk,
+        &[],
+    )?;
+    assert_eq!(
+        decrypt_private_vip_offline(
+            &vip_ct,
+            &vip_hex,
+            &frag.to_url_fragment(),
+            &tenant_hex,
+            &prod_hex,
+            PrivacyTier::Enhanced,
+            1,
+        )?
+        .as_slice(),
+        b"offline-vip-secret"
+    );
+
+    // 4. M-2 regressions:
+    //    a) Exact-chunk-multiple RCSTR streams (both without and with 0-byte final chunk)
+    //       pre-allocate exact plaintext capacity (`capacity == len`).
+    let min_chunk = sovret_crypto_core::MIN_CHUNK_SIZE;
+    let min_chunk_usize = usize::try_from(min_chunk)?;
+    let exact_buf = vec![0x5C_u8; min_chunk_usize];
+
+    let (mut enc_no_tail, mut stream_no_tail) =
+        RcstrEncryptor::new(&file_ctx, min_chunk, &recipients)?;
+    stream_no_tail.extend_from_slice(&enc_no_tail.encrypt_chunk(&exact_buf, false)?);
+    stream_no_tail.extend_from_slice(&enc_no_tail.encrypt_chunk(&exact_buf, true)?);
+    let dec_no_tail = decrypt_strict_offline(
+        &stream_no_tail,
+        &strict_id_str,
+        &tenant_hex,
+        &file_hex,
+        EnvelopeKind::PortalMessage,
+        PrivacyTier::Strict,
+        1,
+        1,
+    )?;
+    assert_eq!(dec_no_tail.len(), min_chunk_usize * 2);
+    assert_eq!(dec_no_tail.capacity(), dec_no_tail.len());
+
+    let (mut enc_with_tail, mut stream_with_tail) =
+        RcstrEncryptor::new(&file_ctx, min_chunk, &recipients)?;
+    stream_with_tail.extend_from_slice(&enc_with_tail.encrypt_chunk(&exact_buf, false)?);
+    stream_with_tail.extend_from_slice(&enc_with_tail.encrypt_chunk(b"", true)?);
+    let dec_with_tail = decrypt_strict_offline(
+        &stream_with_tail,
+        &strict_id_str,
+        &tenant_hex,
+        &file_hex,
+        EnvelopeKind::PortalMessage,
+        PrivacyTier::Strict,
+        1,
+        1,
+    )?;
+    assert_eq!(dec_with_tail.as_slice(), exact_buf.as_slice());
+    assert_eq!(dec_with_tail.capacity(), dec_with_tail.len());
+
+    //    b) Oversized RCSTR stream (> MAX_OFFLINE_RCSTR_STREAM_BYTES) rejected before decapsulation,
+    //       and >64-char hex/UUID input rejected before allocation.
+    let oversized_rcstr = vec![0_u8; sovret_verify::MAX_OFFLINE_RCSTR_STREAM_BYTES + 1];
+    assert!(matches!(
+        sovret_verify::decrypt_rcstr_bytes(
+            &oversized_rcstr,
+            &file_ctx,
+            &buyer_vault.recipient_credential(1)
+        ),
+        Err(VerifyError::InputTooLarge("RCSTR ciphertext stream"))
+    ));
+    let long_hex = "a".repeat(128);
+    assert!(
+        decrypt_strict_offline(
+            &order_ct,
+            &strict_id_str,
+            &long_hex,
+            &order_hex,
+            EnvelopeKind::OrderFulfillment,
+            PrivacyTier::Strict,
+            1,
+            1,
+        )
+        .is_err()
+    );
+
+    Ok(())
+}
+
+fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0_u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36_u8; 64];
+    let mut opad = [0x5C_u8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
+
+fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1_u32.to_be_bytes());
+    let mut u = hmac_sha256_bytes(password, &salt_block);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = hmac_sha256_bytes(password, &u);
+        for (o, b) in out.iter_mut().zip(u.iter()) {
+            *o ^= *b;
+        }
+    }
+    out
+}
+
+#[test]
+fn s52_workflow_hardening_and_storefront_js_security_suite()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sovret_crypto_core::{
+        EnvelopeContext, EnvelopeFlags, EnvelopeKind, PrivacyTier, RecipientSpec, RecipientType,
+        StrictAccountId, XWingPublicKey, decrypt, encrypt,
+    };
+    use sovret_verify::decrypt_strict_offline;
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    type JsSpecRow = (RecipientType, [u8; 16], u32, XWingPublicKey);
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("failed to locate workspace root")?;
+
+    // =========================================================================
+    // 1. M-4: GitHub Actions workflow security audit (`release-wasm.yml` & `verify-live-store.yml`)
+    // =========================================================================
+    let release_wf =
+        std::fs::read_to_string(workspace_root.join(".github/workflows/release-wasm.yml"))?;
+    let verify_wf =
+        std::fs::read_to_string(workspace_root.join(".github/workflows/verify-live-store.yml"))?;
+
+    for (wf_name, wf_text) in [
+        ("release-wasm.yml", &release_wf),
+        ("verify-live-store.yml", &verify_wf),
+    ] {
+        assert!(
+            wf_text.contains("timeout-minutes: 15"),
+            "{wf_name} must set timeout-minutes: 15"
+        );
+        // Zero `${{ ... }}` expression interpolations inside any `run:` block!
+        let mut in_run_block = false;
+        let mut run_indent = 0_usize;
+        for (line_no, raw_line) in wf_text.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = raw_line.len() - raw_line.trim_start().len();
+            if in_run_block && indent <= run_indent {
+                in_run_block = false;
+            }
+            if let Some(after_run) = trimmed.strip_prefix("run:") {
+                assert!(
+                    !after_run.contains("${{"),
+                    "{wf_name}:{} interpolates GitHub expression inside inline run:",
+                    line_no + 1
+                );
+                if after_run.trim().starts_with('|') || after_run.trim().starts_with('>') {
+                    in_run_block = true;
+                    run_indent = indent;
+                }
+            } else if in_run_block {
+                assert!(
+                    !raw_line.contains("${{"),
+                    "{wf_name}:{} interpolates GitHub expression inside run block",
+                    line_no + 1
+                );
+            }
+        }
+    }
+    assert!(!release_wf.contains("0777"), "chmod 0777 must be removed");
+    assert!(release_wf.contains("sudo chown 10001:10001 dist"));
+    assert!(verify_wf.contains("^[0-9a-fA-F]{32}$"));
+
+    // Extract and execute the `sign-and-release` pre-sign verification script against valid & tampered dist/
+    let marker = "- name: Verify downloaded dist artifacts against release-manifest.json before signing\n        run: |\n";
+    let script_tail = release_wf
+        .split_once(marker)
+        .map(|(_, rest)| rest)
+        .ok_or("missing pre-sign verification step in release-wasm.yml")?;
+    let mut verify_script = String::new();
+    for line in script_tail.lines() {
+        if !line.is_empty() && !line.starts_with("          ") {
+            break;
+        }
+        verify_script.push_str(line.strip_prefix("          ").unwrap_or(""));
+        verify_script.push('\n');
+    }
+
+    if Command::new("bash").arg("--version").output().is_ok()
+        && Command::new("jq").arg("--version").output().is_ok()
+    {
+        let tmp = tempfile::tempdir()?;
+        let dist_dir = tmp.path().join("dist");
+        std::fs::create_dir_all(&dist_dir)?;
+        let ver = "0.1.0";
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let files = [
+            ("checkout.js", "text/javascript", &b"/* checkout */\n"[..]),
+            ("datastar.js", "text/javascript", &b"/* datastar */\n"[..]),
+            ("portal.js", "text/javascript", &b"/* portal */\n"[..]),
+            (
+                "sovret_crypto_wasm.js",
+                "text/javascript",
+                &b"export default init;\n"[..],
+            ),
+            (
+                "sovret_crypto_wasm_bg.wasm",
+                "application/wasm",
+                &b"\0asm\x01\0\0\0"[..],
+            ),
+            (
+                "storefront-live.js",
+                "text/javascript",
+                &b"/* live */\n"[..],
+            ),
+        ];
+        let mut arts = Vec::new();
+        for (fname, mime, bytes) in files {
+            std::fs::write(dist_dir.join(fname), bytes)?;
+            arts.push(hash_manifest_artifact(
+                format!("/assets/v{ver}/{fname}"),
+                mime.to_owned(),
+                bytes,
+            ));
+        }
+        let full_manifest = ReleaseManifestV1::build_from_artifacts(
+            ver.to_owned(),
+            commit.to_owned(),
+            1_795_400_000,
+            "sha256:39f68a3e8e3ff425f8945ffa91128e60ff930d53e17fbb5214e95824bdd46f1b".to_owned(),
+            ToolchainVersions {
+                rustc: "1.97.1".to_owned(),
+                wasm_bindgen_cli: "0.2.130".to_owned(),
+                binaryen: "version_133".to_owned(),
+            },
+            arts,
+        )?;
+        std::fs::write(
+            dist_dir.join("release-manifest.json"),
+            full_manifest.to_canonical_json()?,
+        )?;
+
+        let run_presign = |ref_name: &str, sha: &str| -> std::io::Result<bool> {
+            Command::new("bash")
+                .arg("-c")
+                .arg(&verify_script)
+                .current_dir(tmp.path())
+                .env("GITHUB_REF_NAME", ref_name)
+                .env("GITHUB_SHA", sha)
+                .output()
+                .map(|o| o.status.success())
+        };
+
+        assert!(
+            run_presign("v0.1.0", commit)?,
+            "valid dist/ must pass pre-sign check"
+        );
+        assert!(
+            !run_presign("v0.1.0", "ffffffffffffffffffffffffffffffffffffffff")?,
+            "divergent git_commit must fail pre-sign check"
+        );
+        assert!(
+            !run_presign("v0.2.0", commit)?,
+            "divergent release_version must fail pre-sign check"
+        );
+        std::fs::write(dist_dir.join("checkout.js"), b"/* tampered */\n")?;
+        assert!(
+            !run_presign("v0.1.0", commit)?,
+            "tampered dist/checkout.js hash must fail pre-sign check"
+        );
+    }
+
+    // =========================================================================
+    // 2. C-1, C-2, H-1..H-5, M-1: End-to-end JS + Rust Cryptographic & DOM Regression Suite
+    // =========================================================================
+    let node_bin = ["node", "node.exe"]
+        .into_iter()
+        .find(|bin| Command::new(bin).arg("--version").output().is_ok())
+        .ok_or("node or node.exe required for storefront-js security regression suite")?;
+
+    let tenant_id = [0x71_u8; 16];
+    let tenant_hex = hex::encode(tenant_id);
+    let order_id = [0x72_u8; 16];
+    let order_hex = hex::encode(order_id);
+
+    let (store_id_sk, store_id_vk) = Ed25519SigningKey::generate()?;
+    let (org_sk, org_pk) = XWingSecretKey::generate()?;
+    let e0 = SklEntryV1::sign_genesis(
+        tenant_id,
+        VaultRole::OrgMaster,
+        org_pk.clone(),
+        &store_id_sk,
+        1_795_400_000,
+    )?;
+    let valid_skl_json = serde_json::to_string(&SklDocumentJson {
+        entries: vec![skl_entry_to_json(&e0)],
+    })?;
+
+    let (attacker_id_sk, _attacker_id_vk) = Ed25519SigningKey::generate()?;
+    let (_attacker_org_sk, attacker_org_pk) = XWingSecretKey::generate()?;
+    let forged_e0 = SklEntryV1::sign_genesis(
+        tenant_id,
+        VaultRole::OrgMaster,
+        attacker_org_pk,
+        &attacker_id_sk,
+        1_795_400_050,
+    )?;
+    let forged_skl_json = serde_json::to_string(&SklDocumentJson {
+        entries: vec![skl_entry_to_json(&forged_e0)],
+    })?;
+
+    let verified_summary = serde_json::json!({
+        "tenant_id_hex": tenant_hex,
+        "latest_seq": 0,
+        "latest_entry_hash_hex": hex::encode(e0.entry_hash()),
+        "current_identity_pk_hex": hex::encode(store_id_vk.to_bytes()),
+        "org_master": {
+            "key_version": 1,
+            "key_id_hex": hex::encode(org_pk.key_id()),
+            "xwing_pk_hex": hex::encode(org_pk.to_bytes()),
+        },
+        "fulfillment": null,
+        "accounting": null,
+    });
+
+    let strict_id = StrictAccountId::generate()?;
+    let strict_id_str = strict_id.to_formatted_string();
+    let strict_keys = strict_id.derive_keys(&tenant_id)?;
+    let strict_vault = strict_keys.derive_vault()?;
+    let strict_session = serde_json::json!({
+        "auth_lookup_id_hex": hex::encode(strict_keys.auth_lookup_id()),
+        "xwing_public_key_hex": hex::encode(strict_vault.xwing_public().to_bytes()),
+        "xwing_key_id_hex": hex::encode(strict_vault.xwing_public().key_id()),
+        "ed25519_public_key_hex": hex::encode(strict_vault.ed25519_verifying().to_bytes()),
+    });
+
+    // Build real HMAC-SHA256-signed `altcha 1.1.0` PBKDF2/SHA-256 challenge (`CounterMode::Uint32`).
+    let hmac_secret = b"sovret-altcha-v2-test-hmac-key";
+    let altcha_nonce = [0xA1_u8; 16];
+    let altcha_salt = [0xB2_u8; 16];
+    let altcha_cost = 10_u32;
+    let altcha_prefix = "0"; // 1-nibble hex prefix (~16 expected PBKDF2 rounds, instant in tests)
+    // Canonical alphabetical key order matching `altcha::helpers::canonical_json(parameters)`:
+    let canonical_params = format!(
+        r#"{{"algorithm":"PBKDF2/SHA-256","cost":{altcha_cost},"keyLength":32,"keyPrefix":"{altcha_prefix}","nonce":"{}","salt":"{}"}}"#,
+        hex::encode(altcha_nonce),
+        hex::encode(altcha_salt)
+    );
+    let challenge_sig = hex::encode(hmac_sha256_bytes(hmac_secret, canonical_params.as_bytes()));
+    let altcha_challenge = serde_json::json!({
+        "parameters": serde_json::from_str::<serde_json::Value>(&canonical_params)?,
+        "signature": challenge_sig,
+    });
+
+    let harness_input = serde_json::json!({
+        "storefront_js_dir": "storefront-js",
+        "tenant_id_hex": tenant_hex,
+        "order_id_hex": order_hex,
+        "valid_skl_json": valid_skl_json,
+        "forged_skl_json": forged_skl_json,
+        "verified_skl_summary_json": verified_summary.to_string(),
+        "strict_account_id": strict_id_str.as_str(),
+        "strict_session_json": strict_session.to_string(),
+        "altcha_challenge": altcha_challenge,
+    });
+
+    let mut child = Command::new(node_bin)
+        .arg("--experimental-vm-modules")
+        .arg("crates/sovret-verify/tests/js_security_harness.mjs")
+        .current_dir(workspace_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(harness_input.to_string().as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "js_security_harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let js_res: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(js_res["ok"], true);
+
+    // Verify C-2 in Rust: `solveAltchaChallenge` output passes `altcha 1.1.0` HMAC + PBKDF2/Uint32 check!
+    let solved_counter = u32::try_from(
+        js_res["solved_altcha"]["solution"]["counter"]
+            .as_u64()
+            .ok_or("missing counter")?,
+    )?;
+    let solved_derived_hex = js_res["solved_altcha"]["solution"]["derivedKey"]
+        .as_str()
+        .ok_or("missing derivedKey")?;
+    let mut pw_input = Vec::with_capacity(20);
+    pw_input.extend_from_slice(&altcha_nonce);
+    pw_input.extend_from_slice(&solved_counter.to_be_bytes());
+    let expected_dk = pbkdf2_hmac_sha256_32(&pw_input, &altcha_salt, altcha_cost);
+    assert_eq!(solved_derived_hex, hex::encode(expected_dk));
+    assert!(solved_derived_hex.starts_with(altcha_prefix));
+
+    // Verify C-1 in Rust: `checkout.js` OrderFulfillment & OrderAccounting recipient specs + `order_id`
+    // produce real `RCENC` envelopes decryptable by `decrypt_strict_offline` AND merchant key!
+    let checkout_out = &js_res["strict_checkout"];
+    assert_eq!(
+        checkout_out["order_id_hex"].as_str(),
+        Some(order_hex.as_str())
+    );
+
+    let parse_js_specs =
+        |arr: &serde_json::Value| -> Result<Vec<JsSpecRow>, Box<dyn std::error::Error>> {
+            let list = arr.as_array().ok_or("recipients must be array")?;
+            let mut out = Vec::with_capacity(list.len());
+            for item in list {
+                let rtype = RecipientType::from_u8(u8::try_from(
+                    item["recipient_type"].as_u64().ok_or("missing rtype")?,
+                )?)?;
+                let mut kid = [0_u8; 16];
+                hex::decode_to_slice(
+                    item["key_id_hex"].as_str().ok_or("missing key_id_hex")?,
+                    &mut kid,
+                )?;
+                let ver = u32::try_from(item["key_version"].as_u64().ok_or("missing ver")?)?;
+                let pk_bytes = hex::decode(
+                    item["xwing_public_key_hex"]
+                        .as_str()
+                        .ok_or("missing xwing_public_key_hex")?,
+                )?;
+                let pk = XWingPublicKey::from_bytes(&pk_bytes)?;
+                out.push((rtype, kid, ver, pk));
+            }
+            Ok(out)
+        };
+
+    let fulf_parsed = parse_js_specs(&checkout_out["fulfillment_call"]["recipients"])?;
+    let acct_parsed = parse_js_specs(&checkout_out["accounting_call"]["recipients"])?;
+    assert_eq!(acct_parsed.len(), 1);
+    assert_eq!(acct_parsed[0].0, RecipientType::XWingOrgKey);
+
+    let fulf_specs: Vec<RecipientSpec<'_>> = fulf_parsed
+        .iter()
+        .map(|(rt, kid, ver, pk)| RecipientSpec::XWing {
+            recipient_type: *rt,
+            key_id: *kid,
+            key_version: *ver,
+            public_key: pk,
+        })
+        .collect();
+    let acct_specs: Vec<RecipientSpec<'_>> = acct_parsed
+        .iter()
+        .map(|(rt, kid, ver, pk)| RecipientSpec::XWing {
+            recipient_type: *rt,
+            key_id: *kid,
+            key_version: *ver,
+            public_key: pk,
+        })
+        .collect();
+
+    let pt_utf8 = checkout_out["fulfillment_call"]["plaintext_utf8"]
+        .as_str()
+        .ok_or("missing plaintext_utf8")?;
+    let fulf_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::OrderFulfillment,
+        tenant_id,
+        resource_id: order_id,
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 1,
+    };
+    let acct_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::OrderAccounting,
+        tenant_id,
+        resource_id: order_id,
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 1,
+    };
+    let fulf_rcenc = encrypt(
+        pt_utf8.as_bytes(),
+        &fulf_ctx,
+        EnvelopeFlags::default(),
+        &fulf_specs,
+    )?;
+    let acct_rcenc = encrypt(
+        pt_utf8.as_bytes(),
+        &acct_ctx,
+        EnvelopeFlags::default(),
+        &acct_specs,
+    )?;
+
+    // Buyer decrypts OrderFulfillment offline using persisted `order_id` (`resource_id`).
+    let buyer_pt = decrypt_strict_offline(
+        &fulf_rcenc,
+        &strict_id_str,
+        &tenant_hex,
+        &order_hex,
+        EnvelopeKind::OrderFulfillment,
+        PrivacyTier::Strict,
+        1,
+        1,
+    )?;
+    assert_eq!(buyer_pt.as_slice(), pt_utf8.as_bytes());
+
+    // Store Accounting role key decrypts OrderAccounting, while Strict buyer CANNOT decrypt OrderAccounting.
+    let org_cred = sovret_crypto_core::RecipientCredential::XWing {
+        recipient_type: RecipientType::XWingOrgKey,
+        key_id: org_pk.key_id(),
+        key_version: 1,
+        secret_key: &org_sk,
+    };
+    let acct_pt = decrypt(&acct_rcenc, &acct_ctx, &org_cred)?;
+    assert_eq!(acct_pt.plaintext.as_slice(), pt_utf8.as_bytes());
+    assert!(
+        decrypt_strict_offline(
+            &acct_rcenc,
+            &strict_id_str,
+            &tenant_hex,
+            &order_hex,
+            EnvelopeKind::OrderAccounting,
+            PrivacyTier::Strict,
+            1,
+            1,
+        )
+        .is_err()
+    );
 
     Ok(())
 }
