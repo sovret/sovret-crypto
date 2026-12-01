@@ -12,3 +12,7 @@ Thumbs.db
 
 # Temporary agent handoff files (e.g. security findings)
 .tmp/
+
+# Local dev wasm-bindgen outputs (built deterministically in CI into /dist/)
+/storefront-js/sovret_crypto_wasm.js
+/storefront-js/sovret_crypto_wasm_bg.wasm

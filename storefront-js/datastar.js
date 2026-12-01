@@ -5,6 +5,26 @@
 (() => {
   "use strict";
 
+  // Synchronously apply persisted color-mode before <style> evaluation / first paint (zero FOUC).
+  try {
+    const htmlEl = typeof document !== "undefined" ? document.documentElement : null;
+    if (htmlEl && typeof htmlEl.getAttribute === "function") {
+      const initialMode = htmlEl.getAttribute("data-color-mode") || "";
+      if (initialMode !== "dark_only" && typeof window !== "undefined" && window.localStorage) {
+        const savedMode = window.localStorage.getItem("sovret_color_mode");
+        if (savedMode === "dark" || savedMode === "light") {
+          htmlEl.setAttribute("data-color-mode", savedMode);
+          if (typeof document.querySelector === "function") {
+            const meta = document.querySelector('meta[name="color-scheme"]');
+            if (meta && typeof meta.setAttribute === "function") {
+              meta.setAttribute("content", savedMode);
+            }
+          }
+        }
+      }
+    }
+  } catch {}
+
   const XHTML_NS = "http://www.w3.org/1999/xhtml";
 
   function protoGetter(proto, prop) {

@@ -24,21 +24,30 @@ fn unwrap_zeroizing_vec(mut z: zeroize::Zeroizing<Vec<u8>>) -> Vec<u8> {
     core::mem::take(&mut *z)
 }
 
+pub use api::MAX_RCSTR_WASM_BYTES;
+
 pub mod api {
     use std::collections::BTreeSet;
 
     use serde::de::DeserializeSeed;
     use serde::{Deserialize, Serialize};
     use sovret_crypto_core::{
-        AEAD_TAG_LEN, Argon2idBudget, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN,
-        Ed25519VerifyingKey, EnvelopeContext, EnvelopeFlags, EnvelopeKind, MAX_RECIPIENTS,
-        MAX_SHAMIR_SHARES, MAX_SKL_ENTRIES, MIN_CHUNK_SIZE, PrivacyTier, RCENC_FORMAT_VERSION_V1,
-        RCSTR_FORMAT_VERSION_V1, RcstrDecryptor, RecipientCredential, RecipientSpec, RecipientType,
-        RecoveryMasterSecret, SHAMIR_SHARE_VERSION_V1, SKL_ENTRY_VERSION_V1,
-        STAFF_GRANT_VERSION_V1, ShamirShare, SklCheckpoint, SklEntryV1, StrictAccountId, VaultRole,
-        VipInviteFragment, XWING_PUBLIC_KEY_LEN, XWingPublicKey, combine_recovery_shares,
+        AEAD_TAG_LEN, Argon2idBudget, Argon2idParams, DEFAULT_ARGON2_M_COST_KIB,
+        DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, DEFAULT_CHUNK_SIZE, ED25519_PUBLIC_KEY_LEN,
+        ED25519_SECRET_SEED_LEN, ED25519_SIGNATURE_LEN, Ed25519SigningKey, Ed25519VerifyingKey,
+        EnvelopeContext, EnvelopeFlags, EnvelopeKind, MAX_RECIPIENTS, MAX_SHAMIR_SHARES,
+        MAX_SKL_ENTRIES, MIN_CHUNK_SIZE, OrgKeyBackupEntry, ParsedRecipientSlot, PrivacyTier,
+        RCENC_FORMAT_VERSION_V1, RCSTR_FIXED_HEADER_LEN, RCSTR_FORMAT_VERSION_V1, RCSTR_MAGIC,
+        RcstrDecryptor, RecipientCredential, RecipientSpec, RecipientType, RecoveryMasterSecret,
+        SHAMIR_SHARE_VERSION_V1, SKL_ENTRY_VERSION_V1, STAFF_GRANT_VERSION_V1,
+        STAFF_GRANT_WIRE_LEN, ShamirShare, SklCheckpoint, SklEntryV1, StaffGrantV1,
+        StrictAccountId, VaultRole, VipInviteFragment, XWING_PUBLIC_KEY_LEN, XWING_SECRET_SEED_LEN,
+        XWingPublicKey, XWingSecretKey, combine_recovery_shares,
         decrypt_private_product_password_with_budget, decrypt_private_product_vip_fragment,
-        encrypt, split_recovery_secret, verify_skl_chain,
+        encrypt, encrypt_private_product_password, encrypt_private_product_vip, encrypt_stream,
+        parse_envelope, parse_envelope_prefix, split_recovery_secret, unwrap_recovery_backup,
+        unwrap_staff_org_key, verify_skl_chain, wrap_recovery_backup, wrap_staff_org_key,
+        wrap_vip_group_key,
     };
     use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -48,6 +57,10 @@ pub mod api {
     const MAX_SKL_JSON_LEN: usize = 16 * 1024 * 1024;
     /// Maximum JSON nesting depth accepted by the duplicate-key validator.
     const MAX_JSON_DEPTH: usize = 64;
+    /// Upper bound on hex-encoded single-recipient `RCSKW` staff key wrap envelopes (`~2.6 KiB` hex).
+    const MAX_STAFF_WRAP_HEX_LEN: usize = 8 * 1024;
+    /// Upper bound on hex-encoded `RCREC` recovery backup blobs (`<= 638` hex chars).
+    const MAX_RECOVERY_BLOB_HEX_LEN: usize = 2 * 1024;
 
     /// Rejects duplicate keys anywhere inside a JSON document (including Unicode-escaped duplicates
     /// such as `"\u0073eq"` vs `"seq"`) and trailing non-whitespace bytes.
@@ -177,7 +190,7 @@ pub mod api {
         entries: Vec<SklEntryJson>,
     }
 
-    #[derive(Deserialize)]
+    #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct SklEntryJson {
         tenant_id_hex: String,
@@ -234,6 +247,194 @@ pub mod api {
         share_wire_hex: String,
     }
 
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
+    #[allow(clippy::struct_field_names)]
+    struct StaffKeypairJson {
+        xwing_seed_hex: String,
+        xwing_public_key_hex: String,
+        xwing_key_id_hex: String,
+        ed25519_seed_hex: String,
+        ed25519_public_key_hex: String,
+        ed25519_key_id_hex: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ExpectedContextJson {
+        tenant_id_hex: String,
+        resource_id_hex: String,
+        envelope_kind: u8,
+        privacy_tier: u8,
+        schema_version: u16,
+        #[serde(default)]
+        key_version: Option<u32>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RcstrEncryptContextJson {
+        tenant_id_hex: String,
+        resource_id_hex: String,
+        envelope_kind: u8,
+        privacy_tier: u8,
+        schema_version: u16,
+        #[serde(default)]
+        chunk_size: Option<u32>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PrivateProductPasswordContextJson {
+        tenant_id_hex: String,
+        resource_id_hex: String,
+        privacy_tier: u8,
+        schema_version: u16,
+        #[serde(default)]
+        envelope_kind: Option<u8>,
+        #[serde(default)]
+        password_version: Option<u32>,
+        #[serde(default)]
+        argon2_m_cost_kib: Option<u32>,
+        #[serde(default)]
+        argon2_t_cost: Option<u32>,
+        #[serde(default)]
+        argon2_p_cost: Option<u32>,
+        #[serde(default)]
+        additional_recipients: Vec<XWingRecipientJson>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PrivateProductVipContextJson {
+        tenant_id_hex: String,
+        resource_id_hex: String,
+        privacy_tier: u8,
+        schema_version: u16,
+        #[serde(default)]
+        envelope_kind: Option<u8>,
+        #[serde(default)]
+        additional_recipients: Vec<XWingRecipientJson>,
+    }
+
+    #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+    #[serde(deny_unknown_fields)]
+    struct SignSklEntryRequestJson {
+        tenant_id_hex: String,
+        vault_role: u8,
+        #[serde(default)]
+        key_version: Option<u32>,
+        xwing_pk_hex: String,
+        identity_ed25519_seed_hex: String,
+        issued_at_unix: u64,
+        #[serde(default)]
+        #[zeroize(skip)]
+        prev_entry: Option<SklEntryJson>,
+        #[serde(default)]
+        prev_identity_ed25519_seed_hex: Option<String>,
+    }
+
+    #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+    #[serde(deny_unknown_fields)]
+    struct WrapStaffOrgKeyRequestJson {
+        tenant_id_hex: String,
+        privacy_tier: u8,
+        vault_role: u8,
+        store_key_ver: u32,
+        org_xwing_seed_hex: String,
+        target_staff_id_hex: String,
+        target_staff_key_version: u32,
+        target_staff_xwing_pk_hex: String,
+        issued_at_unix: u64,
+        grantor_staff_id_hex: String,
+        grantor_ed25519_seed_hex: String,
+    }
+
+    #[derive(Serialize)]
+    #[allow(clippy::struct_field_names)]
+    struct WrapStaffOrgKeyResponseJson {
+        grant_wire_hex: String,
+        grant_signature_hex: String,
+        target_staff_xwing_pk_hash_hex: String,
+        wrapped_key_envelope_hex: String,
+    }
+
+    #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+    #[serde(deny_unknown_fields)]
+    struct UnwrapStaffOrgKeyRequestJson {
+        grant_wire_hex: String,
+        wrapped_key_envelope_hex: String,
+        grantor_ed25519_pk_hex: String,
+        expected_grantor_staff_id_hex: String,
+        expected_tenant_id_hex: String,
+        privacy_tier: u8,
+        expected_vault_role: u8,
+        expected_store_key_ver: u32,
+        expected_target_staff_id_hex: String,
+        target_staff_key_version: u32,
+        target_staff_xwing_seed_hex: String,
+        expected_org_pk_hex: String,
+    }
+
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
+    struct UnwrapStaffOrgKeyResponseJson {
+        org_xwing_seed_hex: String,
+        org_xwing_public_key_hex: String,
+        org_xwing_key_id_hex: String,
+        vault_role: u8,
+        store_key_ver: u32,
+    }
+
+    #[derive(Serialize)]
+    struct WrapRecoveryBackupResponseJson {
+        blob_hex: String,
+        tenant_id_hex: String,
+        recovery_version: u32,
+        privacy_tier: u8,
+        org_public_key_hex: String,
+        org_key_id_hex: String,
+    }
+
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
+    struct RecoveredOrgKeyJson {
+        vault_role: u8,
+        key_version: u32,
+        xwing_seed_hex: String,
+        xwing_public_key_hex: String,
+        xwing_key_id_hex: String,
+    }
+
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
+    struct UnwrapRecoveryBackupResponseJson {
+        tenant_id_hex: String,
+        recovery_version: u32,
+        org_seed_hex: String,
+        org_public_key_hex: String,
+        org_key_id_hex: String,
+        store_identity_ed25519_seed_hex: Option<String>,
+        org_keys: Vec<RecoveredOrgKeyJson>,
+    }
+
+    #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+    #[serde(deny_unknown_fields)]
+    struct WrapVipGroupKeyRequestJson {
+        tenant_id_hex: String,
+        vip_group_id_hex: String,
+        group_key_version: u32,
+        privacy_tier: u8,
+        vip_group_seed_hex: String,
+        #[zeroize(skip)]
+        recipients: Vec<XWingRecipientJson>,
+    }
+
+    #[derive(Serialize)]
+    struct WrapVipGroupKeyResponseJson {
+        wrapped_envelope_hex: String,
+        vip_group_id_hex: String,
+        group_key_version: u32,
+        vip_group_public_key_hex: String,
+        vip_group_key_id_hex: String,
+    }
+
     struct ZeroizingStringVec(Vec<String>);
 
     impl Drop for ZeroizingStringVec {
@@ -253,11 +454,177 @@ pub mod api {
         Ok(out)
     }
 
+    fn decode_hex_secret_exact<const N: usize>(
+        input: &str,
+        label: &str,
+    ) -> Result<Zeroizing<[u8; N]>, String> {
+        if input.len() != N * 2 {
+            return Err(format!("invalid {label} hex length"));
+        }
+        let mut out = Zeroizing::new([0_u8; N]);
+        hex::decode_to_slice(input, out.as_mut()).map_err(|_| format!("invalid {label} hex"))?;
+        Ok(out)
+    }
+
     fn decode_hex_vec(input: &str, expected_len: usize, label: &str) -> Result<Vec<u8>, String> {
         if input.len() != expected_len * 2 {
             return Err(format!("invalid {label} hex length"));
         }
         hex::decode(input).map_err(|_| format!("invalid {label} hex"))
+    }
+
+    fn decode_bounded_hex(input: &str, max_hex_len: usize, label: &str) -> Result<Vec<u8>, String> {
+        if input.is_empty() || input.len() > max_hex_len || !input.len().is_multiple_of(2) {
+            return Err(format!("invalid {label} hex length"));
+        }
+        hex::decode(input).map_err(|_| format!("invalid {label} hex"))
+    }
+
+    fn parse_control_json<T: for<'de> Deserialize<'de>>(
+        raw: &str,
+        label: &str,
+    ) -> Result<T, String> {
+        if raw.len() > MAX_CONTROL_JSON_LEN {
+            return Err(format!("{label} JSON exceeds size limit"));
+        }
+        reject_duplicate_json_keys(raw)?;
+        serde_json::from_str(raw).map_err(|_| format!("invalid {label} JSON"))
+    }
+
+    fn parse_envelope_context(
+        tenant_id_hex: &str,
+        resource_id_hex: &str,
+        envelope_kind: u8,
+        privacy_tier: u8,
+        schema_version: u16,
+    ) -> Result<EnvelopeContext, String> {
+        let tenant_id = decode_hex_exact::<16>(tenant_id_hex, "tenant_id")?;
+        let resource_id = decode_hex_exact::<16>(resource_id_hex, "resource_id")?;
+        let kind = EnvelopeKind::from_u8(envelope_kind).map_err(|e| e.to_string())?;
+        let tier = PrivacyTier::from_u8(privacy_tier).map_err(|e| e.to_string())?;
+        Ok(EnvelopeContext {
+            envelope_kind: kind,
+            tenant_id,
+            resource_id,
+            privacy_tier: tier,
+            schema_version,
+        })
+    }
+
+    type ParsedXWingRecipient = (RecipientType, [u8; 16], u32, XWingPublicKey);
+
+    fn parse_xwing_recipient_items(
+        raw_recipients: &[XWingRecipientJson],
+        min_count: usize,
+        max_count: usize,
+    ) -> Result<Vec<ParsedXWingRecipient>, String> {
+        if raw_recipients.len() < min_count || raw_recipients.len() > max_count {
+            return Err(format!("recipient count must be {min_count}..={max_count}"));
+        }
+        let mut parsed_keys = Vec::with_capacity(raw_recipients.len());
+        for item in raw_recipients {
+            let rtype = RecipientType::from_u8(item.recipient_type).map_err(|e| e.to_string())?;
+            if !rtype.is_xwing() {
+                return Err(String::from(
+                    "recipient_type must be an X-Wing type (1..=4)",
+                ));
+            }
+            let key_id = decode_hex_exact::<16>(&item.key_id_hex, "key_id")?;
+            let pk_bytes = decode_hex_vec(
+                &item.xwing_public_key_hex,
+                XWING_PUBLIC_KEY_LEN,
+                "xwing_public_key",
+            )?;
+            let pk = XWingPublicKey::from_bytes(&pk_bytes).map_err(|e| e.to_string())?;
+            parsed_keys.push((rtype, key_id, item.key_version, pk));
+        }
+        Ok(parsed_keys)
+    }
+
+    fn build_xwing_specs(parsed_keys: &[ParsedXWingRecipient]) -> Vec<RecipientSpec<'_>> {
+        parsed_keys
+            .iter()
+            .map(|(rtype, key_id, ver, pk)| RecipientSpec::XWing {
+                recipient_type: *rtype,
+                key_id: *key_id,
+                key_version: *ver,
+                public_key: pk,
+            })
+            .collect()
+    }
+
+    fn resolve_org_slot_key_version(
+        slots: &[ParsedRecipientSlot<'_>],
+        org_key_id: &[u8; 16],
+        explicit_version: Option<u32>,
+    ) -> Result<u32, String> {
+        if let Some(ver) = explicit_version {
+            if ver == 0 {
+                return Err(String::from("invalid key_version: must be >= 1"));
+            }
+            return Ok(ver);
+        }
+        let mut matched: Option<u32> = None;
+        for slot in slots {
+            if slot.recipient_type == RecipientType::XWingOrgKey && slot.key_id == *org_key_id {
+                if matched.is_some() {
+                    return Err(String::from("ambiguous org recipient slot"));
+                }
+                matched = Some(slot.key_version);
+            }
+        }
+        let ver = matched.ok_or_else(|| String::from("org recipient slot not found"))?;
+        if ver == 0 {
+            return Err(String::from("invalid key_version: must be >= 1"));
+        }
+        Ok(ver)
+    }
+
+    fn parse_skl_entry_json(raw: &SklEntryJson) -> Result<SklEntryV1, String> {
+        let entry_tenant = decode_hex_exact::<16>(&raw.tenant_id_hex, "entry.tenant_id")?;
+        let role = VaultRole::from_u8(raw.vault_role).map_err(|e| e.to_string())?;
+        let xwing_bytes = decode_hex_vec(&raw.xwing_pk_hex, XWING_PUBLIC_KEY_LEN, "xwing_pk")?;
+        let xwing_pk = XWingPublicKey::from_bytes(&xwing_bytes).map_err(|e| e.to_string())?;
+        let ed_bytes =
+            decode_hex_exact::<ED25519_PUBLIC_KEY_LEN>(&raw.identity_ed25519_pk_hex, "id_pk")?;
+        let id_pk = Ed25519VerifyingKey::from_bytes(&ed_bytes).map_err(|e| e.to_string())?;
+        let prev_hash = decode_hex_exact::<32>(&raw.prev_entry_hash_hex, "prev_entry_hash")?;
+        let sig = decode_hex_exact::<ED25519_SIGNATURE_LEN>(&raw.signature_hex, "signature")?;
+        let cross_sig = match raw.rotation_cross_signature_hex {
+            Some(ref s) => Some(decode_hex_exact::<ED25519_SIGNATURE_LEN>(
+                s,
+                "rotation_cross_signature",
+            )?),
+            None => None,
+        };
+        SklEntryV1::from_parts(
+            entry_tenant,
+            raw.seq,
+            role,
+            raw.key_version,
+            xwing_pk,
+            id_pk,
+            raw.issued_at_unix,
+            prev_hash,
+            sig,
+            cross_sig,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn skl_entry_to_json(entry: &SklEntryV1) -> SklEntryJson {
+        SklEntryJson {
+            tenant_id_hex: hex::encode(entry.tenant_id()),
+            seq: entry.seq(),
+            vault_role: entry.vault_role().as_u8(),
+            key_version: entry.key_version(),
+            xwing_pk_hex: hex::encode(entry.xwing_pk().to_bytes()),
+            identity_ed25519_pk_hex: hex::encode(entry.identity_ed25519_pk().to_bytes()),
+            issued_at_unix: entry.issued_at_unix(),
+            prev_entry_hash_hex: hex::encode(entry.prev_entry_hash()),
+            signature_hex: hex::encode(entry.signature()),
+            rotation_cross_signature_hex: entry.rotation_cross_signature().map(hex::encode),
+        }
     }
 
     /// Returns static protocol version metadata as JSON.
@@ -345,37 +712,8 @@ pub mod api {
         }
 
         let mut entries = Vec::with_capacity(doc.entries.len());
-        for raw in doc.entries {
-            let entry_tenant = decode_hex_exact::<16>(&raw.tenant_id_hex, "entry.tenant_id")?;
-            let role = VaultRole::from_u8(raw.vault_role).map_err(|e| e.to_string())?;
-            let xwing_bytes = decode_hex_vec(&raw.xwing_pk_hex, XWING_PUBLIC_KEY_LEN, "xwing_pk")?;
-            let xwing_pk = XWingPublicKey::from_bytes(&xwing_bytes).map_err(|e| e.to_string())?;
-            let ed_bytes =
-                decode_hex_exact::<ED25519_PUBLIC_KEY_LEN>(&raw.identity_ed25519_pk_hex, "id_pk")?;
-            let id_pk = Ed25519VerifyingKey::from_bytes(&ed_bytes).map_err(|e| e.to_string())?;
-            let prev_hash = decode_hex_exact::<32>(&raw.prev_entry_hash_hex, "prev_entry_hash")?;
-            let sig = decode_hex_exact::<ED25519_SIGNATURE_LEN>(&raw.signature_hex, "signature")?;
-            let cross_sig = match raw.rotation_cross_signature_hex {
-                Some(ref s) => Some(decode_hex_exact::<ED25519_SIGNATURE_LEN>(
-                    s,
-                    "rotation_cross_signature",
-                )?),
-                None => None,
-            };
-            let entry = SklEntryV1::from_parts(
-                entry_tenant,
-                raw.seq,
-                role,
-                raw.key_version,
-                xwing_pk,
-                id_pk,
-                raw.issued_at_unix,
-                prev_hash,
-                sig,
-                cross_sig,
-            )
-            .map_err(|e| e.to_string())?;
-            entries.push(entry);
+        for raw in &doc.entries {
+            entries.push(parse_skl_entry_json(raw)?);
         }
 
         let checkpoint = match pinned_checkpoint_json {
@@ -439,64 +777,24 @@ pub mod api {
         schema_version: u16,
         recipients_json: &str,
     ) -> Result<Vec<u8>, String> {
-        if recipients_json.len() > MAX_CONTROL_JSON_LEN {
-            return Err(String::from("recipients JSON exceeds size limit"));
-        }
-        reject_duplicate_json_keys(recipients_json)?;
-        let tenant_id = decode_hex_exact::<16>(tenant_id_hex, "tenant_id")?;
-        let resource_id = decode_hex_exact::<16>(resource_id_hex, "resource_id")?;
-        let kind = EnvelopeKind::from_u8(envelope_kind).map_err(|e| e.to_string())?;
-        let tier = PrivacyTier::from_u8(privacy_tier).map_err(|e| e.to_string())?;
-
-        let raw_recipients: Vec<XWingRecipientJson> = serde_json::from_str(recipients_json)
-            .map_err(|_| String::from("invalid recipients JSON"))?;
-        if raw_recipients.is_empty() || raw_recipients.len() > MAX_RECIPIENTS {
-            return Err(String::from("recipient count must be 1..=8"));
-        }
-
-        let mut parsed_keys: Vec<(RecipientType, [u8; 16], u32, XWingPublicKey)> =
-            Vec::with_capacity(raw_recipients.len());
-        for item in raw_recipients {
-            let rtype = RecipientType::from_u8(item.recipient_type).map_err(|e| e.to_string())?;
-            if !rtype.is_xwing() {
-                return Err(String::from(
-                    "recipient_type must be an X-Wing type (1..=4)",
-                ));
-            }
-            let key_id = decode_hex_exact::<16>(&item.key_id_hex, "key_id")?;
-            let pk_bytes = decode_hex_vec(
-                &item.xwing_public_key_hex,
-                XWING_PUBLIC_KEY_LEN,
-                "xwing_public_key",
-            )?;
-            let pk = XWingPublicKey::from_bytes(&pk_bytes).map_err(|e| e.to_string())?;
-            parsed_keys.push((rtype, key_id, item.key_version, pk));
-        }
-
-        let specs: Vec<RecipientSpec<'_>> = parsed_keys
-            .iter()
-            .map(|(rtype, key_id, ver, pk)| RecipientSpec::XWing {
-                recipient_type: *rtype,
-                key_id: *key_id,
-                key_version: *ver,
-                public_key: pk,
-            })
-            .collect();
-
-        let ctx = EnvelopeContext {
-            envelope_kind: kind,
-            tenant_id,
-            resource_id,
-            privacy_tier: tier,
+        let raw_recipients: Vec<XWingRecipientJson> =
+            parse_control_json(recipients_json, "recipients")?;
+        let ctx = parse_envelope_context(
+            tenant_id_hex,
+            resource_id_hex,
+            envelope_kind,
+            privacy_tier,
             schema_version,
-        };
+        )?;
+        let parsed_keys = parse_xwing_recipient_items(&raw_recipients, 1, MAX_RECIPIENTS)?;
+        let specs = build_xwing_specs(&parsed_keys);
         encrypt(plaintext, &ctx, EnvelopeFlags::default(), &specs).map_err(|e| e.to_string())
     }
 
     /// Upper bound on in-browser `RCSTR` plaintext reassembly (`32 MiB`).
     const MAX_WASM_RCSTR_PLAINTEXT_LEN: usize = 32 * 1024 * 1024;
-    /// Upper bound on raw `RCSTR` stream size accepted before X-Wing decapsulation.
-    const MAX_WASM_RCSTR_STREAM_LEN: usize = MAX_WASM_RCSTR_PLAINTEXT_LEN
+    /// Upper bound on raw `RCSTR` stream bytes accepted in browser WASM before X-Wing decapsulation.
+    pub const MAX_RCSTR_WASM_BYTES: usize = MAX_WASM_RCSTR_PLAINTEXT_LEN
         + (MAX_WASM_RCSTR_PLAINTEXT_LEN / (MIN_CHUNK_SIZE as usize) + 1) * AEAD_TAG_LEN
         + 16_384;
 
@@ -505,7 +803,7 @@ pub mod api {
         ctx: &EnvelopeContext,
         cred: &RecipientCredential<'_>,
     ) -> Result<Zeroizing<Vec<u8>>, String> {
-        if stream_bytes.len() > MAX_WASM_RCSTR_STREAM_LEN {
+        if stream_bytes.len() > MAX_RCSTR_WASM_BYTES {
             return Err(String::from("RCSTR stream exceeds 32 MiB browser cap"));
         }
         let (mut dec, hdr_len) =
@@ -776,6 +1074,630 @@ pub mod api {
         let mut phrase = combine_shamir_shares_to_mnemonic(tenant_id_hex, share_wires_json)?;
         Ok(Zeroizing::new(core::mem::take(&mut *phrase).into_bytes()))
     }
+
+    /// Generates fresh X-Wing + Ed25519 staff keypair material (seeds, public keys, and key IDs
+    /// in hex) using the platform CSPRNG (`getrandom`).
+    pub fn generate_staff_keypair_json() -> Result<Zeroizing<String>, String> {
+        let (xwing_secret, xwing_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let (ed_signing, ed_verifying) =
+            Ed25519SigningKey::generate().map_err(|e| e.to_string())?;
+        let xwing_seed = xwing_secret.to_seed_bytes();
+        let ed_seed = ed_signing.to_seed_bytes();
+        let mut xwing_seed_hex = Zeroizing::new(hex::encode(xwing_seed.as_ref()));
+        let mut ed_seed_hex = Zeroizing::new(hex::encode(ed_seed.as_ref()));
+
+        let out = StaffKeypairJson {
+            xwing_seed_hex: core::mem::take(&mut *xwing_seed_hex),
+            xwing_public_key_hex: hex::encode(xwing_public.to_bytes()),
+            xwing_key_id_hex: hex::encode(xwing_public.key_id()),
+            ed25519_seed_hex: core::mem::take(&mut *ed_seed_hex),
+            ed25519_public_key_hex: hex::encode(ed_verifying.to_bytes()),
+            ed25519_key_id_hex: hex::encode(ed_verifying.key_id()),
+        };
+        serde_json::to_string(&out)
+            .map(Zeroizing::new)
+            .map_err(|_| String::from("failed to encode staff keypair json"))
+    }
+
+    /// Decrypts a standalone `RCENC` v1 envelope strictly inside WASM using the store org X-Wing
+    /// private seed (`32 B` hex) and trusted `expected_context_json`.
+    pub fn decrypt_rcenc_org_key(
+        envelope_bytes: &[u8],
+        org_seed_hex: &str,
+        expected_context_json: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        let raw_ctx: ExpectedContextJson = parse_control_json(expected_context_json, "context")?;
+        let ctx = parse_envelope_context(
+            &raw_ctx.tenant_id_hex,
+            &raw_ctx.resource_id_hex,
+            raw_ctx.envelope_kind,
+            raw_ctx.privacy_tier,
+            raw_ctx.schema_version,
+        )?;
+        let org_seed = decode_hex_secret_exact::<XWING_SECRET_SEED_LEN>(org_seed_hex, "org_seed")?;
+        let (org_secret, org_public) =
+            XWingSecretKey::from_seed_slice(org_seed.as_ref()).map_err(|e| e.to_string())?;
+        let org_key_id = org_public.key_id();
+
+        let key_version = if let Some(ver) = raw_ctx.key_version {
+            if ver == 0 {
+                return Err(String::from("invalid key_version: must be >= 1"));
+            }
+            ver
+        } else {
+            let parsed = parse_envelope(envelope_bytes).map_err(|e| e.to_string())?;
+            if parsed.header.flags.is_rcstr_header() {
+                return Err(String::from(
+                    "RCSTR header envelope rejected by RCENC decrypt",
+                ));
+            }
+            resolve_org_slot_key_version(&parsed.slots, &org_key_id, None)?
+        };
+
+        let cred = RecipientCredential::XWing {
+            recipient_type: RecipientType::XWingOrgKey,
+            key_id: org_key_id,
+            key_version,
+            secret_key: &org_secret,
+        };
+        let decrypted =
+            sovret_crypto_core::decrypt(envelope_bytes, &ctx, &cred).map_err(|e| e.to_string())?;
+        Ok(decrypted.plaintext)
+    }
+
+    /// Decrypts an `RCSTR` v1 encrypted media/file stream strictly inside WASM using the store
+    /// org X-Wing private seed, bounded by [`MAX_RCSTR_WASM_BYTES`].
+    pub fn decrypt_rcstr_org_key(
+        stream_bytes: &[u8],
+        org_seed_hex: &str,
+        expected_context_json: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        if stream_bytes.len() > MAX_RCSTR_WASM_BYTES {
+            return Err(String::from("RCSTR stream exceeds 32 MiB browser cap"));
+        }
+        let raw_ctx: ExpectedContextJson = parse_control_json(expected_context_json, "context")?;
+        let ctx = parse_envelope_context(
+            &raw_ctx.tenant_id_hex,
+            &raw_ctx.resource_id_hex,
+            raw_ctx.envelope_kind,
+            raw_ctx.privacy_tier,
+            raw_ctx.schema_version,
+        )?;
+        let org_seed = decode_hex_secret_exact::<XWING_SECRET_SEED_LEN>(org_seed_hex, "org_seed")?;
+        let (org_secret, org_public) =
+            XWingSecretKey::from_seed_slice(org_seed.as_ref()).map_err(|e| e.to_string())?;
+        let org_key_id = org_public.key_id();
+
+        let key_version = if let Some(ver) = raw_ctx.key_version {
+            if ver == 0 {
+                return Err(String::from("invalid key_version: must be >= 1"));
+            }
+            ver
+        } else {
+            let fixed_hdr = stream_bytes
+                .get(..RCSTR_FIXED_HEADER_LEN)
+                .ok_or_else(|| String::from("truncated RCSTR header"))?;
+            if &fixed_hdr[0..5] != RCSTR_MAGIC {
+                return Err(String::from("invalid RCSTR magic"));
+            }
+            if fixed_hdr[5] != RCSTR_FORMAT_VERSION_V1 {
+                return Err(String::from("unsupported RCSTR format version"));
+            }
+            let (parsed_hdr, _) = parse_envelope_prefix(&stream_bytes[RCSTR_FIXED_HEADER_LEN..])
+                .map_err(|e| e.to_string())?;
+            if !parsed_hdr.header.flags.is_rcstr_header() {
+                return Err(String::from("RCSTR embedded header missing rcstr flag"));
+            }
+            resolve_org_slot_key_version(&parsed_hdr.slots, &org_key_id, None)?
+        };
+
+        let cred = RecipientCredential::XWing {
+            recipient_type: RecipientType::XWingOrgKey,
+            key_id: org_key_id,
+            key_version,
+            secret_key: &org_secret,
+        };
+        decrypt_rcstr_with_credential(stream_bytes, &ctx, &cred)
+    }
+
+    /// Encrypts merchant private media or digital file bytes into a canonical `RCSTR` v1 stream
+    /// for `1..=8` X-Wing recipients (bounded to `32 MiB` plaintext in browser WASM).
+    pub fn encrypt_rcstr_private_media(
+        plaintext: &[u8],
+        recipients_json: &str,
+        context_json: &str,
+    ) -> Result<Vec<u8>, String> {
+        if plaintext.len() > MAX_WASM_RCSTR_PLAINTEXT_LEN {
+            return Err(String::from("RCSTR plaintext exceeds 32 MiB browser cap"));
+        }
+        let raw_ctx: RcstrEncryptContextJson = parse_control_json(context_json, "context")?;
+        let ctx = parse_envelope_context(
+            &raw_ctx.tenant_id_hex,
+            &raw_ctx.resource_id_hex,
+            raw_ctx.envelope_kind,
+            raw_ctx.privacy_tier,
+            raw_ctx.schema_version,
+        )?;
+        let raw_recipients: Vec<XWingRecipientJson> =
+            parse_control_json(recipients_json, "recipients")?;
+        let parsed_keys = parse_xwing_recipient_items(&raw_recipients, 1, MAX_RECIPIENTS)?;
+        let specs = build_xwing_specs(&parsed_keys);
+        let chunk_size = raw_ctx.chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
+        encrypt_stream(plaintext, &ctx, chunk_size, &specs).map_err(|e| e.to_string())
+    }
+
+    /// Encrypts Private Product plaintext into an `RCENC(kind = PrivateProduct)` envelope using
+    /// Argon2id password protection (bounded by [`Argon2idBudget::WASM_CLIENT`]) plus optional
+    /// X-Wing `additional_recipients` (e.g. `StoreOrgKey`).
+    pub fn encrypt_private_product_password_js(
+        plaintext: &[u8],
+        password: &str,
+        context_json: &str,
+    ) -> Result<Vec<u8>, String> {
+        let raw_ctx: PrivateProductPasswordContextJson =
+            parse_control_json(context_json, "context")?;
+        if let Some(kind_u8) = raw_ctx.envelope_kind {
+            let kind = EnvelopeKind::from_u8(kind_u8).map_err(|e| e.to_string())?;
+            if kind != EnvelopeKind::PrivateProduct {
+                return Err(String::from("envelope_kind must be PrivateProduct (4)"));
+            }
+        }
+        let ctx = parse_envelope_context(
+            &raw_ctx.tenant_id_hex,
+            &raw_ctx.resource_id_hex,
+            EnvelopeKind::PrivateProduct.as_u8(),
+            raw_ctx.privacy_tier,
+            raw_ctx.schema_version,
+        )?;
+        let password_version = raw_ctx.password_version.unwrap_or(1);
+        let params = Argon2idParams::new(
+            raw_ctx
+                .argon2_m_cost_kib
+                .unwrap_or(DEFAULT_ARGON2_M_COST_KIB),
+            raw_ctx.argon2_t_cost.unwrap_or(DEFAULT_ARGON2_T_COST),
+            raw_ctx.argon2_p_cost.unwrap_or(DEFAULT_ARGON2_P_COST),
+        )
+        .map_err(|e| e.to_string())?;
+        params
+            .check_budget(Argon2idBudget::WASM_CLIENT)
+            .map_err(|e| e.to_string())?;
+
+        let parsed_extra = parse_xwing_recipient_items(
+            &raw_ctx.additional_recipients,
+            0,
+            MAX_RECIPIENTS.saturating_sub(1),
+        )?;
+        let extra_specs = build_xwing_specs(&parsed_extra);
+        encrypt_private_product_password(
+            plaintext,
+            &ctx,
+            EnvelopeFlags::default(),
+            password.as_bytes(),
+            password_version,
+            params,
+            &extra_specs,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Encrypts Private Product plaintext into an `RCENC(kind = PrivateProduct)` envelope
+    /// addressed to a VIP group X-Wing public key (`RecipientType::XWingVipGroup`) plus optional
+    /// `additional_recipients` in `context_json`.
+    pub fn encrypt_private_product_vip_js(
+        plaintext: &[u8],
+        vip_group_pk_hex: &str,
+        vip_group_id_hex: &str,
+        key_version: u32,
+        context_json: &str,
+    ) -> Result<Vec<u8>, String> {
+        let raw_ctx: PrivateProductVipContextJson = parse_control_json(context_json, "context")?;
+        if let Some(kind_u8) = raw_ctx.envelope_kind {
+            let kind = EnvelopeKind::from_u8(kind_u8).map_err(|e| e.to_string())?;
+            if kind != EnvelopeKind::PrivateProduct {
+                return Err(String::from("envelope_kind must be PrivateProduct (4)"));
+            }
+        }
+        let ctx = parse_envelope_context(
+            &raw_ctx.tenant_id_hex,
+            &raw_ctx.resource_id_hex,
+            EnvelopeKind::PrivateProduct.as_u8(),
+            raw_ctx.privacy_tier,
+            raw_ctx.schema_version,
+        )?;
+        let vip_group_id = decode_hex_exact::<16>(vip_group_id_hex, "vip_group_id")?;
+        let vip_pk_bytes = decode_hex_vec(vip_group_pk_hex, XWING_PUBLIC_KEY_LEN, "vip_group_pk")?;
+        let vip_pk = XWingPublicKey::from_bytes(&vip_pk_bytes).map_err(|e| e.to_string())?;
+
+        let parsed_extra = parse_xwing_recipient_items(
+            &raw_ctx.additional_recipients,
+            0,
+            MAX_RECIPIENTS.saturating_sub(1),
+        )?;
+        let extra_specs = build_xwing_specs(&parsed_extra);
+        encrypt_private_product_vip(
+            plaintext,
+            &ctx,
+            EnvelopeFlags::default(),
+            vip_group_id,
+            key_version,
+            &vip_pk,
+            &extra_specs,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Signs a genesis (`seq = 0`), appended, or identity-rotated `SklEntryV1` with the store's
+    /// Ed25519 identity signing key and returns the canonical `SklEntryJson` payload.
+    pub fn sign_skl_entry_json(req_json: &str) -> Result<String, String> {
+        let req: SignSklEntryRequestJson = parse_control_json(req_json, "SKL sign request")?;
+        let tenant_id = decode_hex_exact::<16>(&req.tenant_id_hex, "tenant_id")?;
+        let role = VaultRole::from_u8(req.vault_role).map_err(|e| e.to_string())?;
+        let xwing_bytes = decode_hex_vec(&req.xwing_pk_hex, XWING_PUBLIC_KEY_LEN, "xwing_pk")?;
+        let xwing_pk = XWingPublicKey::from_bytes(&xwing_bytes).map_err(|e| e.to_string())?;
+        let id_seed = decode_hex_secret_exact::<ED25519_SECRET_SEED_LEN>(
+            &req.identity_ed25519_seed_hex,
+            "identity_ed25519_seed",
+        )?;
+        let (identity_sk, _) =
+            Ed25519SigningKey::from_seed_slice(id_seed.as_ref()).map_err(|e| e.to_string())?;
+
+        let entry = match (&req.prev_entry, &req.prev_identity_ed25519_seed_hex) {
+            (None, Some(_)) => {
+                return Err(String::from(
+                    "prev_identity_ed25519_seed_hex is not allowed on genesis SKL entry",
+                ));
+            }
+            (None, None) => {
+                if let Some(ver) = req.key_version
+                    && ver != 1
+                {
+                    return Err(String::from("genesis SKL entry must have key_version 1"));
+                }
+                SklEntryV1::sign_genesis(
+                    tenant_id,
+                    role,
+                    xwing_pk,
+                    &identity_sk,
+                    req.issued_at_unix,
+                )
+                .map_err(|e| e.to_string())?
+            }
+            (Some(prev_raw), prev_id_seed_opt) => {
+                let key_version = req.key_version.ok_or_else(|| {
+                    String::from("key_version is required for non-genesis SKL entry")
+                })?;
+                let prev = parse_skl_entry_json(prev_raw)?;
+                if prev.tenant_id() != &tenant_id {
+                    return Err(String::from("prev_entry tenant_id mismatch"));
+                }
+                prev.identity_ed25519_pk()
+                    .verify_strict(&prev.canonical_body_bytes(), prev.signature())
+                    .map_err(|e| e.to_string())?;
+                if let Some(prev_id_seed_hex) = prev_id_seed_opt {
+                    let prev_id_seed = decode_hex_secret_exact::<ED25519_SECRET_SEED_LEN>(
+                        prev_id_seed_hex,
+                        "prev_identity_ed25519_seed",
+                    )?;
+                    let (prev_identity_sk, _) =
+                        Ed25519SigningKey::from_seed_slice(prev_id_seed.as_ref())
+                            .map_err(|e| e.to_string())?;
+                    SklEntryV1::sign_next_with_identity_rotation(
+                        &prev,
+                        role,
+                        key_version,
+                        xwing_pk,
+                        &prev_identity_sk,
+                        &identity_sk,
+                        req.issued_at_unix,
+                    )
+                    .map_err(|e| e.to_string())?
+                } else {
+                    SklEntryV1::sign_next(
+                        &prev,
+                        role,
+                        key_version,
+                        xwing_pk,
+                        &identity_sk,
+                        req.issued_at_unix,
+                    )
+                    .map_err(|e| e.to_string())?
+                }
+            }
+        };
+
+        let out = skl_entry_to_json(&entry);
+        serde_json::to_string(&out).map_err(|_| String::from("failed to encode SKL entry json"))
+    }
+
+    /// Signs a `StaffGrantV1` and wraps the store organization X-Wing secret into an `RCSKW` v1
+    /// envelope addressed to `target_staff_xwing_pk_hex`.
+    pub fn wrap_staff_org_key_json(req_json: &str) -> Result<String, String> {
+        let req: WrapStaffOrgKeyRequestJson =
+            parse_control_json(req_json, "wrap staff key request")?;
+        let tenant_id = decode_hex_exact::<16>(&req.tenant_id_hex, "tenant_id")?;
+        let privacy_tier = PrivacyTier::from_u8(req.privacy_tier).map_err(|e| e.to_string())?;
+        let vault_role = VaultRole::from_u8(req.vault_role).map_err(|e| e.to_string())?;
+        let org_seed = decode_hex_secret_exact::<XWING_SECRET_SEED_LEN>(
+            &req.org_xwing_seed_hex,
+            "org_xwing_seed",
+        )?;
+        let (org_sk, _) =
+            XWingSecretKey::from_seed_slice(org_seed.as_ref()).map_err(|e| e.to_string())?;
+        let target_staff_id = decode_hex_exact::<16>(&req.target_staff_id_hex, "target_staff_id")?;
+        let target_pk_bytes = decode_hex_vec(
+            &req.target_staff_xwing_pk_hex,
+            XWING_PUBLIC_KEY_LEN,
+            "target_staff_xwing_pk",
+        )?;
+        let target_pk = XWingPublicKey::from_bytes(&target_pk_bytes).map_err(|e| e.to_string())?;
+        let grantor_staff_id =
+            decode_hex_exact::<16>(&req.grantor_staff_id_hex, "grantor_staff_id")?;
+        let grantor_seed = decode_hex_secret_exact::<ED25519_SECRET_SEED_LEN>(
+            &req.grantor_ed25519_seed_hex,
+            "grantor_ed25519_seed",
+        )?;
+        let (grantor_sk, _) =
+            Ed25519SigningKey::from_seed_slice(grantor_seed.as_ref()).map_err(|e| e.to_string())?;
+
+        let (grant, envelope) = wrap_staff_org_key(
+            tenant_id,
+            privacy_tier,
+            vault_role,
+            req.store_key_ver,
+            &org_sk,
+            target_staff_id,
+            req.target_staff_key_version,
+            &target_pk,
+            req.issued_at_unix,
+            grantor_staff_id,
+            &grantor_sk,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let resp = WrapStaffOrgKeyResponseJson {
+            grant_wire_hex: hex::encode(grant.to_bytes()),
+            grant_signature_hex: hex::encode(grant.signature()),
+            target_staff_xwing_pk_hash_hex: hex::encode(grant.target_staff_xwing_pk_hash()),
+            wrapped_key_envelope_hex: hex::encode(envelope),
+        };
+        serde_json::to_string(&resp)
+            .map_err(|_| String::from("failed to encode wrapped staff key json"))
+    }
+
+    /// Strictly verifies a `StaffGrantV1` signature and context bindings, decrypts the `RCSKW` v1
+    /// wrapped organization key, and confirms it matches the SKL-anchored `expected_org_pk_hex`.
+    pub fn unwrap_staff_org_key_json(req_json: &str) -> Result<Zeroizing<String>, String> {
+        let req: UnwrapStaffOrgKeyRequestJson =
+            parse_control_json(req_json, "unwrap staff key request")?;
+        let grant_bytes = decode_hex_exact::<STAFF_GRANT_WIRE_LEN>(&req.grant_wire_hex, "grant")?;
+        let grant = StaffGrantV1::from_bytes(&grant_bytes).map_err(|e| e.to_string())?;
+        let wrapped_envelope = decode_bounded_hex(
+            &req.wrapped_key_envelope_hex,
+            MAX_STAFF_WRAP_HEX_LEN,
+            "wrapped_key_envelope",
+        )?;
+        let grantor_pk_bytes = decode_hex_exact::<ED25519_PUBLIC_KEY_LEN>(
+            &req.grantor_ed25519_pk_hex,
+            "grantor_ed25519_pk",
+        )?;
+        let grantor_vk =
+            Ed25519VerifyingKey::from_bytes(&grantor_pk_bytes).map_err(|e| e.to_string())?;
+        let expected_grantor_staff_id = decode_hex_exact::<16>(
+            &req.expected_grantor_staff_id_hex,
+            "expected_grantor_staff_id",
+        )?;
+        let expected_tenant_id =
+            decode_hex_exact::<16>(&req.expected_tenant_id_hex, "expected_tenant_id")?;
+        let privacy_tier = PrivacyTier::from_u8(req.privacy_tier).map_err(|e| e.to_string())?;
+        let expected_vault_role =
+            VaultRole::from_u8(req.expected_vault_role).map_err(|e| e.to_string())?;
+        let expected_target_staff_id = decode_hex_exact::<16>(
+            &req.expected_target_staff_id_hex,
+            "expected_target_staff_id",
+        )?;
+        let target_staff_seed = decode_hex_secret_exact::<XWING_SECRET_SEED_LEN>(
+            &req.target_staff_xwing_seed_hex,
+            "target_staff_xwing_seed",
+        )?;
+        let (target_staff_sk, _) = XWingSecretKey::from_seed_slice(target_staff_seed.as_ref())
+            .map_err(|e| e.to_string())?;
+        let expected_org_pk_bytes = decode_hex_vec(
+            &req.expected_org_pk_hex,
+            XWING_PUBLIC_KEY_LEN,
+            "expected_org_pk",
+        )?;
+        let expected_org_pk =
+            XWingPublicKey::from_bytes(&expected_org_pk_bytes).map_err(|e| e.to_string())?;
+
+        let org_secret = unwrap_staff_org_key(
+            &grant,
+            &wrapped_envelope,
+            &grantor_vk,
+            &expected_grantor_staff_id,
+            &expected_tenant_id,
+            privacy_tier,
+            expected_vault_role,
+            req.expected_store_key_ver,
+            &expected_target_staff_id,
+            req.target_staff_key_version,
+            &target_staff_sk,
+            &expected_org_pk,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let org_seed = org_secret.to_seed_bytes();
+        let org_public = org_secret.public_key();
+        let mut org_seed_hex = Zeroizing::new(hex::encode(org_seed.as_ref()));
+        let resp = UnwrapStaffOrgKeyResponseJson {
+            org_xwing_seed_hex: core::mem::take(&mut *org_seed_hex),
+            org_xwing_public_key_hex: hex::encode(org_public.to_bytes()),
+            org_xwing_key_id_hex: hex::encode(org_public.key_id()),
+            vault_role: expected_vault_role.as_u8(),
+            store_key_ver: req.expected_store_key_ver,
+        };
+        serde_json::to_string(&resp)
+            .map(Zeroizing::new)
+            .map_err(|_| String::from("failed to encode unwrapped staff key json"))
+    }
+
+    /// Wraps the store's `OrgMaster` X-Wing seed into a BIP-39 authenticated `RCREC` v1 recovery
+    /// backup blob bound to `tenant_id_hex`.
+    pub fn wrap_recovery_backup_json(
+        mnemonic: &str,
+        org_seed_hex: &str,
+        tenant_id_hex: &str,
+    ) -> Result<String, String> {
+        let tenant_id = decode_hex_exact::<16>(tenant_id_hex, "tenant_id")?;
+        let recovery_secret =
+            RecoveryMasterSecret::from_mnemonic(mnemonic).map_err(|e| e.to_string())?;
+        let org_seed = decode_hex_secret_exact::<XWING_SECRET_SEED_LEN>(org_seed_hex, "org_seed")?;
+        let (org_secret, org_public) =
+            XWingSecretKey::from_seed_slice(org_seed.as_ref()).map_err(|e| e.to_string())?;
+        let (placeholder_id_sk, _) =
+            Ed25519SigningKey::from_seed_slice(&[0_u8; ED25519_SECRET_SEED_LEN])
+                .map_err(|e| e.to_string())?;
+
+        let privacy_tier = PrivacyTier::Strict;
+        let recovery_version = 1_u32;
+        let blob = wrap_recovery_backup(
+            &recovery_secret,
+            tenant_id,
+            privacy_tier,
+            recovery_version,
+            &placeholder_id_sk,
+            &[OrgKeyBackupEntry {
+                vault_role: VaultRole::OrgMaster,
+                key_version: 1,
+                xwing_secret: &org_secret,
+            }],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let resp = WrapRecoveryBackupResponseJson {
+            blob_hex: hex::encode(blob),
+            tenant_id_hex: hex::encode(tenant_id),
+            recovery_version,
+            privacy_tier: privacy_tier.as_u8(),
+            org_public_key_hex: hex::encode(org_public.to_bytes()),
+            org_key_id_hex: hex::encode(org_public.key_id()),
+        };
+        serde_json::to_string(&resp)
+            .map_err(|_| String::from("failed to encode recovery backup json"))
+    }
+
+    /// Unwraps a BIP-39 authenticated `RCREC` v1 recovery backup blob bound to `tenant_id_hex`.
+    pub fn unwrap_recovery_backup_json(
+        mnemonic: &str,
+        blob_hex: &str,
+        tenant_id_hex: &str,
+    ) -> Result<Zeroizing<String>, String> {
+        let tenant_id = decode_hex_exact::<16>(tenant_id_hex, "tenant_id")?;
+        let recovery_secret =
+            RecoveryMasterSecret::from_mnemonic(mnemonic).map_err(|e| e.to_string())?;
+        let blob = decode_bounded_hex(blob_hex, MAX_RECOVERY_BLOB_HEX_LEN, "recovery blob")?;
+
+        let parsed = parse_envelope(&blob).map_err(|e| e.to_string())?;
+        if parsed.slots.len() != 1 {
+            return Err(String::from("invalid recovery backup recipient slot count"));
+        }
+        let slot = &parsed.slots[0];
+        if slot.recipient_type != RecipientType::RecoveryBip39 || slot.key_id != tenant_id {
+            return Err(String::from("invalid recovery backup recipient slot"));
+        }
+        let recovery_version = slot.key_version;
+
+        let bundle = unwrap_recovery_backup(
+            &blob,
+            &recovery_secret,
+            &tenant_id,
+            PrivacyTier::Strict,
+            recovery_version,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let primary = bundle
+            .org_key_for_role(VaultRole::OrgMaster)
+            .or_else(|| bundle.org_keys().first())
+            .ok_or_else(|| String::from("recovery bundle missing org keys"))?;
+        let primary_seed = primary.xwing_secret().to_seed_bytes();
+        let primary_pk = primary.xwing_secret().public_key();
+        let mut primary_seed_hex = Zeroizing::new(hex::encode(primary_seed.as_ref()));
+
+        let id_seed = bundle.store_identity_sk().to_seed_bytes();
+        let is_zero_sentinel = id_seed.iter().fold(0_u8, |acc, &b| acc | b) == 0;
+        let store_identity_ed25519_seed_hex = if is_zero_sentinel {
+            None
+        } else {
+            let mut s = Zeroizing::new(hex::encode(id_seed.as_ref()));
+            Some(core::mem::take(&mut *s))
+        };
+
+        let mut org_keys = Vec::with_capacity(bundle.org_keys().len());
+        for entry in bundle.org_keys() {
+            let seed = entry.xwing_secret().to_seed_bytes();
+            let pk = entry.xwing_secret().public_key();
+            let mut seed_hex = Zeroizing::new(hex::encode(seed.as_ref()));
+            org_keys.push(RecoveredOrgKeyJson {
+                vault_role: entry.vault_role().as_u8(),
+                key_version: entry.key_version(),
+                xwing_seed_hex: core::mem::take(&mut *seed_hex),
+                xwing_public_key_hex: hex::encode(pk.to_bytes()),
+                xwing_key_id_hex: hex::encode(pk.key_id()),
+            });
+        }
+
+        let resp = UnwrapRecoveryBackupResponseJson {
+            tenant_id_hex: hex::encode(bundle.tenant_id()),
+            recovery_version: bundle.recovery_version(),
+            org_seed_hex: core::mem::take(&mut *primary_seed_hex),
+            org_public_key_hex: hex::encode(primary_pk.to_bytes()),
+            org_key_id_hex: hex::encode(primary_pk.key_id()),
+            store_identity_ed25519_seed_hex,
+            org_keys,
+        };
+        serde_json::to_string(&resp)
+            .map(Zeroizing::new)
+            .map_err(|_| String::from("failed to encode unwrapped recovery json"))
+    }
+
+    /// Wraps a VIP group's 32-byte X-Wing secret seed inside a domain-separated `RCVIP` v1
+    /// envelope for `1..=8` recipients (e.g. a VIP member's `XWingCustomerVault` or merchant
+    /// `XWingOrgKey`).
+    pub fn wrap_vip_group_key_json(req_json: &str) -> Result<String, String> {
+        let req: WrapVipGroupKeyRequestJson =
+            parse_control_json(req_json, "wrap VIP group key request")?;
+        let tenant_id = decode_hex_exact::<16>(&req.tenant_id_hex, "tenant_id")?;
+        let vip_group_id = decode_hex_exact::<16>(&req.vip_group_id_hex, "vip_group_id")?;
+        let privacy_tier = PrivacyTier::from_u8(req.privacy_tier).map_err(|e| e.to_string())?;
+        let vip_seed = decode_hex_secret_exact::<XWING_SECRET_SEED_LEN>(
+            &req.vip_group_seed_hex,
+            "vip_group_seed",
+        )?;
+        let (vip_secret, vip_public) =
+            XWingSecretKey::from_seed_slice(vip_seed.as_ref()).map_err(|e| e.to_string())?;
+
+        let parsed_recipients = parse_xwing_recipient_items(&req.recipients, 1, MAX_RECIPIENTS)?;
+        let specs = build_xwing_specs(&parsed_recipients);
+        let wrapped = wrap_vip_group_key(
+            tenant_id,
+            vip_group_id,
+            req.group_key_version,
+            privacy_tier,
+            &vip_secret,
+            &specs,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let resp = WrapVipGroupKeyResponseJson {
+            wrapped_envelope_hex: hex::encode(wrapped),
+            vip_group_id_hex: hex::encode(vip_group_id),
+            group_key_version: req.group_key_version,
+            vip_group_public_key_hex: hex::encode(vip_public.to_bytes()),
+            vip_group_key_id_hex: hex::encode(vip_public.key_id()),
+        };
+        serde_json::to_string(&resp)
+            .map_err(|_| String::from("failed to encode wrapped VIP group key json"))
+    }
 }
 
 /// Overwrites `buf` with zeroes in place via `zeroize`.
@@ -1043,6 +1965,141 @@ pub fn combine_shamir_shares_to_mnemonic_bytes(
     api::combine_shamir_shares_to_mnemonic_bytes(tenant_id_hex, share_wires_json)
         .map(unwrap_zeroizing_vec)
         .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Generates a fresh post-quantum X-Wing + Ed25519 staff keypair using platform CSPRNG (`getrandom`).
+///
+/// **JS boundary note:** Contains raw secret seeds in hex JSON; immediately wrap under the
+/// staff member's personal Vault KEK and discard the returned string.
+#[wasm_bindgen]
+pub fn generate_staff_keypair_json() -> Result<String, JsValue> {
+    api::generate_staff_keypair_json()
+        .map(unwrap_zeroizing_string)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Decrypts an `RCENC` v1 envelope strictly inside WASM using the store org X-Wing private seed.
+/// Callers MUST wipe the returned plaintext `Uint8Array` via [`wipe_bytes`] / `buf.fill(0)`.
+#[wasm_bindgen]
+pub fn decrypt_rcenc_org_key(
+    envelope_bytes: &[u8],
+    org_seed_hex: &str,
+    expected_context_json: &str,
+) -> Result<Vec<u8>, JsValue> {
+    api::decrypt_rcenc_org_key(envelope_bytes, org_seed_hex, expected_context_json)
+        .map(unwrap_zeroizing_vec)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Decrypts an `RCSTR` v1 stream (bounded by [`MAX_RCSTR_WASM_BYTES`]) strictly inside WASM using
+/// the store org X-Wing private seed.
+/// Callers MUST wipe the returned plaintext `Uint8Array` via [`wipe_bytes`] / `buf.fill(0)`.
+#[wasm_bindgen]
+pub fn decrypt_rcstr_org_key(
+    stream_bytes: &[u8],
+    org_seed_hex: &str,
+    expected_context_json: &str,
+) -> Result<Vec<u8>, JsValue> {
+    api::decrypt_rcstr_org_key(stream_bytes, org_seed_hex, expected_context_json)
+        .map(unwrap_zeroizing_vec)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Encrypts merchant private media or digital file bytes into a canonical `RCSTR` v1 stream.
+#[wasm_bindgen]
+pub fn encrypt_rcstr_private_media(
+    plaintext: &[u8],
+    recipients_json: &str,
+    context_json: &str,
+) -> Result<Vec<u8>, JsValue> {
+    api::encrypt_rcstr_private_media(plaintext, recipients_json, context_json)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Encrypts Private Product metadata into a password-protected `RCENC` v1 envelope under
+/// `Argon2idBudget::WASM_CLIENT`.
+#[wasm_bindgen]
+pub fn encrypt_private_product_password_js(
+    plaintext: &[u8],
+    password: &str,
+    context_json: &str,
+) -> Result<Vec<u8>, JsValue> {
+    api::encrypt_private_product_password_js(plaintext, password, context_json)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Encrypts Private Product metadata into a VIP Group `RCENC` v1 envelope.
+#[wasm_bindgen]
+pub fn encrypt_private_product_vip_js(
+    plaintext: &[u8],
+    vip_group_pk_hex: &str,
+    vip_group_id_hex: &str,
+    key_version: u32,
+    context_json: &str,
+) -> Result<Vec<u8>, JsValue> {
+    api::encrypt_private_product_vip_js(
+        plaintext,
+        vip_group_pk_hex,
+        vip_group_id_hex,
+        key_version,
+        context_json,
+    )
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Signs a genesis, appended, or identity-rotated `SklEntryV1` with an Ed25519 identity key.
+#[wasm_bindgen]
+pub fn sign_skl_entry_json(req_json: &str) -> Result<String, JsValue> {
+    api::sign_skl_entry_json(req_json).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Creates a signed `StaffGrantV1` + `RCSKW` v1 wrapped store organization key for a staff member.
+#[wasm_bindgen]
+pub fn wrap_staff_org_key_json(req_json: &str) -> Result<String, JsValue> {
+    api::wrap_staff_org_key_json(req_json).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Verifies a `StaffGrantV1` and unwraps an `RCSKW` v1 store organization key.
+///
+/// **JS boundary note:** Contains the unwrapped `org_xwing_seed_hex` in JSON; store strictly in
+/// client memory and wipe/discard immediately on vault lock.
+#[wasm_bindgen]
+pub fn unwrap_staff_org_key_json(req_json: &str) -> Result<String, JsValue> {
+    api::unwrap_staff_org_key_json(req_json)
+        .map(unwrap_zeroizing_string)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Wraps a store organization X-Wing seed into a BIP-39 authenticated `RCREC` v1 recovery blob.
+#[wasm_bindgen]
+pub fn wrap_recovery_backup_json(
+    mnemonic: &str,
+    org_seed_hex: &str,
+    tenant_id_hex: &str,
+) -> Result<String, JsValue> {
+    api::wrap_recovery_backup_json(mnemonic, org_seed_hex, tenant_id_hex)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Unwraps a BIP-39 authenticated `RCREC` v1 recovery blob.
+///
+/// **JS boundary note:** Contains recovered secret seeds in JSON; immediately re-wrap into the
+/// staff vault and discard the returned string.
+#[wasm_bindgen]
+pub fn unwrap_recovery_backup_json(
+    mnemonic: &str,
+    blob_hex: &str,
+    tenant_id_hex: &str,
+) -> Result<String, JsValue> {
+    api::unwrap_recovery_backup_json(mnemonic, blob_hex, tenant_id_hex)
+        .map(unwrap_zeroizing_string)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Wraps a VIP group secret seed for `1..=8` recipients (`RCVIP` v1).
+#[wasm_bindgen]
+pub fn wrap_vip_group_key_json(req_json: &str) -> Result<String, JsValue> {
+    api::wrap_vip_group_key_json(req_json).map_err(|e| JsValue::from_str(&e))
 }
 
 #[cfg(test)]
@@ -1451,6 +2508,824 @@ mod tests {
         .unwrap_or_default();
         assert!(oversized_err.contains("32 MiB"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn admin_generate_staff_keypair_json_roundtrip() -> Result<(), String> {
+        let kp1_str = api::generate_staff_keypair_json()?;
+        let kp2_str = api::generate_staff_keypair_json()?;
+        let kp1: serde_json::Value = serde_json::from_str(&kp1_str).map_err(|e| e.to_string())?;
+        let kp2: serde_json::Value = serde_json::from_str(&kp2_str).map_err(|e| e.to_string())?;
+
+        let xw_seed_hex = kp1["xwing_seed_hex"]
+            .as_str()
+            .ok_or_else(|| String::from("missing xwing_seed_hex"))?;
+        let xw_pk_hex = kp1["xwing_public_key_hex"]
+            .as_str()
+            .ok_or_else(|| String::from("missing xwing_public_key_hex"))?;
+        let xw_kid_hex = kp1["xwing_key_id_hex"]
+            .as_str()
+            .ok_or_else(|| String::from("missing xwing_key_id_hex"))?;
+        let ed_seed_hex = kp1["ed25519_seed_hex"]
+            .as_str()
+            .ok_or_else(|| String::from("missing ed25519_seed_hex"))?;
+        let ed_pk_hex = kp1["ed25519_public_key_hex"]
+            .as_str()
+            .ok_or_else(|| String::from("missing ed25519_public_key_hex"))?;
+        let ed_kid_hex = kp1["ed25519_key_id_hex"]
+            .as_str()
+            .ok_or_else(|| String::from("missing ed25519_key_id_hex"))?;
+
+        assert_eq!(xw_seed_hex.len(), 64);
+        assert_eq!(
+            xw_pk_hex.len(),
+            sovret_crypto_core::XWING_PUBLIC_KEY_LEN * 2
+        );
+        assert_eq!(xw_kid_hex.len(), 32);
+        assert_eq!(ed_seed_hex.len(), 64);
+        assert_eq!(ed_pk_hex.len(), 64);
+        assert_eq!(ed_kid_hex.len(), 32);
+        assert_ne!(kp1["xwing_seed_hex"], kp2["xwing_seed_hex"]);
+        assert_ne!(kp1["ed25519_seed_hex"], kp2["ed25519_seed_hex"]);
+
+        let xw_seed = hex::decode(xw_seed_hex).map_err(|e| e.to_string())?;
+        let (_sk, derived_xw_pk) =
+            XWingSecretKey::from_seed_slice(&xw_seed).map_err(|e| e.to_string())?;
+        assert_eq!(hex::encode(derived_xw_pk.to_bytes()), xw_pk_hex);
+        assert_eq!(hex::encode(derived_xw_pk.key_id()), xw_kid_hex);
+
+        let ed_seed = hex::decode(ed_seed_hex).map_err(|e| e.to_string())?;
+        let (_ed_sk, derived_ed_vk) =
+            Ed25519SigningKey::from_seed_slice(&ed_seed).map_err(|e| e.to_string())?;
+        assert_eq!(hex::encode(derived_ed_vk.to_bytes()), ed_pk_hex);
+        assert_eq!(hex::encode(derived_ed_vk.key_id()), ed_kid_hex);
+        Ok(())
+    }
+
+    #[test]
+    fn admin_decrypt_rcenc_org_key_and_fail_closed_checks() -> Result<(), String> {
+        let tenant_hex = hex::encode([0xA1_u8; 16]);
+        let other_tenant_hex = hex::encode([0xA2_u8; 16]);
+        let order_hex = hex::encode([0xB1_u8; 16]);
+        let (org_secret, org_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let (other_secret, _) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let org_seed = org_secret.to_seed_bytes();
+        let org_seed_hex = hex::encode(org_seed.as_ref());
+        let other_seed = other_secret.to_seed_bytes();
+        let other_seed_hex = hex::encode(other_seed.as_ref());
+
+        let recipients = serde_json::json!([{
+            "recipient_type": RecipientType::XWingOrgKey.as_u8(),
+            "key_id_hex": hex::encode(org_public.key_id()),
+            "key_version": 2,
+            "xwing_public_key_hex": hex::encode(org_public.to_bytes()),
+        }])
+        .to_string();
+        let plaintext = b"{\"customer\":\"Alice\",\"vat\":\"DE123\"}";
+        let envelope = api::encrypt_rcenc_xwing(
+            plaintext,
+            &tenant_hex,
+            &order_hex,
+            EnvelopeKind::OrderFulfillment.as_u8(),
+            PrivacyTier::Enhanced.as_u8(),
+            1,
+            &recipients,
+        )?;
+
+        // Auto-resolve slot key_version.
+        let ctx_auto = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": order_hex,
+            "envelope_kind": EnvelopeKind::OrderFulfillment.as_u8(),
+            "privacy_tier": PrivacyTier::Enhanced.as_u8(),
+            "schema_version": 1,
+        })
+        .to_string();
+        let pt_auto = api::decrypt_rcenc_org_key(&envelope, &org_seed_hex, &ctx_auto)?;
+        assert_eq!(pt_auto.as_slice(), plaintext);
+
+        // Explicit key_version match.
+        let ctx_explicit = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": order_hex,
+            "envelope_kind": EnvelopeKind::OrderFulfillment.as_u8(),
+            "privacy_tier": PrivacyTier::Enhanced.as_u8(),
+            "schema_version": 1,
+            "key_version": 2,
+        })
+        .to_string();
+        let pt_explicit = api::decrypt_rcenc_org_key(&envelope, &org_seed_hex, &ctx_explicit)?;
+        assert_eq!(pt_explicit.as_slice(), plaintext);
+
+        // Fail closed on wrong org seed, wrong key_version, key_version=0, wrong tenant, duplicate JSON key.
+        assert!(api::decrypt_rcenc_org_key(&envelope, &other_seed_hex, &ctx_auto).is_err());
+        let ctx_wrong_ver = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": order_hex,
+            "envelope_kind": EnvelopeKind::OrderFulfillment.as_u8(),
+            "privacy_tier": PrivacyTier::Enhanced.as_u8(),
+            "schema_version": 1,
+            "key_version": 1,
+        })
+        .to_string();
+        assert!(api::decrypt_rcenc_org_key(&envelope, &org_seed_hex, &ctx_wrong_ver).is_err());
+        let ctx_zero_ver = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": order_hex,
+            "envelope_kind": EnvelopeKind::OrderFulfillment.as_u8(),
+            "privacy_tier": PrivacyTier::Enhanced.as_u8(),
+            "schema_version": 1,
+            "key_version": 0,
+        })
+        .to_string();
+        assert!(api::decrypt_rcenc_org_key(&envelope, &org_seed_hex, &ctx_zero_ver).is_err());
+        let ctx_wrong_tenant = serde_json::json!({
+            "tenant_id_hex": other_tenant_hex,
+            "resource_id_hex": order_hex,
+            "envelope_kind": EnvelopeKind::OrderFulfillment.as_u8(),
+            "privacy_tier": PrivacyTier::Enhanced.as_u8(),
+            "schema_version": 1,
+        })
+        .to_string();
+        assert!(api::decrypt_rcenc_org_key(&envelope, &org_seed_hex, &ctx_wrong_tenant).is_err());
+        let dup_ctx = format!(
+            r#"{{"tenant_id_hex":"{tenant_hex}","tenant_id_hex":"{tenant_hex}","resource_id_hex":"{order_hex}","envelope_kind":1,"privacy_tier":2,"schema_version":1}}"#
+        );
+        assert!(api::decrypt_rcenc_org_key(&envelope, &org_seed_hex, &dup_ctx).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn admin_encrypt_and_decrypt_rcstr_private_media_and_caps() -> Result<(), String> {
+        let tenant_hex = hex::encode([0xC1_u8; 16]);
+        let file_hex = hex::encode([0xD1_u8; 16]);
+        let (org_secret, org_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let (other_secret, _) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let org_seed = org_secret.to_seed_bytes();
+        let org_seed_hex = hex::encode(org_seed.as_ref());
+        let other_seed = other_secret.to_seed_bytes();
+        let other_seed_hex = hex::encode(other_seed.as_ref());
+
+        let recipients = serde_json::json!([{
+            "recipient_type": RecipientType::XWingOrgKey.as_u8(),
+            "key_id_hex": hex::encode(org_public.key_id()),
+            "key_version": 3,
+            "xwing_public_key_hex": hex::encode(org_public.to_bytes()),
+        }])
+        .to_string();
+        let enc_ctx = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": file_hex,
+            "envelope_kind": EnvelopeKind::PrivateProduct.as_u8(),
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "schema_version": 1,
+            "chunk_size": sovret_crypto_core::MIN_CHUNK_SIZE,
+        })
+        .to_string();
+
+        // Multi-chunk media payload.
+        let min_chunk_usize =
+            usize::try_from(sovret_crypto_core::MIN_CHUNK_SIZE).map_err(|e| e.to_string())?;
+        let media_bytes = vec![0x5E_u8; min_chunk_usize * 2 + 137];
+        let stream = api::encrypt_rcstr_private_media(&media_bytes, &recipients, &enc_ctx)?;
+
+        let dec_ctx_auto = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": file_hex,
+            "envelope_kind": EnvelopeKind::PrivateProduct.as_u8(),
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "schema_version": 1,
+        })
+        .to_string();
+        let dec_pt = api::decrypt_rcstr_org_key(&stream, &org_seed_hex, &dec_ctx_auto)?;
+        assert_eq!(dec_pt.as_slice(), media_bytes.as_slice());
+
+        // Explicit key_version match + wrong seed / wrong key_version rejected.
+        let dec_ctx_explicit = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": file_hex,
+            "envelope_kind": EnvelopeKind::PrivateProduct.as_u8(),
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "schema_version": 1,
+            "key_version": 3,
+        })
+        .to_string();
+        assert_eq!(
+            api::decrypt_rcstr_org_key(&stream, &org_seed_hex, &dec_ctx_explicit)?.as_slice(),
+            media_bytes.as_slice()
+        );
+        assert!(api::decrypt_rcstr_org_key(&stream, &other_seed_hex, &dec_ctx_auto).is_err());
+
+        // Empty file round-trip.
+        let empty_stream = api::encrypt_rcstr_private_media(b"", &recipients, &enc_ctx)?;
+        let empty_pt = api::decrypt_rcstr_org_key(&empty_stream, &org_seed_hex, &dec_ctx_auto)?;
+        assert!(empty_pt.is_empty());
+
+        // Cross-protocol defense: RCSTR embedded RCENC prefix rejected by RCENC decrypt.
+        assert!(
+            api::decrypt_rcenc_org_key(
+                &stream[sovret_crypto_core::RCSTR_FIXED_HEADER_LEN..],
+                &org_seed_hex,
+                &dec_ctx_auto,
+            )
+            .is_err()
+        );
+
+        // Oversized stream rejected by MAX_RCSTR_WASM_BYTES cap before decapsulation.
+        let oversized = vec![0_u8; api::MAX_RCSTR_WASM_BYTES + 1];
+        let err = api::decrypt_rcstr_org_key(&oversized, &org_seed_hex, &dec_ctx_auto)
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("32 MiB"));
+        Ok(())
+    }
+
+    #[test]
+    fn admin_encrypt_private_product_password_js_roundtrip() -> Result<(), String> {
+        let tenant_hex = hex::encode([0xE1_u8; 16]);
+        let product_hex = hex::encode([0xE2_u8; 16]);
+        let (org_secret, org_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let org_seed = org_secret.to_seed_bytes();
+        let org_seed_hex = hex::encode(org_seed.as_ref());
+
+        let pw_ctx = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": product_hex,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "schema_version": 1,
+            "password_version": 2,
+            "argon2_m_cost_kib": MIN_ARGON2_M_COST_KIB,
+            "argon2_t_cost": MIN_ARGON2_T_COST,
+            "argon2_p_cost": MIN_ARGON2_P_COST,
+            "additional_recipients": [{
+                "recipient_type": RecipientType::XWingOrgKey.as_u8(),
+                "key_id_hex": hex::encode(org_public.key_id()),
+                "key_version": 1,
+                "xwing_public_key_hex": hex::encode(org_public.to_bytes()),
+            }],
+        })
+        .to_string();
+        let pw_envelope = api::encrypt_private_product_password_js(
+            b"vip-password-drop",
+            "secret-pw-99",
+            &pw_ctx,
+        )?;
+
+        // Buyer decrypts with password; merchant admin decrypts with org seed.
+        assert_eq!(
+            api::decrypt_private_product_password_bytes(
+                &pw_envelope,
+                &tenant_hex,
+                &product_hex,
+                PrivacyTier::Strict.as_u8(),
+                1,
+                "secret-pw-99",
+            )?
+            .as_slice(),
+            b"vip-password-drop"
+        );
+        let org_dec_ctx = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": product_hex,
+            "envelope_kind": EnvelopeKind::PrivateProduct.as_u8(),
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "schema_version": 1,
+        })
+        .to_string();
+        assert_eq!(
+            api::decrypt_rcenc_org_key(&pw_envelope, &org_seed_hex, &org_dec_ctx)?.as_slice(),
+            b"vip-password-drop"
+        );
+
+        // Exceeding WASM_CLIENT Argon2id budget or passing reserved schema_version fails closed.
+        let hostile_ctx = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": product_hex,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "schema_version": 1,
+            "argon2_m_cost_kib": sovret_crypto_core::MAX_ARGON2_M_COST_KIB,
+            "argon2_t_cost": sovret_crypto_core::MAX_ARGON2_T_COST,
+            "argon2_p_cost": 1,
+        })
+        .to_string();
+        assert!(
+            api::encrypt_private_product_password_js(b"x", "secret-pw-99", &hostile_ctx).is_err()
+        );
+        let reserved_ctx = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": product_hex,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "schema_version": sovret_crypto_core::VIP_GROUP_KEY_WRAP_SCHEMA_VERSION,
+        })
+        .to_string();
+        assert!(
+            api::encrypt_private_product_password_js(b"x", "secret-pw-99", &reserved_ctx).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn admin_encrypt_private_product_vip_js_roundtrip() -> Result<(), String> {
+        let tenant_hex = hex::encode([0xE1_u8; 16]);
+        let product_hex = hex::encode([0xE2_u8; 16]);
+        let vip_group_id_hex = hex::encode([0xE3_u8; 16]);
+        let (org_secret, org_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let org_seed = org_secret.to_seed_bytes();
+        let org_seed_hex = hex::encode(org_seed.as_ref());
+
+        let (vip_secret, vip_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let vip_frag =
+            VipInviteFragment::from_secret_key(4, &vip_secret).map_err(|e| e.to_string())?;
+        let vip_frag_str = vip_frag.to_url_fragment();
+        let vip_ctx = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": product_hex,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "schema_version": 1,
+            "envelope_kind": EnvelopeKind::PrivateProduct.as_u8(),
+            "additional_recipients": [{
+                "recipient_type": RecipientType::XWingOrgKey.as_u8(),
+                "key_id_hex": hex::encode(org_public.key_id()),
+                "key_version": 1,
+                "xwing_public_key_hex": hex::encode(org_public.to_bytes()),
+            }],
+        })
+        .to_string();
+        let vip_envelope = api::encrypt_private_product_vip_js(
+            b"vip-group-drop",
+            &hex::encode(vip_public.to_bytes()),
+            &vip_group_id_hex,
+            4,
+            &vip_ctx,
+        )?;
+        assert_eq!(
+            api::decrypt_private_product_vip_fragment_bytes(
+                &vip_envelope,
+                &tenant_hex,
+                &product_hex,
+                PrivacyTier::Strict.as_u8(),
+                1,
+                &vip_group_id_hex,
+                &vip_frag_str,
+            )?
+            .as_slice(),
+            b"vip-group-drop"
+        );
+        let org_dec_ctx = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "resource_id_hex": product_hex,
+            "envelope_kind": EnvelopeKind::PrivateProduct.as_u8(),
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "schema_version": 1,
+        })
+        .to_string();
+        assert_eq!(
+            api::decrypt_rcenc_org_key(&vip_envelope, &org_seed_hex, &org_dec_ctx)?.as_slice(),
+            b"vip-group-drop"
+        );
+        assert!(
+            api::encrypt_private_product_vip_js(
+                b"x",
+                &hex::encode(vip_public.to_bytes()),
+                &vip_group_id_hex,
+                0,
+                &vip_ctx,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn admin_sign_skl_entry_json_genesis_append_and_rotation() -> Result<(), String> {
+        let tenant_hex = hex::encode([0xF1_u8; 16]);
+        let (first_id_signing, _) = Ed25519SigningKey::generate().map_err(|e| e.to_string())?;
+        let (next_id_signing, next_id_verifying) =
+            Ed25519SigningKey::generate().map_err(|e| e.to_string())?;
+        let first_id_seed = first_id_signing.to_seed_bytes();
+        let next_id_seed = next_id_signing.to_seed_bytes();
+        let first_id_seed_hex = hex::encode(first_id_seed.as_ref());
+        let next_id_seed_hex = hex::encode(next_id_seed.as_ref());
+
+        let (_org1_sk, org1_pk) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let (_ful1_sk, ful1_pk) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let (_org2_sk, org2_pk) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+
+        // Genesis (seq=0, OrgMaster v1).
+        let req0 = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "vault_role": VaultRole::OrgMaster.as_u8(),
+            "xwing_pk_hex": hex::encode(org1_pk.to_bytes()),
+            "identity_ed25519_seed_hex": first_id_seed_hex,
+            "issued_at_unix": 1_800_000_000_u64,
+        })
+        .to_string();
+        let e0_str = api::sign_skl_entry_json(&req0)?;
+        let e0_val: serde_json::Value = serde_json::from_str(&e0_str).map_err(|e| e.to_string())?;
+        assert_eq!(e0_val["seq"], 0);
+        assert_eq!(e0_val["key_version"], 1);
+        assert!(e0_val["rotation_cross_signature_hex"].is_null());
+
+        // Append (seq=1, Fulfillment v1, same identity key).
+        let req1 = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "vault_role": VaultRole::Fulfillment.as_u8(),
+            "key_version": 1,
+            "xwing_pk_hex": hex::encode(ful1_pk.to_bytes()),
+            "identity_ed25519_seed_hex": first_id_seed_hex,
+            "issued_at_unix": 1_800_000_100_u64,
+            "prev_entry": e0_val,
+        })
+        .to_string();
+        let e1_str = api::sign_skl_entry_json(&req1)?;
+        let e1_val: serde_json::Value = serde_json::from_str(&e1_str).map_err(|e| e.to_string())?;
+        assert_eq!(e1_val["seq"], 1);
+
+        // Rotate identity key + OrgMaster v2 (seq=2).
+        let req2 = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "vault_role": VaultRole::OrgMaster.as_u8(),
+            "key_version": 2,
+            "xwing_pk_hex": hex::encode(org2_pk.to_bytes()),
+            "identity_ed25519_seed_hex": next_id_seed_hex,
+            "issued_at_unix": 1_800_000_200_u64,
+            "prev_entry": e1_val,
+            "prev_identity_ed25519_seed_hex": first_id_seed_hex,
+        })
+        .to_string();
+        let e2_str = api::sign_skl_entry_json(&req2)?;
+        let e2_val: serde_json::Value = serde_json::from_str(&e2_str).map_err(|e| e.to_string())?;
+        assert_eq!(e2_val["seq"], 2);
+        assert!(e2_val["rotation_cross_signature_hex"].is_string());
+
+        // Full 3-entry chain verifies cleanly through verify_skl_json.
+        let doc_json = serde_json::json!({
+            "entries": [e0_val, e1_val, e2_val],
+        })
+        .to_string();
+        let summary_str = api::verify_skl_json(&tenant_hex, &doc_json, None)?;
+        let summary: serde_json::Value =
+            serde_json::from_str(&summary_str).map_err(|e| e.to_string())?;
+        assert_eq!(summary["latest_seq"], 2);
+        assert_eq!(
+            summary["current_identity_pk_hex"],
+            hex::encode(next_id_verifying.to_bytes())
+        );
+        assert_eq!(summary["org_master"]["key_version"], 2);
+        assert_eq!(summary["fulfillment"]["key_version"], 1);
+
+        // Negative cases: genesis with key_version=2 and tampered prev_entry signature.
+        let bad_genesis_ver = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "vault_role": VaultRole::OrgMaster.as_u8(),
+            "key_version": 2,
+            "xwing_pk_hex": hex::encode(org1_pk.to_bytes()),
+            "identity_ed25519_seed_hex": first_id_seed_hex,
+            "issued_at_unix": 1_800_000_000_u64,
+        })
+        .to_string();
+        assert!(api::sign_skl_entry_json(&bad_genesis_ver).is_err());
+
+        let mut tampered_e0 =
+            serde_json::from_str::<serde_json::Value>(&e0_str).map_err(|e| e.to_string())?;
+        tampered_e0["signature_hex"] = serde_json::Value::String(hex::encode([0xFF_u8; 64]));
+        let req_bad_prev = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "vault_role": VaultRole::Fulfillment.as_u8(),
+            "key_version": 1,
+            "xwing_pk_hex": hex::encode(ful1_pk.to_bytes()),
+            "identity_ed25519_seed_hex": first_id_seed_hex,
+            "issued_at_unix": 1_800_000_100_u64,
+            "prev_entry": tampered_e0,
+        })
+        .to_string();
+        assert!(api::sign_skl_entry_json(&req_bad_prev).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn admin_wrap_and_unwrap_staff_org_key_json_roundtrip() -> Result<(), String> {
+        let tenant_hex = hex::encode([0x71_u8; 16]);
+        let grantor_id_hex = hex::encode([0x72_u8; 16]);
+        let target_id_hex = hex::encode([0x73_u8; 16]);
+
+        let grantor_kp: serde_json::Value =
+            serde_json::from_str(&api::generate_staff_keypair_json()?)
+                .map_err(|e| e.to_string())?;
+        let target_kp: serde_json::Value =
+            serde_json::from_str(&api::generate_staff_keypair_json()?)
+                .map_err(|e| e.to_string())?;
+        let (org_secret, org_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let (_wrong_org_sk, wrong_org_pk) =
+            XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let org_seed = org_secret.to_seed_bytes();
+        let org_seed_hex = hex::encode(org_seed.as_ref());
+
+        let wrap_req = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "vault_role": VaultRole::Fulfillment.as_u8(),
+            "store_key_ver": 2,
+            "org_xwing_seed_hex": org_seed_hex,
+            "target_staff_id_hex": target_id_hex,
+            "target_staff_key_version": 1,
+            "target_staff_xwing_pk_hex": target_kp["xwing_public_key_hex"],
+            "issued_at_unix": 1_800_000_500_u64,
+            "grantor_staff_id_hex": grantor_id_hex,
+            "grantor_ed25519_seed_hex": grantor_kp["ed25519_seed_hex"],
+        })
+        .to_string();
+        let wrap_resp_str = api::wrap_staff_org_key_json(&wrap_req)?;
+        let wrap_resp: serde_json::Value =
+            serde_json::from_str(&wrap_resp_str).map_err(|e| e.to_string())?;
+
+        let unwrap_req = serde_json::json!({
+            "grant_wire_hex": wrap_resp["grant_wire_hex"],
+            "wrapped_key_envelope_hex": wrap_resp["wrapped_key_envelope_hex"],
+            "grantor_ed25519_pk_hex": grantor_kp["ed25519_public_key_hex"],
+            "expected_grantor_staff_id_hex": grantor_id_hex,
+            "expected_tenant_id_hex": tenant_hex,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "expected_vault_role": VaultRole::Fulfillment.as_u8(),
+            "expected_store_key_ver": 2,
+            "expected_target_staff_id_hex": target_id_hex,
+            "target_staff_key_version": 1,
+            "target_staff_xwing_seed_hex": target_kp["xwing_seed_hex"],
+            "expected_org_pk_hex": hex::encode(org_public.to_bytes()),
+        })
+        .to_string();
+        let unwrapped_str = api::unwrap_staff_org_key_json(&unwrap_req)?;
+        let unwrapped: serde_json::Value =
+            serde_json::from_str(&unwrapped_str).map_err(|e| e.to_string())?;
+        assert_eq!(unwrapped["org_xwing_seed_hex"], org_seed_hex);
+        assert_eq!(
+            unwrapped["org_xwing_public_key_hex"],
+            hex::encode(org_public.to_bytes())
+        );
+        assert_eq!(
+            unwrapped["org_xwing_key_id_hex"],
+            hex::encode(org_public.key_id())
+        );
+        assert_eq!(unwrapped["vault_role"], VaultRole::Fulfillment.as_u8());
+        assert_eq!(unwrapped["store_key_ver"], 2);
+
+        // Fail closed on wrong expected_org_pk (SKL mismatch) and wrong grantor verifying key.
+        let bad_skl_req = serde_json::json!({
+            "grant_wire_hex": wrap_resp["grant_wire_hex"],
+            "wrapped_key_envelope_hex": wrap_resp["wrapped_key_envelope_hex"],
+            "grantor_ed25519_pk_hex": grantor_kp["ed25519_public_key_hex"],
+            "expected_grantor_staff_id_hex": grantor_id_hex,
+            "expected_tenant_id_hex": tenant_hex,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "expected_vault_role": VaultRole::Fulfillment.as_u8(),
+            "expected_store_key_ver": 2,
+            "expected_target_staff_id_hex": target_id_hex,
+            "target_staff_key_version": 1,
+            "target_staff_xwing_seed_hex": target_kp["xwing_seed_hex"],
+            "expected_org_pk_hex": hex::encode(wrong_org_pk.to_bytes()),
+        })
+        .to_string();
+        assert!(api::unwrap_staff_org_key_json(&bad_skl_req).is_err());
+
+        let bad_grantor_req = serde_json::json!({
+            "grant_wire_hex": wrap_resp["grant_wire_hex"],
+            "wrapped_key_envelope_hex": wrap_resp["wrapped_key_envelope_hex"],
+            "grantor_ed25519_pk_hex": target_kp["ed25519_public_key_hex"],
+            "expected_grantor_staff_id_hex": grantor_id_hex,
+            "expected_tenant_id_hex": tenant_hex,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "expected_vault_role": VaultRole::Fulfillment.as_u8(),
+            "expected_store_key_ver": 2,
+            "expected_target_staff_id_hex": target_id_hex,
+            "target_staff_key_version": 1,
+            "target_staff_xwing_seed_hex": target_kp["xwing_seed_hex"],
+            "expected_org_pk_hex": hex::encode(org_public.to_bytes()),
+        })
+        .to_string();
+        assert!(api::unwrap_staff_org_key_json(&bad_grantor_req).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn admin_wrap_and_unwrap_recovery_backup_json_roundtrip() -> Result<(), String> {
+        let tenant_id = [0x81_u8; 16];
+        let tenant_hex = hex::encode(tenant_id);
+        let other_tenant_hex = hex::encode([0x82_u8; 16]);
+        let mnemonic = api::generate_recovery_mnemonic()?;
+        let wrong_mnemonic = api::generate_recovery_mnemonic()?;
+        let (org_secret, org_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let org_seed = org_secret.to_seed_bytes();
+        let org_seed_hex = hex::encode(org_seed.as_ref());
+
+        let wrapped_str = api::wrap_recovery_backup_json(&mnemonic, &org_seed_hex, &tenant_hex)?;
+        let wrapped: serde_json::Value =
+            serde_json::from_str(&wrapped_str).map_err(|e| e.to_string())?;
+        let blob_hex = wrapped["blob_hex"]
+            .as_str()
+            .ok_or_else(|| String::from("missing blob_hex"))?;
+        assert_eq!(wrapped["recovery_version"], 1);
+        assert_eq!(wrapped["org_key_id_hex"], hex::encode(org_public.key_id()));
+
+        let unwrapped_str = api::unwrap_recovery_backup_json(&mnemonic, blob_hex, &tenant_hex)?;
+        let unwrapped: serde_json::Value =
+            serde_json::from_str(&unwrapped_str).map_err(|e| e.to_string())?;
+        assert_eq!(unwrapped["org_seed_hex"], org_seed_hex);
+        assert_eq!(
+            unwrapped["org_public_key_hex"],
+            hex::encode(org_public.to_bytes())
+        );
+        assert!(unwrapped["store_identity_ed25519_seed_hex"].is_null());
+        assert_eq!(unwrapped["org_keys"][0]["vault_role"], 1);
+        assert_eq!(unwrapped["org_keys"][0]["xwing_seed_hex"], org_seed_hex);
+
+        // Fail closed on wrong mnemonic, wrong tenant, and tampered/oversized blob.
+        assert!(api::unwrap_recovery_backup_json(&wrong_mnemonic, blob_hex, &tenant_hex).is_err());
+        assert!(api::unwrap_recovery_backup_json(&mnemonic, blob_hex, &other_tenant_hex).is_err());
+        let mut tampered_blob = hex::decode(blob_hex).map_err(|e| e.to_string())?;
+        let last_idx = tampered_blob.len().saturating_sub(1);
+        tampered_blob[last_idx] ^= 0x01;
+        assert!(
+            api::unwrap_recovery_backup_json(&mnemonic, &hex::encode(tampered_blob), &tenant_hex)
+                .is_err()
+        );
+        assert!(
+            api::unwrap_recovery_backup_json(&mnemonic, &"aa".repeat(1025), &tenant_hex).is_err()
+        );
+
+        // Also verifies unwrapping a full multi-role core RCREC bundle with real StoreIdentity SK.
+        let secret = sovret_crypto_core::RecoveryMasterSecret::from_mnemonic(&mnemonic)
+            .map_err(|e| e.to_string())?;
+        let (store_id_sk, _) = Ed25519SigningKey::generate().map_err(|e| e.to_string())?;
+        let (acc_sk, _) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let full_blob = sovret_crypto_core::wrap_recovery_backup(
+            &secret,
+            tenant_id,
+            PrivacyTier::Strict,
+            2,
+            &store_id_sk,
+            &[
+                sovret_crypto_core::OrgKeyBackupEntry {
+                    vault_role: VaultRole::OrgMaster,
+                    key_version: 3,
+                    xwing_secret: &org_secret,
+                },
+                sovret_crypto_core::OrgKeyBackupEntry {
+                    vault_role: VaultRole::Accounting,
+                    key_version: 1,
+                    xwing_secret: &acc_sk,
+                },
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let full_unwrapped_str =
+            api::unwrap_recovery_backup_json(&mnemonic, &hex::encode(full_blob), &tenant_hex)?;
+        let full_unwrapped: serde_json::Value =
+            serde_json::from_str(&full_unwrapped_str).map_err(|e| e.to_string())?;
+        assert_eq!(full_unwrapped["recovery_version"], 2);
+        assert_eq!(full_unwrapped["org_seed_hex"], org_seed_hex);
+        assert_eq!(
+            full_unwrapped["store_identity_ed25519_seed_hex"],
+            hex::encode(store_id_sk.to_seed_bytes().as_ref())
+        );
+        assert_eq!(full_unwrapped["org_keys"].as_array().map(Vec::len), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn admin_wrap_vip_group_key_json_roundtrip_and_guards() -> Result<(), String> {
+        let tenant_id = [0x91_u8; 16];
+        let vip_group_id = [0x92_u8; 16];
+        let tenant_hex = hex::encode(tenant_id);
+        let vip_group_hex = hex::encode(vip_group_id);
+
+        let (vip_secret, vip_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let vip_seed = vip_secret.to_seed_bytes();
+        let vip_seed_hex = hex::encode(vip_seed.as_ref());
+
+        let (org_secret, org_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let strict_id = StrictAccountId::generate().map_err(|e| e.to_string())?;
+        let member_vault = strict_id
+            .derive_vault(&tenant_id)
+            .map_err(|e| e.to_string())?;
+
+        let req = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "vip_group_id_hex": vip_group_hex,
+            "group_key_version": 2,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "vip_group_seed_hex": vip_seed_hex,
+            "recipients": [
+                {
+                    "recipient_type": RecipientType::XWingCustomerVault.as_u8(),
+                    "key_id_hex": hex::encode(member_vault.xwing_public().key_id()),
+                    "key_version": 1,
+                    "xwing_public_key_hex": hex::encode(member_vault.xwing_public().to_bytes()),
+                },
+                {
+                    "recipient_type": RecipientType::XWingOrgKey.as_u8(),
+                    "key_id_hex": hex::encode(org_public.key_id()),
+                    "key_version": 1,
+                    "xwing_public_key_hex": hex::encode(org_public.to_bytes()),
+                }
+            ]
+        })
+        .to_string();
+        let resp: serde_json::Value = serde_json::from_str(&api::wrap_vip_group_key_json(&req)?)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resp["group_key_version"], 2);
+        assert_eq!(
+            resp["vip_group_public_key_hex"],
+            hex::encode(vip_public.to_bytes())
+        );
+        let envelope_bytes = hex::decode(
+            resp["wrapped_envelope_hex"]
+                .as_str()
+                .ok_or_else(|| String::from("missing wrapped_envelope_hex"))?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Both VIP member and store org can unwrap RCVIP and recover exact VIP group keypair.
+        let (member_recovered_secret, member_recovered_public) =
+            sovret_crypto_core::unwrap_vip_group_key(
+                &envelope_bytes,
+                tenant_id,
+                vip_group_id,
+                2,
+                PrivacyTier::Strict,
+                &member_vault.recipient_credential(1),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            member_recovered_secret.to_seed_bytes().as_slice(),
+            vip_seed.as_slice()
+        );
+        assert_eq!(member_recovered_public, vip_public);
+
+        let (org_recovered_secret, org_recovered_public) =
+            sovret_crypto_core::unwrap_vip_group_key(
+                &envelope_bytes,
+                tenant_id,
+                vip_group_id,
+                2,
+                PrivacyTier::Strict,
+                &sovret_crypto_core::RecipientCredential::XWing {
+                    recipient_type: RecipientType::XWingOrgKey,
+                    key_id: org_public.key_id(),
+                    key_version: 1,
+                    secret_key: &org_secret,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            org_recovered_secret.to_seed_bytes().as_slice(),
+            vip_seed.as_slice()
+        );
+        assert_eq!(org_recovered_public, vip_public);
+        Ok(())
+    }
+
+    #[test]
+    fn admin_wrap_vip_group_key_json_rejects_invalid_targets_and_versions() -> Result<(), String> {
+        let tenant_hex = hex::encode([0x93_u8; 16]);
+        let vip_group_hex = hex::encode([0x94_u8; 16]);
+        let (vip_secret, vip_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let vip_seed = vip_secret.to_seed_bytes();
+        let vip_seed_hex = hex::encode(vip_seed.as_ref());
+        let (_org_secret, org_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+
+        // Rejects self-wrapping to XWingVipGroup (4) and key_version == 0.
+        let bad_self_wrap = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "vip_group_id_hex": vip_group_hex,
+            "group_key_version": 1,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "vip_group_seed_hex": vip_seed_hex,
+            "recipients": [{
+                "recipient_type": RecipientType::XWingVipGroup.as_u8(),
+                "key_id_hex": vip_group_hex,
+                "key_version": 1,
+                "xwing_public_key_hex": hex::encode(vip_public.to_bytes()),
+            }]
+        })
+        .to_string();
+        assert!(api::wrap_vip_group_key_json(&bad_self_wrap).is_err());
+
+        let bad_zero_ver = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "vip_group_id_hex": vip_group_hex,
+            "group_key_version": 0,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "vip_group_seed_hex": vip_seed_hex,
+            "recipients": [{
+                "recipient_type": RecipientType::XWingOrgKey.as_u8(),
+                "key_id_hex": hex::encode(org_public.key_id()),
+                "key_version": 1,
+                "xwing_public_key_hex": hex::encode(org_public.to_bytes()),
+            }]
+        })
+        .to_string();
+        assert!(api::wrap_vip_group_key_json(&bad_zero_ver).is_err());
         Ok(())
     }
 }

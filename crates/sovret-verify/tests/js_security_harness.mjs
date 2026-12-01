@@ -242,6 +242,7 @@ function createDomEnvironment({
       self.#attrs.set(lower, new FakeAttr(name, val));
       if (lower === "value") self.value = String(val);
       if (lower === "hidden") self.hidden = true;
+      if (lower === "disabled") self.disabled = true;
     }
     hasAttribute(name) {
       return unwrapEl(this).#attrs.has(String(name).toLowerCase());
@@ -251,6 +252,7 @@ function createDomEnvironment({
       const lower = String(name).toLowerCase();
       self.#attrs.delete(lower);
       if (lower === "hidden") self.hidden = false;
+      if (lower === "disabled") self.disabled = false;
     }
     remove() {
       const self = unwrapEl(this);
@@ -414,13 +416,24 @@ function createDomEnvironment({
       if (unwrapEl(el).tagName !== tagMatch[0].toUpperCase()) return false;
       rem = rem.slice(tagMatch[0].length);
     }
-    const attrRe = /\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g;
+    const classRe = /\.([a-zA-Z0-9_-]+)/g;
+    let cm;
+    const withoutAttrs = rem.replace(/\[[^\]]*\]/g, "");
+    while ((cm = classRe.exec(withoutAttrs)) !== null) {
+      const clsList = (el.getAttribute("class") || "").trim().split(/\s+/).filter(Boolean);
+      if (!clsList.includes(cm[1])) return false;
+    }
+    const attrRe = /\[([a-zA-Z0-9_-]+)(?:(\*?=)(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g;
     let m;
     while ((m = attrRe.exec(rem)) !== null) {
       const attrName = m[1];
-      const expected = m[2] ?? m[3] ?? m[4];
-      if (expected === undefined) {
+      const op = m[2];
+      const expected = m[3] ?? m[4] ?? m[5];
+      if (op === undefined) {
         if (!el.hasAttribute(attrName)) return false;
+      } else if (op === "*=") {
+        const actual = el.getAttribute(attrName);
+        if (actual === null || !actual.includes(expected)) return false;
       } else if (el.getAttribute(attrName) !== expected) {
         return false;
       }
@@ -663,6 +676,13 @@ function createDomEnvironment({
 
   const historyObj = {
     replaceState(state, title, nextUrl) {
+      historyCalls.push(String(nextUrl));
+      const u = new URL(String(nextUrl), parsedLoc.origin);
+      locationObj.pathname = u.pathname;
+      locationObj.search = u.search;
+      locationObj.hash = u.hash;
+    },
+    pushState(state, title, nextUrl) {
       historyCalls.push(String(nextUrl));
       const u = new URL(String(nextUrl), parsedLoc.origin);
       locationObj.pathname = u.pathname;
@@ -1260,6 +1280,17 @@ async function main() {
         if (href.includes("/.well-known/sovret-skl.json")) {
           return { ok: true, status: 200, text: async () => activeSklText };
         }
+        if (href.includes("/api/v1/store/pow/challenge")) {
+          assert.ok(href.includes("scope=checkout"), "checkout MUST request scope=checkout PoW");
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              session_nonce: "checkout-pow-sess-1",
+              challenge: vectors.altcha_challenge,
+            }),
+          };
+        }
         if (href.includes("/api/v1/store/checkout")) {
           postedCheckoutBody = JSON.parse(opts.body);
           return { ok: true, status: 200, json: async () => ({ order_number: "SOV-1" }) };
@@ -1270,16 +1301,27 @@ async function main() {
     env.parseSimpleHtmlInto(
       env.document.body,
       [
-        `<form id="sovret-checkout-form" data-order-id-hex="${vectors.order_id_hex}" data-currency="EUR" data-lines-json='[{"variant_id":"v1","quantity":1}]'>`,
-        '  <input name="full_name" value="Ada Lovelace">',
-        `  <input name="strict_account_id" value="${vectors.strict_account_id}">`,
-        '  <button type="submit">Pay</button>',
+        `<form id="sovret-checkout-form" method="dialog" data-order-id-hex="${vectors.order_id_hex}" data-order-id-token="v1.1800000000.testmac" data-currency="EUR" data-lines-json='[{"variant_id":"v1","quantity":1}]'>`,
+        '  <input data-sovret-field="full_name" value="Ada Lovelace">',
+        `  <input id="sovret-strict-account-id" data-sovret-field="strict_account_id" value="${vectors.strict_account_id}">`,
+        '  <button id="sovret-checkout-submit" type="submit" disabled>Pay</button>',
         "</form>",
         '<span id="sovret-checkout-status"></span>',
       ].join(""),
     );
+    assert.equal(
+      env.document.getElementById("sovret-checkout-submit").disabled,
+      true,
+      "HIGH-6: checkout submit starts disabled before JS wires handler",
+    );
     env.evalScript(jsFiles.datastar);
+    env.evalScript(jsFiles.live);
     env.evalScript(jsFiles.checkout);
+    assert.equal(
+      env.document.getElementById("sovret-checkout-submit").disabled,
+      false,
+      "HIGH-6: checkout submit re-enabled once JS listener is attached",
+    );
     const form = env.document.getElementById("sovret-checkout-form");
 
     // M-1: even if encrypt throws midway, ptBytes is wiped in finally!
@@ -1294,6 +1336,10 @@ async function main() {
     await form.dispatchAsync({ type: "submit", preventDefault() {} });
     assert.equal(wipedBuffersCount, 2);
     assert.equal(encryptCalls.length, 2);
+    assert.ok(
+      encryptCalls[0].plaintext_utf8.includes("Ada Lovelace"),
+      "HIGH-6: data-sovret-field inputs encrypted into RCENC envelope",
+    );
     assert.equal(encryptCalls[0].kind, 1);
     assert.equal(encryptCalls[0].resource_id_hex, vectors.order_id_hex);
     assert.deepEqual(
@@ -1309,6 +1355,13 @@ async function main() {
       "OrderAccounting MUST only contain recipient_type 0x01",
     );
     assert.equal(postedCheckoutBody.order_id, vectors.order_id_hex);
+    assert.equal(postedCheckoutBody.order_id_token, "v1.1800000000.testmac");
+    assert.equal(postedCheckoutBody.pow_session_nonce, "checkout-pow-sess-1");
+    assert.ok(
+      typeof postedCheckoutBody.pow_payload_b64 === "string" &&
+        postedCheckoutBody.pow_payload_b64.length > 0,
+      "HIGH-4: checkout attaches solved PoW payload",
+    );
     assert.equal(postedCheckoutBody.full_name, undefined, "Strict checkout sends zero plaintext PII");
 
     const pinnedKey = "sovret_skl_checkpoint:" + vectors.tenant_id_hex;
@@ -1571,6 +1624,333 @@ async function main() {
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(rcstrDecryptEntered, false, ">33 MiB stream aborted before WASM");
     assert.equal(streamCancelled, true);
+  }
+
+  // =========================================================================
+  // 7. HIGH-5 + HIGH-6 (`portal.js`): Fail closed on server-claimed privacy_tier
+  //    downgrade (`strict`/`enhanced` -> `legacy`) & re-enable SSR disabled lookup btn
+  // =========================================================================
+  for (const pageTier of ["strict", "enhanced"]) {
+    let messagePostCount = 0;
+    const downgradeEnv = createDomEnvironment({
+      url: "https://store.example/portal",
+      htmlDataset: {
+        privacyTier: pageTier,
+        tenantIdHex: vectors.tenant_id_hex,
+        wasmJsPath: "/assets/v0.1.0/sovret_crypto_wasm.js",
+        wasmBinPath: "/assets/v0.1.0/sovret_crypto_wasm_bg.wasm",
+      },
+      fetchImpl: async (href) => {
+        if (href.includes("/api/v1/store/portal/order")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              order_id_hex: vectors.order_id_hex,
+              order_number: "SOV-DOWNGRADE-1",
+              status: "paid",
+              currency: "EUR",
+              total_minor: 5000,
+              privacy_tier: "legacy",
+              digital_files: [
+                {
+                  filename: "secret.bin",
+                  is_e2ee_rcstr: false,
+                  download_url: "/api/v1/store/portal/files/1",
+                },
+              ],
+            }),
+          };
+        }
+        if (href.includes("/api/v1/store/portal/messages")) {
+          messagePostCount += 1;
+          return { ok: true, status: 200, json: async () => ({}) };
+        }
+        throw new Error("unexpected URL " + href);
+      },
+    });
+    downgradeEnv.parseSimpleHtmlInto(
+      downgradeEnv.document.body,
+      [
+        '<form id="sovret-portal-lookup-form" method="dialog">',
+        '  <input id="sovret-portal-token-input" data-sovret-field="portal_token" value="ptok-valid-123">',
+        '  <button id="lookup-btn" type="submit" disabled>Look Up</button>',
+        "</form>",
+        '<p id="sovret-portal-lookup-status"></p>',
+        '<div id="sovret-portal-live-root" hidden></div>',
+      ].join(""),
+    );
+    assert.equal(
+      downgradeEnv.document.getElementById("lookup-btn").disabled,
+      true,
+      "HIGH-6: lookup submit starts disabled",
+    );
+    downgradeEnv.evalScript(jsFiles.portal);
+    assert.equal(
+      downgradeEnv.document.getElementById("lookup-btn").disabled,
+      false,
+      "HIGH-6: lookup submit re-enabled once portal.js wires handler",
+    );
+    await downgradeEnv.document
+      .getElementById("sovret-portal-lookup-form")
+      .dispatchAsync({ type: "submit", preventDefault() {} });
+
+    const liveRoot = downgradeEnv.document.getElementById("sovret-portal-live-root");
+    assert.ok(
+      liveRoot.querySelector("[data-sovret-tier-downgrade-error='true']"),
+      `HIGH-5 (${pageTier}): downgrade to legacy MUST fail closed with alert`,
+    );
+    assert.equal(
+      liveRoot.querySelector("#sovret-portal-message-form"),
+      null,
+      `HIGH-5 (${pageTier}): zero plaintext message composer rendered on downgrade`,
+    );
+    assert.equal(
+      liveRoot.querySelectorAll("a").length,
+      0,
+      `HIGH-5 (${pageTier}): zero plaintext download links rendered on downgrade`,
+    );
+    assert.equal(messagePostCount, 0);
+  }
+
+  // =========================================================================
+  // 8. MEDIUM-2 (`storefront-live.js`): Hard-nav isolation out of WASM / portal /
+  //    checkout / private / share-sandbox pages, percent-decoded hard-nav paths,
+  //    and fail-closed missing Content-Type rejection
+  // =========================================================================
+  {
+    // 8a. Public browsing page allows soft nav to public routes, but blocks percent-encoded
+    //     or malformed hard-nav destinations and rejects missing Content-Type responses.
+    let softFetchCount = 0;
+    let assignedUrl = null;
+    const pubEnv = createDomEnvironment({
+      url: "https://store.example/",
+      fetchImpl: async () => {
+        softFetchCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          text: async () =>
+            '<html><body><main id="main-content"><p>Should not swap</p></main></body></html>',
+        };
+      },
+    });
+    pubEnv.window.location.assign = (u) => {
+      assignedUrl = u;
+    };
+    pubEnv.parseSimpleHtmlInto(
+      pubEnv.document.body,
+      '<main id="main-content"><a id="pub-link" href="/collections/all">Shop</a></main>',
+    );
+    pubEnv.evalScript(jsFiles.datastar);
+    pubEnv.evalScript(jsFiles.live);
+
+    assert.equal(pubEnv.window.SovretLive.isSoftNavEligible("/collections/all"), true);
+    assert.equal(pubEnv.window.SovretLive.isSoftNavEligible("/%63heckout"), false);
+    assert.equal(pubEnv.window.SovretLive.isSoftNavEligible("/%70ortal"), false);
+    assert.equal(pubEnv.window.SovretLive.isSoftNavEligible("/en/%63heckout"), false);
+    assert.equal(pubEnv.window.SovretLive.isSoftNavEligible("/%ZZbad"), false);
+
+    // Clicking a public link whose response omits Content-Type must fail closed to hard navigation!
+    let prevented = false;
+    await pubEnv.document.getElementById("pub-link").dispatchAsync({
+      type: "click",
+      bubbles: true,
+      button: 0,
+      defaultPrevented: false,
+      preventDefault() {
+        prevented = true;
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(prevented, true);
+    assert.equal(softFetchCount, 1);
+    assert.equal(
+      assignedUrl,
+      "/collections/all",
+      "missing Content-Type MUST fail closed to full hard navigation",
+    );
+
+    // 8b. Navigating OUT of /portal, /checkout, /themes/share/{tok}, data-requires-full-nav="1",
+    //     .sv-sandbox-bar, or private unlock / checkout.js pages MUST NOT soft-nav or prefetch!
+    const hardOriginCases = [
+      { name: "portal path", url: "https://store.example/portal", dataset: {}, body: "" },
+      { name: "checkout path", url: "https://store.example/checkout", dataset: {}, body: "" },
+      {
+        name: "theme share path",
+        url: "https://store.example/themes/share/tok123",
+        dataset: {},
+        body: "",
+      },
+      {
+        name: "data-requires-full-nav=1",
+        url: "https://store.example/vip-product",
+        dataset: { requiresFullNav: "1" },
+        body: "",
+      },
+      {
+        name: "sandbox bar DOM",
+        url: "https://store.example/preview",
+        dataset: {},
+        body: '<div class="sv-sandbox-bar">Sandbox</div>',
+      },
+      {
+        name: "private unlock DOM",
+        url: "https://store.example/secret-drop",
+        dataset: {},
+        body: '<div data-sovret-private-unlock="1"></div>',
+      },
+      {
+        name: "checkout.js script tag",
+        url: "https://store.example/private-blog",
+        dataset: {},
+        body: '<script src="/assets/v0.1.0/checkout.js"></script>',
+      },
+    ];
+    for (const tc of hardOriginCases) {
+      let fetches = 0;
+      const env = createDomEnvironment({
+        url: tc.url,
+        htmlDataset: tc.dataset,
+        fetchImpl: async () => {
+          fetches += 1;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "text/html" },
+            text: async () => '<main id="main-content"></main>',
+          };
+        },
+      });
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        tc.body + '<main id="main-content"><a id="nav-home" href="/collections/all">Shop</a></main>',
+      );
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      assert.equal(
+        env.window.SovretLive.isSoftNavEligible("/collections/all"),
+        false,
+        `MEDIUM-2 (${tc.name}): soft nav MUST be disabled when leaving hard-nav/WASM page`,
+      );
+      assert.equal(
+        env.window.SovretLive.isSoftNavEligible("/"),
+        false,
+        `MEDIUM-2 (${tc.name}): soft nav to / MUST be disabled`,
+      );
+
+      let clickPrevented = false;
+      await env.document.getElementById("nav-home").dispatchAsync({
+        type: "click",
+        bubbles: true,
+        button: 0,
+        defaultPrevented: false,
+        preventDefault() {
+          clickPrevented = true;
+        },
+      });
+      await env.document.getElementById("nav-home").dispatchAsync({
+        type: "mousedown",
+        bubbles: true,
+        button: 0,
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(
+        clickPrevented,
+        false,
+        `MEDIUM-2 (${tc.name}): click MUST allow full browser navigation (no preventDefault)`,
+      );
+      assert.equal(
+        fetches,
+        0,
+        `MEDIUM-2 (${tc.name}): zero soft-nav / prefetch fetches allowed on hard-nav page`,
+      );
+    }
+  }
+
+  // =========================================================================
+  // 9. Soft-nav hover prefetch (`storefront-live.js`): match <picture> format
+  //    negotiation (JXL -> AVIF -> WebP) and never guess AVIF when unknown.
+  // =========================================================================
+  {
+    const pdpHtml =
+      '<!doctype html><html><head><title>Hoodie</title></head><body>' +
+      '<main id="main-content"><picture>' +
+      '<source type="image/jxl" srcset="/media/hoodie-12345678.jxl">' +
+      '<source type="image/avif" srcset="/media/hoodie-12345678.avif">' +
+      '<source type="image/webp" srcset="/media/hoodie-12345678.webp">' +
+      '<img src="/media/hoodie-12345678.webp" alt="Hoodie">' +
+      '</picture></main></body></html>';
+
+    async function runPrefetchCase(currentPageHtml, currentImgSrc) {
+      const preloaded = [];
+      const env = createDomEnvironment({
+        url: "https://store.example/",
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          url: "https://store.example/hoodie",
+          headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/html; charset=utf-8" : null) },
+          text: async () => pdpHtml,
+        }),
+      });
+      env.window.Image = function FakeImage() {
+        return {
+          set src(v) {
+            preloaded.push(String(v));
+          },
+        };
+      };
+      env.parseSimpleHtmlInto(env.document.body, currentPageHtml);
+      if (currentImgSrc !== null) {
+        const curImg = env.document.querySelector("picture img");
+        if (curImg) curImg.currentSrc = currentImgSrc;
+      }
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      await env.document.getElementById("pdp-link").dispatchAsync({
+        type: "mousedown",
+        bubbles: true,
+        button: 0,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      return preloaded;
+    }
+
+    const homePicHtml =
+      '<main id="main-content"><picture>' +
+      '<source type="image/jxl" srcset="/media/card-12345678.jxl">' +
+      '<source type="image/avif" srcset="/media/card-12345678.avif">' +
+      '<source type="image/webp" srcset="/media/card-12345678.webp">' +
+      '<img src="/media/card-12345678.webp" alt="Card">' +
+      '</picture><a id="pdp-link" href="/hoodie">Hoodie</a></main>';
+
+    // 9a. Browser picked JXL on homepage -> prefetches ONLY JXL on PDP link.
+    assert.deepEqual(
+      await runPrefetchCase(homePicHtml, "https://store.example/media/card-12345678.jxl"),
+      ["/media/hoodie-12345678.jxl"],
+      "JXL-capable browser MUST prefetch only .jxl",
+    );
+
+    // 9b. Browser skipped JXL and picked AVIF -> prefetches ONLY AVIF on PDP link.
+    assert.deepEqual(
+      await runPrefetchCase(homePicHtml, "https://store.example/media/card-12345678.avif"),
+      ["/media/hoodie-12345678.avif"],
+      "AVIF-only browser MUST prefetch only .avif",
+    );
+
+    // 9c. No <picture> has resolved currentSrc yet (e.g. text-only page) -> MUST NOT guess AVIF.
+    assert.deepEqual(
+      await runPrefetchCase(
+        '<main id="main-content"><a id="pdp-link" href="/hoodie">Hoodie</a></main>',
+        null,
+      ),
+      [],
+      "unknown picture format support MUST NOT speculatively prefetch AVIF",
+    );
   }
 
   process.stdout.write(
