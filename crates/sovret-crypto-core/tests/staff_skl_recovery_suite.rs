@@ -1050,6 +1050,68 @@ fn bip39_official_trezor_256bit_vectors_validation_and_recovery_bundle()
         unwrap_recovery_backup(&backup_ct, &wrong_secret, &tenant_a, PrivacyTier::Strict, 1).err(),
         Some(CryptoError::DecryptionFailed)
     );
+
+    // SEC-H5: All-zero Ed25519 identity seed MUST be rejected on both wrap and unwrap.
+    let (zero_id_sk, _) = Ed25519SigningKey::from_seed_slice(&[0_u8; 32])?;
+    assert_eq!(
+        wrap_recovery_backup(
+            &secret,
+            tenant_a,
+            PrivacyTier::Strict,
+            1,
+            &zero_id_sk,
+            &[OrgKeyBackupEntry {
+                vault_role: VaultRole::OrgMaster,
+                key_version: 1,
+                xwing_secret: &org_sk,
+            }],
+        )
+        .err(),
+        Some(CryptoError::InvalidSecretKey)
+    );
+    let mut forged_zero_pt = Vec::with_capacity(
+        sovret_crypto_core::RECOVERY_BACKUP_HEADER_LEN
+            + sovret_crypto_core::RECOVERY_BACKUP_ENTRY_LEN,
+    );
+    forged_zero_pt.extend_from_slice(sovret_crypto_core::RECOVERY_BACKUP_MAGIC);
+    forged_zero_pt.push(sovret_crypto_core::RECOVERY_BACKUP_VERSION_V1);
+    forged_zero_pt.extend_from_slice(&tenant_a);
+    forged_zero_pt.extend_from_slice(&1_u32.to_be_bytes());
+    forged_zero_pt.extend_from_slice(&[0_u8; 32]);
+    forged_zero_pt.push(1_u8);
+    forged_zero_pt.push(VaultRole::OrgMaster.as_u8());
+    forged_zero_pt.extend_from_slice(&1_u32.to_be_bytes());
+    forged_zero_pt.extend_from_slice(org_sk.to_seed_bytes().as_ref());
+    let rec_kek = secret.derive_recovery_kek(&tenant_a)?;
+    let forged_zero_blob = sovret_crypto_core::encrypt(
+        &forged_zero_pt,
+        &sovret_crypto_core::EnvelopeContext {
+            envelope_kind: sovret_crypto_core::EnvelopeKind::RecoveryBackup,
+            tenant_id: tenant_a,
+            resource_id: tenant_a,
+            privacy_tier: PrivacyTier::Strict,
+            schema_version: sovret_crypto_core::RECOVERY_BACKUP_SCHEMA_VERSION,
+        },
+        sovret_crypto_core::EnvelopeFlags::default(),
+        &[sovret_crypto_core::RecipientSpec::SymmetricKek {
+            recipient_type: sovret_crypto_core::RecipientType::RecoveryBip39,
+            key_id: tenant_a,
+            key_version: 1,
+            kem_data: &[],
+            kek: &rec_kek,
+        }],
+    )?;
+    assert_eq!(
+        unwrap_recovery_backup(
+            &forged_zero_blob,
+            &secret,
+            &tenant_a,
+            PrivacyTier::Strict,
+            1
+        )
+        .err(),
+        Some(CryptoError::InvalidRecoveryPayload)
+    );
     assert_eq!(
         wrap_recovery_backup(&secret, tenant_a, PrivacyTier::Strict, 1, &id_sk, &[]).err(),
         Some(CryptoError::InvalidRecoveryPayload)

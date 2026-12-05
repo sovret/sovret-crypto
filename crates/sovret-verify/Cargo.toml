@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 base64ct.workspace = true
-blake3.workspace = true
 clap.workspace = true
 der.workspace = true
 hex.workspace = true

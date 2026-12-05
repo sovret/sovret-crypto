@@ -6,7 +6,8 @@ use der::{
     Any, Decode, Encode, Header, Length, Reader, Sequence, SliceReader, Tag, TagNumber, Tagged,
 };
 use p256::ecdsa::{
-    DerSignature as P256DerSignature, VerifyingKey as P256VerifyingKey, signature::Verifier as _,
+    DerSignature as P256DerSignature, VerifyingKey as P256VerifyingKey,
+    signature::{Verifier as _, hazmat::PrehashVerifier as _},
 };
 use p256::pkcs8::DecodePublicKey as _;
 use p384::ecdsa::{DerSignature as P384DerSignature, VerifyingKey as P384VerifyingKey};
@@ -46,6 +47,7 @@ const OID_CURVE_P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.1
 const OID_CURVE_P384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 const OID_ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 const OID_ECDSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
+const OID_ECDSA_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.4");
 const OID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
 const OID_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.2");
 const OID_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
@@ -309,6 +311,44 @@ impl ParsedPublicKey {
         }
     }
 
+    fn verify_ecdsa_with_digest_oid(
+        &self,
+        digest_oid: ObjectIdentifier,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), VerifyError> {
+        let digest = hash_with_oid(digest_oid, message)?;
+        match self {
+            Self::P256(vk) => {
+                let sig = P256DerSignature::from_bytes(signature).map_err(|_| {
+                    VerifyError::SigstoreVerificationFailed(
+                        "malformed ECDSA P-256 DER signature".to_owned(),
+                    )
+                })?;
+                vk.verify_prehash(&digest, &sig).map_err(|_| {
+                    VerifyError::SigstoreVerificationFailed(
+                        "ECDSA P-256 prehash signature verification failed".to_owned(),
+                    )
+                })
+            }
+            Self::P384(vk) => {
+                let sig = P384DerSignature::from_bytes(signature).map_err(|_| {
+                    VerifyError::SigstoreVerificationFailed(
+                        "malformed ECDSA P-384 DER signature".to_owned(),
+                    )
+                })?;
+                vk.verify_prehash(&digest, &sig).map_err(|_| {
+                    VerifyError::SigstoreVerificationFailed(
+                        "ECDSA P-384 prehash signature verification failed".to_owned(),
+                    )
+                })
+            }
+            Self::Ed25519(_) => Err(VerifyError::SigstoreVerificationFailed(
+                "ECDSA signature algorithm not valid for Ed25519 key".to_owned(),
+            )),
+        }
+    }
+
     fn matches_sig_alg(&self, sig_alg_oid: ObjectIdentifier) -> bool {
         match self {
             Self::Ed25519(_) => sig_alg_oid == OID_ED25519,
@@ -318,11 +358,12 @@ impl ParsedPublicKey {
     }
 }
 
-/// Parsed Sigstore `TrustedRoot` containing verified Fulcio CA chains, RFC 3161 Timestamp
-/// Authorities, and Rekor v1/v2 transparency log keys.
+/// Parsed Sigstore `TrustedRoot` containing verified Fulcio CA chains, Certificate Transparency
+/// (`ctlogs`) keys, RFC 3161 Timestamp Authorities, and Rekor v1/v2 transparency log keys.
 #[derive(Debug, Clone)]
 pub struct SigstoreTrustRoot {
     tlogs: Vec<ParsedTlog>,
+    ctlogs: Vec<ParsedTlog>,
     cas: Vec<ParsedCa>,
     tsas: Vec<ParsedCa>,
 }
@@ -351,6 +392,8 @@ struct TrustedRootJson {
     media_type: String,
     #[serde(default)]
     tlogs: Vec<TlogJson>,
+    #[serde(default)]
+    ctlogs: Vec<TlogJson>,
     #[serde(default)]
     certificate_authorities: Vec<CaJson>,
     #[serde(default)]
@@ -673,21 +716,40 @@ impl SigstoreTrustRoot {
             tlogs.push(parse_tlog_instance(t)?);
         }
 
+        let mut ctlogs = Vec::new();
+        for ct in parsed.ctlogs {
+            if ct.hash_algorithm != "SHA2_256" {
+                continue;
+            }
+            ctlogs.push(parse_tlog_instance(ct)?);
+        }
+
         let cas = parse_ca_list(parsed.certificate_authorities)?;
         let tsas = parse_ca_list(parsed.timestamp_authorities)?;
 
-        if tlogs.is_empty() || cas.is_empty() {
+        if tlogs.is_empty() || ctlogs.is_empty() || cas.is_empty() {
             return Err(VerifyError::InvalidTrustRoot(
-                "trust root must contain at least one transparency log and one CA".to_owned(),
+                "trust root must contain at least one transparency log, one CT log, and one CA"
+                    .to_owned(),
             ));
         }
 
-        Ok(Self { tlogs, cas, tsas })
+        Ok(Self {
+            tlogs,
+            ctlogs,
+            cas,
+            tsas,
+        })
     }
 
     #[must_use]
     pub fn tlog_count(&self) -> usize {
         self.tlogs.len()
+    }
+
+    #[must_use]
+    pub fn ctlog_count(&self) -> usize {
+        self.ctlogs.len()
     }
 
     #[must_use]
@@ -1200,13 +1262,13 @@ fn verify_ca_chain_validity(ca_chain: &[Certificate], ts: i64) -> Result<(), Ver
     Ok(())
 }
 
-fn verify_leaf_against_cas(
+fn verify_leaf_against_cas<'a>(
     leaf: &Certificate,
     verified_timestamp: i64,
-    cas: &[ParsedCa],
+    cas: &'a [ParsedCa],
     required_eku: ObjectIdentifier,
     label: &str,
-) -> Result<(), VerifyError> {
+) -> Result<&'a Certificate, VerifyError> {
     validate_leaf_constraints(leaf, required_eku, label)?;
     let (leaf_start, leaf_end) = cert_validity_unix(leaf)?;
     check_time_in_window(verified_timestamp, Some(leaf_start), Some(leaf_end), label)?;
@@ -1228,10 +1290,369 @@ fn verify_leaf_against_cas(
             last_err = e.to_string();
             continue;
         }
-        return Ok(());
+        return Ok(first_ca);
     }
 
     Err(VerifyError::SigstoreVerificationFailed(last_err))
+}
+
+/// Reconstructs the RFC 6962 §3.2 precertificate `TBSCertificate` DER from a final X.509
+/// certificate by stripping ONLY the embedded CT SCT extension (`1.3.6.1.4.1.11129.2.4.2`) while
+/// preserving every other DER field byte-for-byte.
+#[allow(clippy::too_many_lines)]
+fn extract_precert_tbs_der(leaf_cert_der: &[u8]) -> Result<Vec<u8>, VerifyError> {
+    let mut cert_reader = SliceReader::new(leaf_cert_der).map_err(|e| {
+        VerifyError::SigstoreVerificationFailed(format!("invalid leaf cert DER: {e}"))
+    })?;
+    let tbs_any: Any = cert_reader
+        .sequence(|reader| {
+            let tbs: Any = reader.decode()?;
+            let _sig_alg: Any = reader.decode()?;
+            let _sig: Any = reader.decode()?;
+            Ok(tbs)
+        })
+        .map_err(|e: der::Error| {
+            VerifyError::SigstoreVerificationFailed(format!("invalid X.509 outer SEQUENCE: {e}"))
+        })?;
+    if !cert_reader.is_finished() {
+        return Err(VerifyError::SigstoreVerificationFailed(
+            "trailing bytes after leaf X.509 certificate".to_owned(),
+        ));
+    }
+    if tbs_any.tag() != Tag::Sequence {
+        return Err(VerifyError::SigstoreVerificationFailed(
+            "TBSCertificate is not an ASN.1 SEQUENCE".to_owned(),
+        ));
+    }
+
+    let ctx3_tag = Tag::ContextSpecific {
+        constructed: true,
+        number: TagNumber(3),
+    };
+    let mut tbs_reader = SliceReader::new(tbs_any.value()).map_err(|e| {
+        VerifyError::SigstoreVerificationFailed(format!("invalid TBSCertificate body: {e}"))
+    })?;
+    let mut rebuilt_tbs_body = Vec::with_capacity(tbs_any.value().len());
+    let mut removed_sct_ext = 0_usize;
+
+    while !tbs_reader.is_finished() {
+        let field: Any = tbs_reader.decode().map_err(|e| {
+            VerifyError::SigstoreVerificationFailed(format!("invalid TBSCertificate field: {e}"))
+        })?;
+        if field.tag() == ctx3_tag {
+            let mut ctx3_reader = SliceReader::new(field.value()).map_err(|e| {
+                VerifyError::SigstoreVerificationFailed(format!("invalid [3] extensions: {e}"))
+            })?;
+            let exts_seq: Any = ctx3_reader.decode().map_err(|e| {
+                VerifyError::SigstoreVerificationFailed(format!("invalid Extensions SEQUENCE: {e}"))
+            })?;
+            if !ctx3_reader.is_finished() || exts_seq.tag() != Tag::Sequence {
+                return Err(VerifyError::SigstoreVerificationFailed(
+                    "malformed X.509 [3] Extensions wrapper".to_owned(),
+                ));
+            }
+            let mut ext_reader = SliceReader::new(exts_seq.value()).map_err(|e| {
+                VerifyError::SigstoreVerificationFailed(format!(
+                    "invalid Extensions sequence body: {e}"
+                ))
+            })?;
+            let mut filtered_exts_body = Vec::with_capacity(exts_seq.value().len());
+            while !ext_reader.is_finished() {
+                let ext_any: Any = ext_reader.decode().map_err(|e| {
+                    VerifyError::SigstoreVerificationFailed(format!("invalid Extension DER: {e}"))
+                })?;
+                if ext_any.tag() != Tag::Sequence {
+                    return Err(VerifyError::SigstoreVerificationFailed(
+                        "X.509 Extension is not a SEQUENCE".to_owned(),
+                    ));
+                }
+                let mut inner_ext = SliceReader::new(ext_any.value()).map_err(|e| {
+                    VerifyError::SigstoreVerificationFailed(format!(
+                        "invalid Extension inner body: {e}"
+                    ))
+                })?;
+                let oid: ObjectIdentifier = inner_ext.decode().map_err(|e| {
+                    VerifyError::SigstoreVerificationFailed(format!("invalid Extension OID: {e}"))
+                })?;
+                if oid == OID_CT_PRECERT_SCTS {
+                    removed_sct_ext += 1;
+                } else {
+                    ext_any
+                        .encode_to_vec(&mut filtered_exts_body)
+                        .map_err(|e| VerifyError::SigstoreVerificationFailed(e.to_string()))?;
+                }
+            }
+
+            if !filtered_exts_body.is_empty() {
+                let seq_len = Length::try_from(filtered_exts_body.len()).map_err(|_| {
+                    VerifyError::SigstoreVerificationFailed(
+                        "rebuilt Extensions length overflow".to_owned(),
+                    )
+                })?;
+                let mut new_exts_seq = Vec::with_capacity(filtered_exts_body.len() + 8);
+                Header::new(Tag::Sequence, seq_len)
+                    .encode_to_vec(&mut new_exts_seq)
+                    .map_err(|e| VerifyError::SigstoreVerificationFailed(e.to_string()))?;
+                new_exts_seq.extend_from_slice(&filtered_exts_body);
+
+                let ctx3_len = Length::try_from(new_exts_seq.len()).map_err(|_| {
+                    VerifyError::SigstoreVerificationFailed(
+                        "rebuilt [3] Extensions length overflow".to_owned(),
+                    )
+                })?;
+                Header::new(ctx3_tag, ctx3_len)
+                    .encode_to_vec(&mut rebuilt_tbs_body)
+                    .map_err(|e| VerifyError::SigstoreVerificationFailed(e.to_string()))?;
+                rebuilt_tbs_body.extend_from_slice(&new_exts_seq);
+            }
+        } else {
+            field
+                .encode_to_vec(&mut rebuilt_tbs_body)
+                .map_err(|e| VerifyError::SigstoreVerificationFailed(e.to_string()))?;
+        }
+    }
+
+    if removed_sct_ext != 1 {
+        return Err(VerifyError::SigstoreVerificationFailed(format!(
+            "Fulcio leaf certificate must contain exactly 1 CT SCT extension (found {removed_sct_ext})"
+        )));
+    }
+
+    let tbs_len = Length::try_from(rebuilt_tbs_body.len()).map_err(|_| {
+        VerifyError::SigstoreVerificationFailed("rebuilt precert TBS length overflow".to_owned())
+    })?;
+    let mut precert_tbs_der = Vec::with_capacity(rebuilt_tbs_body.len() + 8);
+    Header::new(Tag::Sequence, tbs_len)
+        .encode_to_vec(&mut precert_tbs_der)
+        .map_err(|e| VerifyError::SigstoreVerificationFailed(e.to_string()))?;
+    precert_tbs_der.extend_from_slice(&rebuilt_tbs_body);
+    Ok(precert_tbs_der)
+}
+
+/// Cryptographically verifies embedded RFC 6962 Certificate Transparency precertificate SCT(s)
+/// in Fulcio leaf extension `1.3.6.1.4.1.11129.2.4.2` against `trust_root.ctlogs`.
+#[allow(clippy::too_many_lines)]
+fn verify_fulcio_embedded_scts(
+    leaf_cert: &Certificate,
+    leaf_cert_der: &[u8],
+    issuer_ca: &Certificate,
+    verified_timestamp: i64,
+    ctlogs: &[ParsedTlog],
+) -> Result<(), VerifyError> {
+    if ctlogs.is_empty() {
+        return Err(VerifyError::SigstoreVerificationFailed(
+            "trust root contains no trusted CT logs (ctlogs)".to_owned(),
+        ));
+    }
+    let (leaf_start, leaf_end) = cert_validity_unix(leaf_cert)?;
+
+    let exts = leaf_cert.tbs_certificate().extensions().ok_or_else(|| {
+        VerifyError::SigstoreVerificationFailed(
+            "Fulcio leaf certificate missing extensions (no CT SCT)".to_owned(),
+        )
+    })?;
+    let mut sct_ext_bytes: Option<&[u8]> = None;
+    for ext in exts {
+        if ext.extn_id == OID_CT_PRECERT_SCTS {
+            if sct_ext_bytes.is_some() {
+                return Err(VerifyError::SigstoreVerificationFailed(
+                    "duplicate CT SCT extension in Fulcio leaf certificate".to_owned(),
+                ));
+            }
+            sct_ext_bytes = Some(ext.extn_value.as_bytes());
+        }
+    }
+    let raw_ext_val = sct_ext_bytes.ok_or_else(|| {
+        VerifyError::SigstoreVerificationFailed(
+            "Fulcio leaf certificate missing embedded CT SCT extension (1.3.6.1.4.1.11129.2.4.2)"
+                .to_owned(),
+        )
+    })?;
+
+    // Per RFC 6962 §3.3, the extension value is a DER OCTET STRING wrapping the TLS
+    // SignedCertificateTimestampList.
+    let sct_list_octet = OctetString::from_der(raw_ext_val).map_err(|e| {
+        VerifyError::SigstoreVerificationFailed(format!(
+            "invalid DER OCTET STRING in CT SCT extension: {e}"
+        ))
+    })?;
+    let list_bytes = sct_list_octet.as_bytes();
+    if list_bytes.len() < 2 {
+        return Err(VerifyError::SigstoreVerificationFailed(
+            "truncated SignedCertificateTimestampList".to_owned(),
+        ));
+    }
+    let declared_list_len = usize::from(u16::from_be_bytes([list_bytes[0], list_bytes[1]]));
+    if declared_list_len == 0 || 2 + declared_list_len != list_bytes.len() {
+        return Err(VerifyError::SigstoreVerificationFailed(
+            "invalid SignedCertificateTimestampList length".to_owned(),
+        ));
+    }
+
+    let precert_tbs_der = extract_precert_tbs_der(leaf_cert_der)?;
+    if precert_tbs_der.is_empty() || precert_tbs_der.len() > 0x00FF_FFFF {
+        return Err(VerifyError::SigstoreVerificationFailed(
+            "reconstructed precertificate TBSCertificate length out of RFC 6962 24-bit range"
+                .to_owned(),
+        ));
+    }
+    let tbs_len_u32 = u32::try_from(precert_tbs_der.len()).map_err(|_| {
+        VerifyError::SigstoreVerificationFailed("precert TBS length overflow".to_owned())
+    })?;
+    let tbs_len_be = tbs_len_u32.to_be_bytes();
+
+    let issuer_spki_der = issuer_ca
+        .tbs_certificate()
+        .subject_public_key_info()
+        .to_der()
+        .map_err(|e| VerifyError::SigstoreVerificationFailed(e.to_string()))?;
+    let issuer_key_hash: [u8; 32] = Sha256::digest(&issuer_spki_der).into();
+
+    let mut pos = 2_usize;
+    let mut verified_count = 0_usize;
+    let mut last_err =
+        "Fulcio leaf certificate has no valid SCT signed by any trusted CT log".to_owned();
+
+    while pos < list_bytes.len() {
+        if pos + 2 > list_bytes.len() {
+            return Err(VerifyError::SigstoreVerificationFailed(
+                "truncated SerializedSCT length prefix".to_owned(),
+            ));
+        }
+        let sct_len = usize::from(u16::from_be_bytes([list_bytes[pos], list_bytes[pos + 1]]));
+        pos += 2;
+        if sct_len == 0 || pos + sct_len > list_bytes.len() {
+            return Err(VerifyError::SigstoreVerificationFailed(
+                "invalid SerializedSCT length".to_owned(),
+            ));
+        }
+        let sct = &list_bytes[pos..pos + sct_len];
+        pos += sct_len;
+
+        // Minimum RFC 6962 v1 SCT: version(1)+log_id(32)+ts(8)+ext_len(2)+hash(1)+sig(1)+sig_len(2) = 47 B.
+        if sct.len() < 47 {
+            return Err(VerifyError::SigstoreVerificationFailed(
+                "truncated SignedCertificateTimestamp".to_owned(),
+            ));
+        }
+        let sct_version = sct[0];
+        if sct_version != 0 {
+            continue;
+        }
+        let log_id = &sct[1..33];
+        let ts_bytes: [u8; 8] = sct[33..41].try_into().map_err(|_| {
+            VerifyError::SigstoreVerificationFailed("invalid SCT timestamp slice".to_owned())
+        })?;
+        let timestamp_ms = u64::from_be_bytes(ts_bytes);
+        let ext_len = usize::from(u16::from_be_bytes([sct[41], sct[42]]));
+        let ext_end = 43_usize.checked_add(ext_len).ok_or_else(|| {
+            VerifyError::SigstoreVerificationFailed("SCT extensions length overflow".to_owned())
+        })?;
+        if ext_end + 4 > sct.len() {
+            return Err(VerifyError::SigstoreVerificationFailed(
+                "truncated SCT extensions or signature header".to_owned(),
+            ));
+        }
+        let extensions = &sct[43..ext_end];
+        let hash_alg = sct[ext_end];
+        let sig_alg = sct[ext_end + 1];
+        let sig_len = usize::from(u16::from_be_bytes([sct[ext_end + 2], sct[ext_end + 3]]));
+        let sig_start = ext_end + 4;
+        if sig_len == 0 || sig_start + sig_len != sct.len() {
+            return Err(VerifyError::SigstoreVerificationFailed(
+                "invalid SCT signature length or trailing bytes".to_owned(),
+            ));
+        }
+        let sig_bytes = &sct[sig_start..];
+
+        let Some(ctlog) = ctlogs
+            .iter()
+            .find(|c| bool::from(c.key_id.as_slice().ct_eq(log_id)))
+        else {
+            continue;
+        };
+
+        let sct_ts_secs = i64::try_from(timestamp_ms / 1_000).map_err(|_| {
+            VerifyError::SigstoreVerificationFailed("SCT timestamp overflow".to_owned())
+        })?;
+        if let Err(e) = check_time_in_window(
+            verified_timestamp,
+            ctlog.valid_start,
+            ctlog.valid_end,
+            &ctlog.base_url,
+        ) {
+            last_err = e.to_string();
+            continue;
+        }
+        if let Err(e) = check_time_in_window(
+            sct_ts_secs,
+            ctlog.valid_start,
+            ctlog.valid_end,
+            &ctlog.base_url,
+        ) {
+            last_err = e.to_string();
+            continue;
+        }
+        if let Err(e) = check_time_in_window(
+            sct_ts_secs,
+            Some(leaf_start.saturating_sub(60)),
+            Some(leaf_end),
+            "Fulcio leaf cert",
+        ) {
+            last_err = e.to_string();
+            continue;
+        }
+
+        // RFC 5246 §7.4.1.4.1: sig_alg == 3 (ECDSA); hash_alg 4=SHA-256, 5=SHA-384, 6=SHA-512.
+        if sig_alg != 3 {
+            return Err(VerifyError::SigstoreVerificationFailed(format!(
+                "unsupported CT SCT signature algorithm {sig_alg} (expected ECDSA=3)"
+            )));
+        }
+        let digest_oid = match hash_alg {
+            4 => OID_SHA256,
+            5 => OID_SHA384,
+            6 => OID_SHA512,
+            other => {
+                return Err(VerifyError::SigstoreVerificationFailed(format!(
+                    "unsupported CT SCT hash algorithm {other}"
+                )));
+            }
+        };
+
+        // RFC 6962 §3.2 digitally-signed PreCert structure.
+        let ext_len_u16 = u16::try_from(extensions.len()).map_err(|_| {
+            VerifyError::SigstoreVerificationFailed("SCT extensions length overflow".to_owned())
+        })?;
+        let mut signed_data = Vec::with_capacity(
+            1 + 1 + 8 + 2 + 32 + 3 + precert_tbs_der.len() + 2 + extensions.len(),
+        );
+        signed_data.push(0x00_u8); // Version::v1
+        signed_data.push(0x00_u8); // SignatureType::certificate_timestamp
+        signed_data.extend_from_slice(&timestamp_ms.to_be_bytes());
+        signed_data.extend_from_slice(&[0x00_u8, 0x01_u8]); // LogEntryType::precert_entry
+        signed_data.extend_from_slice(&issuer_key_hash);
+        signed_data.extend_from_slice(&tbs_len_be[1..4]);
+        signed_data.extend_from_slice(&precert_tbs_der);
+        signed_data.extend_from_slice(&ext_len_u16.to_be_bytes());
+        signed_data.extend_from_slice(extensions);
+
+        ctlog
+            .public_key
+            .verify_ecdsa_with_digest_oid(digest_oid, &signed_data, sig_bytes)
+            .map_err(|_| {
+                VerifyError::SigstoreVerificationFailed(format!(
+                    "Fulcio embedded CT SCT signature invalid for {}",
+                    ctlog.base_url
+                ))
+            })?;
+        verified_count += 1;
+    }
+
+    if verified_count == 0 {
+        return Err(VerifyError::SigstoreVerificationFailed(last_err));
+    }
+    Ok(())
 }
 
 struct FulcioIdentity {
@@ -1611,6 +2032,61 @@ fn verify_tsa_signer_chain(
     ))
 }
 
+/// Verifies a CMS `SignerInfo` signature over `DER(signedAttrs)` (SET tag `0x31`), dispatching
+/// generic `id-ecPublicKey` on `digest_alg_oid` (SHA-256 / SHA-384 / SHA-512) per RFC 5753 §2.1.1
+/// and enforcing strict algorithm consistency for explicit `ecdsa-with-SHA*` / `id-Ed25519` OIDs.
+fn verify_cms_signer_signature(
+    pk: &ParsedPublicKey,
+    digest_alg_oid: ObjectIdentifier,
+    sig_alg_oid: ObjectIdentifier,
+    signed_attrs_set: &[u8],
+    signature: &[u8],
+) -> Result<(), VerifyError> {
+    if sig_alg_oid == OID_EC_PUBLIC_KEY {
+        return pk.verify_ecdsa_with_digest_oid(digest_alg_oid, signed_attrs_set, signature);
+    }
+    if sig_alg_oid == OID_ECDSA_SHA256 {
+        if digest_alg_oid != OID_SHA256 {
+            return Err(VerifyError::SigstoreVerificationFailed(
+                "CMS ecdsa-with-SHA256 requires SHA-256 digestAlgorithm".to_owned(),
+            ));
+        }
+        return pk.verify_ecdsa_with_digest_oid(OID_SHA256, signed_attrs_set, signature);
+    }
+    if sig_alg_oid == OID_ECDSA_SHA384 {
+        if digest_alg_oid != OID_SHA384 {
+            return Err(VerifyError::SigstoreVerificationFailed(
+                "CMS ecdsa-with-SHA384 requires SHA-384 digestAlgorithm".to_owned(),
+            ));
+        }
+        return pk.verify_ecdsa_with_digest_oid(OID_SHA384, signed_attrs_set, signature);
+    }
+    if sig_alg_oid == OID_ECDSA_SHA512 {
+        if digest_alg_oid != OID_SHA512 {
+            return Err(VerifyError::SigstoreVerificationFailed(
+                "CMS ecdsa-with-SHA512 requires SHA-512 digestAlgorithm".to_owned(),
+            ));
+        }
+        return pk.verify_ecdsa_with_digest_oid(OID_SHA512, signed_attrs_set, signature);
+    }
+    if sig_alg_oid == OID_ED25519 {
+        if digest_alg_oid != OID_SHA512 {
+            return Err(VerifyError::SigstoreVerificationFailed(
+                "CMS id-Ed25519 requires SHA-512 digestAlgorithm per RFC 8419".to_owned(),
+            ));
+        }
+        return match pk {
+            ParsedPublicKey::Ed25519(_) => pk.verify_signature(signed_attrs_set, signature),
+            _ => Err(VerifyError::SigstoreVerificationFailed(
+                "CMS id-Ed25519 signature algorithm does not match key type".to_owned(),
+            )),
+        };
+    }
+    Err(VerifyError::SigstoreVerificationFailed(format!(
+        "unsupported CMS SignerInfo signatureAlgorithm OID {sig_alg_oid}"
+    )))
+}
+
 /// Cryptographically verifies a single DER RFC 3161 `TimeStampToken` (or `TimeStampResp`) over
 /// `artifact_signature` against `trust_root.tsas`, returning the authenticated `genTime` (Unix seconds).
 #[allow(clippy::too_many_lines)]
@@ -1740,14 +2216,14 @@ fn verify_rfc3161_timestamp(
             else {
                 continue;
             };
-            // Sigstore TSA SignerInfo may encode either ecdsa-with-SHA* or generic id-ecPublicKey.
-            let alg_ok = pk.matches_sig_alg(si.sig_alg.oid) || si.sig_alg.oid == OID_EC_PUBLIC_KEY;
-            if !alg_ok {
-                continue;
-            }
-            if pk
-                .verify_signature(&signed_attrs_set, &si.signature)
-                .is_ok()
+            if verify_cms_signer_signature(
+                &pk,
+                si.digest_alg.oid,
+                si.sig_alg.oid,
+                &signed_attrs_set,
+                &si.signature,
+            )
+            .is_ok()
                 && verify_tsa_signer_chain(cand, tst.gen_time, trust_root).is_ok()
             {
                 return Ok(tst.gen_time);
@@ -2141,12 +2617,19 @@ fn verify_tlog_entry(
         tlog.valid_end,
         &tlog.base_url,
     )?;
-    verify_leaf_against_cas(
+    let issuer_ca = verify_leaf_against_cas(
         leaf_cert,
         verified_timestamp,
         &trust_root.cas,
         OID_KP_CODE_SIGNING,
         "Fulcio",
+    )?;
+    verify_fulcio_embedded_scts(
+        leaf_cert,
+        leaf_cert_der,
+        issuer_ca,
+        verified_timestamp,
+        &trust_root.ctlogs,
     )?;
 
     Ok(VerifiedSigstoreAttestation {

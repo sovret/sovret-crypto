@@ -2,6 +2,14 @@
 
 //! Browser WASM cryptographic bridge for `sovret-crypto-core`.
 //!
+//! # Feature Split (Buyer Default vs `admin-tools`)
+//! Default builds expose ONLY the minimal storefront buyer surface (Mullvad Strict Account IDs,
+//! SKL verification, X-Wing/RCENC checkout & portal encryption/decryption, RCSTR digital file
+//! decryption, Private Product/VIP unlock, and `wipe_bytes`). Merchant/admin-only WASM exports
+//! (BIP-39 recovery mnemonics/wordlist, Shamir secret sharing, Ed25519 SKL signing, staff key
+//! wrapping, and merchant encryption/org-key decryption helpers) are gated behind the opt-in
+//! `admin-tools` Cargo feature so storefront shoppers never download unused admin code.
+//!
 //! # WASM/JS Memory Boundary Contract
 //! All secret material inside Rust/WASM is held in `ZeroizeOnDrop` / `Zeroizing` storage and
 //! wiped before deallocation. Once a return value crosses the `wasm-bindgen` FFI boundary into
@@ -32,24 +40,29 @@ pub mod api {
     use serde::de::DeserializeSeed;
     use serde::{Deserialize, Serialize};
     use sovret_crypto_core::{
-        AEAD_TAG_LEN, Argon2idBudget, Argon2idParams, DEFAULT_ARGON2_M_COST_KIB,
-        DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, DEFAULT_CHUNK_SIZE, ED25519_PUBLIC_KEY_LEN,
-        ED25519_SECRET_SEED_LEN, ED25519_SIGNATURE_LEN, Ed25519SigningKey, Ed25519VerifyingKey,
-        EnvelopeContext, EnvelopeFlags, EnvelopeKind, MAX_RECIPIENTS, MAX_SHAMIR_SHARES,
-        MAX_SKL_ENTRIES, MIN_CHUNK_SIZE, OrgKeyBackupEntry, ParsedRecipientSlot, PrivacyTier,
-        RCENC_FORMAT_VERSION_V1, RCSTR_FIXED_HEADER_LEN, RCSTR_FORMAT_VERSION_V1, RCSTR_MAGIC,
-        RcstrDecryptor, RecipientCredential, RecipientSpec, RecipientType, RecoveryMasterSecret,
-        SHAMIR_SHARE_VERSION_V1, SKL_ENTRY_VERSION_V1, STAFF_GRANT_VERSION_V1,
-        STAFF_GRANT_WIRE_LEN, ShamirShare, SklCheckpoint, SklEntryV1, StaffGrantV1,
-        StrictAccountId, VaultRole, VipInviteFragment, XWING_PUBLIC_KEY_LEN, XWING_SECRET_SEED_LEN,
-        XWingPublicKey, XWingSecretKey, combine_recovery_shares,
-        decrypt_private_product_password_with_budget, decrypt_private_product_vip_fragment,
-        encrypt, encrypt_private_product_password, encrypt_private_product_vip, encrypt_stream,
-        parse_envelope, parse_envelope_prefix, split_recovery_secret, unwrap_recovery_backup,
-        unwrap_staff_org_key, verify_skl_chain, wrap_recovery_backup, wrap_staff_org_key,
-        wrap_vip_group_key,
+        AEAD_TAG_LEN, Argon2idBudget, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN,
+        Ed25519VerifyingKey, EnvelopeContext, EnvelopeFlags, EnvelopeKind, MAX_RECIPIENTS,
+        MAX_SKL_ENTRIES, MIN_CHUNK_SIZE, PrivacyTier, RCENC_FORMAT_VERSION_V1,
+        RCSTR_FORMAT_VERSION_V1, RcstrDecryptor, RecipientCredential, RecipientSpec, RecipientType,
+        SHAMIR_SHARE_VERSION_V1, SKL_ENTRY_VERSION_V1, STAFF_GRANT_VERSION_V1, SklCheckpoint,
+        SklEntryV1, StrictAccountId, VaultRole, VipInviteFragment, XWING_PUBLIC_KEY_LEN,
+        XWingPublicKey, decrypt_private_product_password_with_budget,
+        decrypt_private_product_vip_fragment, encrypt, verify_skl_chain,
     };
-    use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+    #[cfg(feature = "admin-tools")]
+    use sovret_crypto_core::{
+        Argon2idParams, DEFAULT_ARGON2_M_COST_KIB, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST,
+        DEFAULT_CHUNK_SIZE, ED25519_SECRET_SEED_LEN, Ed25519SigningKey, MAX_SHAMIR_SHARES,
+        OrgKeyBackupEntry, ParsedRecipientSlot, RCSTR_FIXED_HEADER_LEN, RCSTR_MAGIC,
+        RECOVERY_BACKUP_MAX_KEYS, RecoveryMasterSecret, STAFF_GRANT_WIRE_LEN, ShamirShare,
+        StaffGrantV1, XWING_SECRET_SEED_LEN, XWingSecretKey, combine_recovery_shares,
+        encrypt_private_product_password, encrypt_private_product_vip, encrypt_stream,
+        parse_envelope, parse_envelope_prefix, split_recovery_secret, unwrap_recovery_backup,
+        unwrap_staff_org_key, wrap_recovery_backup, wrap_staff_org_key, wrap_vip_group_key,
+    };
+    use zeroize::Zeroizing;
+    #[cfg(feature = "admin-tools")]
+    use zeroize::{Zeroize, ZeroizeOnDrop};
 
     /// Upper bound on small JSON control payloads (recipients, checkpoints, Shamir share arrays).
     const MAX_CONTROL_JSON_LEN: usize = 64 * 1024;
@@ -58,8 +71,10 @@ pub mod api {
     /// Maximum JSON nesting depth accepted by the duplicate-key validator.
     const MAX_JSON_DEPTH: usize = 64;
     /// Upper bound on hex-encoded single-recipient `RCSKW` staff key wrap envelopes (`~2.6 KiB` hex).
+    #[cfg(feature = "admin-tools")]
     const MAX_STAFF_WRAP_HEX_LEN: usize = 8 * 1024;
     /// Upper bound on hex-encoded `RCREC` recovery backup blobs (`<= 638` hex chars).
+    #[cfg(feature = "admin-tools")]
     const MAX_RECOVERY_BLOB_HEX_LEN: usize = 2 * 1024;
 
     /// Rejects duplicate keys anywhere inside a JSON document (including Unicode-escaped duplicates
@@ -239,6 +254,7 @@ pub mod api {
         xwing_public_key_hex: String,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     struct ShamirShareOutputJson {
         share_index: u8,
@@ -247,6 +263,7 @@ pub mod api {
         share_wire_hex: String,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     #[allow(clippy::struct_field_names)]
     struct StaffKeypairJson {
@@ -258,6 +275,7 @@ pub mod api {
         ed25519_key_id_hex: String,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct ExpectedContextJson {
@@ -270,6 +288,7 @@ pub mod api {
         key_version: Option<u32>,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct RcstrEncryptContextJson {
@@ -282,6 +301,7 @@ pub mod api {
         chunk_size: Option<u32>,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct PrivateProductPasswordContextJson {
@@ -303,6 +323,7 @@ pub mod api {
         additional_recipients: Vec<XWingRecipientJson>,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct PrivateProductVipContextJson {
@@ -316,6 +337,7 @@ pub mod api {
         additional_recipients: Vec<XWingRecipientJson>,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
     #[serde(deny_unknown_fields)]
     struct SignSklEntryRequestJson {
@@ -333,6 +355,7 @@ pub mod api {
         prev_identity_ed25519_seed_hex: Option<String>,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
     #[serde(deny_unknown_fields)]
     struct WrapStaffOrgKeyRequestJson {
@@ -349,6 +372,7 @@ pub mod api {
         grantor_ed25519_seed_hex: String,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Serialize)]
     #[allow(clippy::struct_field_names)]
     struct WrapStaffOrgKeyResponseJson {
@@ -358,6 +382,7 @@ pub mod api {
         wrapped_key_envelope_hex: String,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
     #[serde(deny_unknown_fields)]
     struct UnwrapStaffOrgKeyRequestJson {
@@ -375,6 +400,7 @@ pub mod api {
         expected_org_pk_hex: String,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     struct UnwrapStaffOrgKeyResponseJson {
         org_xwing_seed_hex: String,
@@ -384,16 +410,40 @@ pub mod api {
         store_key_ver: u32,
     }
 
+    #[cfg(feature = "admin-tools")]
+    #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+    #[serde(deny_unknown_fields)]
+    struct WrapRecoveryBackupOrgKeyJson {
+        vault_role: u8,
+        key_version: u32,
+        xwing_seed_hex: String,
+    }
+
+    #[cfg(feature = "admin-tools")]
+    #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+    #[serde(deny_unknown_fields)]
+    struct WrapRecoveryBackupRequestJson {
+        mnemonic: String,
+        tenant_id_hex: String,
+        privacy_tier: u8,
+        recovery_version: u32,
+        store_identity_ed25519_seed_hex: String,
+        org_keys: Vec<WrapRecoveryBackupOrgKeyJson>,
+    }
+
+    #[cfg(feature = "admin-tools")]
     #[derive(Serialize)]
     struct WrapRecoveryBackupResponseJson {
         blob_hex: String,
         tenant_id_hex: String,
         recovery_version: u32,
         privacy_tier: u8,
+        store_identity_ed25519_pk_hex: String,
         org_public_key_hex: String,
         org_key_id_hex: String,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     struct RecoveredOrgKeyJson {
         vault_role: u8,
@@ -403,6 +453,7 @@ pub mod api {
         xwing_key_id_hex: String,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     struct UnwrapRecoveryBackupResponseJson {
         tenant_id_hex: String,
@@ -410,10 +461,11 @@ pub mod api {
         org_seed_hex: String,
         org_public_key_hex: String,
         org_key_id_hex: String,
-        store_identity_ed25519_seed_hex: Option<String>,
+        store_identity_ed25519_seed_hex: String,
         org_keys: Vec<RecoveredOrgKeyJson>,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
     #[serde(deny_unknown_fields)]
     struct WrapVipGroupKeyRequestJson {
@@ -426,6 +478,7 @@ pub mod api {
         recipients: Vec<XWingRecipientJson>,
     }
 
+    #[cfg(feature = "admin-tools")]
     #[derive(Serialize)]
     struct WrapVipGroupKeyResponseJson {
         wrapped_envelope_hex: String,
@@ -435,8 +488,10 @@ pub mod api {
         vip_group_key_id_hex: String,
     }
 
+    #[cfg(feature = "admin-tools")]
     struct ZeroizingStringVec(Vec<String>);
 
+    #[cfg(feature = "admin-tools")]
     impl Drop for ZeroizingStringVec {
         fn drop(&mut self) {
             for s in &mut self.0 {
@@ -454,6 +509,7 @@ pub mod api {
         Ok(out)
     }
 
+    #[cfg(feature = "admin-tools")]
     fn decode_hex_secret_exact<const N: usize>(
         input: &str,
         label: &str,
@@ -466,6 +522,11 @@ pub mod api {
         Ok(out)
     }
 
+    #[cfg(feature = "admin-tools")]
+    fn is_all_zero_secret(bytes: &[u8]) -> bool {
+        bytes.iter().fold(0_u8, |acc, &b| acc | b) == 0
+    }
+
     fn decode_hex_vec(input: &str, expected_len: usize, label: &str) -> Result<Vec<u8>, String> {
         if input.len() != expected_len * 2 {
             return Err(format!("invalid {label} hex length"));
@@ -473,6 +534,7 @@ pub mod api {
         hex::decode(input).map_err(|_| format!("invalid {label} hex"))
     }
 
+    #[cfg(feature = "admin-tools")]
     fn decode_bounded_hex(input: &str, max_hex_len: usize, label: &str) -> Result<Vec<u8>, String> {
         if input.is_empty() || input.len() > max_hex_len || !input.len().is_multiple_of(2) {
             return Err(format!("invalid {label} hex length"));
@@ -553,6 +615,7 @@ pub mod api {
             .collect()
     }
 
+    #[cfg(feature = "admin-tools")]
     fn resolve_org_slot_key_version(
         slots: &[ParsedRecipientSlot<'_>],
         org_key_id: &[u8; 16],
@@ -612,6 +675,7 @@ pub mod api {
         .map_err(|e| e.to_string())
     }
 
+    #[cfg(feature = "admin-tools")]
     fn skl_entry_to_json(entry: &SklEntryV1) -> SklEntryJson {
         SklEntryJson {
             tenant_id_hex: hex::encode(entry.tenant_id()),
@@ -989,6 +1053,7 @@ pub mod api {
     }
 
     /// Generates a fresh 256-bit BIP-39 24-word English Recovery Kit phrase.
+    #[cfg(feature = "admin-tools")]
     pub fn generate_recovery_mnemonic() -> Result<Zeroizing<String>, String> {
         let secret = RecoveryMasterSecret::generate().map_err(|e| e.to_string())?;
         Ok(secret.to_mnemonic())
@@ -996,18 +1061,21 @@ pub mod api {
 
     /// Generates a fresh 256-bit BIP-39 24-word Recovery Kit phrase as UTF-8 bytes so JS callers
     /// can hold and wipe it inside a mutable `Uint8Array`.
+    #[cfg(feature = "admin-tools")]
     pub fn generate_recovery_mnemonic_bytes() -> Result<Zeroizing<Vec<u8>>, String> {
         let mut phrase = generate_recovery_mnemonic()?;
         Ok(Zeroizing::new(core::mem::take(&mut *phrase).into_bytes()))
     }
 
     /// Validates a 24-word BIP-39 Recovery Kit phrase and its 8-bit SHA-256 checksum.
+    #[cfg(feature = "admin-tools")]
     pub fn validate_recovery_mnemonic(phrase: &str) -> Result<bool, String> {
         let _secret = RecoveryMasterSecret::from_mnemonic(phrase).map_err(|e| e.to_string())?;
         Ok(true)
     }
 
     /// Splits a BIP-39 24-word recovery phrase into `N` `GF(256)` Shamir shares (`M`-of-`N`).
+    #[cfg(feature = "admin-tools")]
     pub fn split_recovery_mnemonic_shamir_json(
         phrase: &str,
         tenant_id_hex: &str,
@@ -1036,6 +1104,7 @@ pub mod api {
     }
 
     /// Reconstructs a 24-word BIP-39 recovery phrase from a JSON array of hex `RCSHR` v1 shares.
+    #[cfg(feature = "admin-tools")]
     pub fn combine_shamir_shares_to_mnemonic(
         tenant_id_hex: &str,
         share_wires_json: &str,
@@ -1067,6 +1136,7 @@ pub mod api {
 
     /// Reconstructs a 24-word BIP-39 recovery phrase as UTF-8 bytes so JS callers can wipe it
     /// inside a mutable `Uint8Array`.
+    #[cfg(feature = "admin-tools")]
     pub fn combine_shamir_shares_to_mnemonic_bytes(
         tenant_id_hex: &str,
         share_wires_json: &str,
@@ -1077,6 +1147,7 @@ pub mod api {
 
     /// Generates fresh X-Wing + Ed25519 staff keypair material (seeds, public keys, and key IDs
     /// in hex) using the platform CSPRNG (`getrandom`).
+    #[cfg(feature = "admin-tools")]
     pub fn generate_staff_keypair_json() -> Result<Zeroizing<String>, String> {
         let (xwing_secret, xwing_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
         let (ed_signing, ed_verifying) =
@@ -1101,6 +1172,7 @@ pub mod api {
 
     /// Decrypts a standalone `RCENC` v1 envelope strictly inside WASM using the store org X-Wing
     /// private seed (`32 B` hex) and trusted `expected_context_json`.
+    #[cfg(feature = "admin-tools")]
     pub fn decrypt_rcenc_org_key(
         envelope_bytes: &[u8],
         org_seed_hex: &str,
@@ -1147,6 +1219,7 @@ pub mod api {
 
     /// Decrypts an `RCSTR` v1 encrypted media/file stream strictly inside WASM using the store
     /// org X-Wing private seed, bounded by [`MAX_RCSTR_WASM_BYTES`].
+    #[cfg(feature = "admin-tools")]
     pub fn decrypt_rcstr_org_key(
         stream_bytes: &[u8],
         org_seed_hex: &str,
@@ -1202,6 +1275,7 @@ pub mod api {
 
     /// Encrypts merchant private media or digital file bytes into a canonical `RCSTR` v1 stream
     /// for `1..=8` X-Wing recipients (bounded to `32 MiB` plaintext in browser WASM).
+    #[cfg(feature = "admin-tools")]
     pub fn encrypt_rcstr_private_media(
         plaintext: &[u8],
         recipients_json: &str,
@@ -1229,6 +1303,7 @@ pub mod api {
     /// Encrypts Private Product plaintext into an `RCENC(kind = PrivateProduct)` envelope using
     /// Argon2id password protection (bounded by [`Argon2idBudget::WASM_CLIENT`]) plus optional
     /// X-Wing `additional_recipients` (e.g. `StoreOrgKey`).
+    #[cfg(feature = "admin-tools")]
     pub fn encrypt_private_product_password_js(
         plaintext: &[u8],
         password: &str,
@@ -1283,6 +1358,7 @@ pub mod api {
     /// Encrypts Private Product plaintext into an `RCENC(kind = PrivateProduct)` envelope
     /// addressed to a VIP group X-Wing public key (`RecipientType::XWingVipGroup`) plus optional
     /// `additional_recipients` in `context_json`.
+    #[cfg(feature = "admin-tools")]
     pub fn encrypt_private_product_vip_js(
         plaintext: &[u8],
         vip_group_pk_hex: &str,
@@ -1328,6 +1404,7 @@ pub mod api {
 
     /// Signs a genesis (`seq = 0`), appended, or identity-rotated `SklEntryV1` with the store's
     /// Ed25519 identity signing key and returns the canonical `SklEntryJson` payload.
+    #[cfg(feature = "admin-tools")]
     pub fn sign_skl_entry_json(req_json: &str) -> Result<String, String> {
         let req: SignSklEntryRequestJson = parse_control_json(req_json, "SKL sign request")?;
         let tenant_id = decode_hex_exact::<16>(&req.tenant_id_hex, "tenant_id")?;
@@ -1338,6 +1415,9 @@ pub mod api {
             &req.identity_ed25519_seed_hex,
             "identity_ed25519_seed",
         )?;
+        if is_all_zero_secret(id_seed.as_ref()) {
+            return Err(String::from("all-zero identity_ed25519_seed is forbidden"));
+        }
         let (identity_sk, _) =
             Ed25519SigningKey::from_seed_slice(id_seed.as_ref()).map_err(|e| e.to_string())?;
 
@@ -1378,6 +1458,11 @@ pub mod api {
                         prev_id_seed_hex,
                         "prev_identity_ed25519_seed",
                     )?;
+                    if is_all_zero_secret(prev_id_seed.as_ref()) {
+                        return Err(String::from(
+                            "all-zero prev_identity_ed25519_seed is forbidden",
+                        ));
+                    }
                     let (prev_identity_sk, _) =
                         Ed25519SigningKey::from_seed_slice(prev_id_seed.as_ref())
                             .map_err(|e| e.to_string())?;
@@ -1411,6 +1496,7 @@ pub mod api {
 
     /// Signs a `StaffGrantV1` and wraps the store organization X-Wing secret into an `RCSKW` v1
     /// envelope addressed to `target_staff_xwing_pk_hex`.
+    #[cfg(feature = "admin-tools")]
     pub fn wrap_staff_org_key_json(req_json: &str) -> Result<String, String> {
         let req: WrapStaffOrgKeyRequestJson =
             parse_control_json(req_json, "wrap staff key request")?;
@@ -1436,6 +1522,9 @@ pub mod api {
             &req.grantor_ed25519_seed_hex,
             "grantor_ed25519_seed",
         )?;
+        if is_all_zero_secret(grantor_seed.as_ref()) {
+            return Err(String::from("all-zero grantor_ed25519_seed is forbidden"));
+        }
         let (grantor_sk, _) =
             Ed25519SigningKey::from_seed_slice(grantor_seed.as_ref()).map_err(|e| e.to_string())?;
 
@@ -1466,6 +1555,7 @@ pub mod api {
 
     /// Strictly verifies a `StaffGrantV1` signature and context bindings, decrypts the `RCSKW` v1
     /// wrapped organization key, and confirms it matches the SKL-anchored `expected_org_pk_hex`.
+    #[cfg(feature = "admin-tools")]
     pub fn unwrap_staff_org_key_json(req_json: &str) -> Result<Zeroizing<String>, String> {
         let req: UnwrapStaffOrgKeyRequestJson =
             parse_control_json(req_json, "unwrap staff key request")?;
@@ -1540,78 +1630,126 @@ pub mod api {
             .map_err(|_| String::from("failed to encode unwrapped staff key json"))
     }
 
-    /// Wraps the store's `OrgMaster` X-Wing seed into a BIP-39 authenticated `RCREC` v1 recovery
-    /// backup blob bound to `tenant_id_hex`.
-    pub fn wrap_recovery_backup_json(
-        mnemonic: &str,
-        org_seed_hex: &str,
-        tenant_id_hex: &str,
-    ) -> Result<String, String> {
-        let tenant_id = decode_hex_exact::<16>(tenant_id_hex, "tenant_id")?;
-        let recovery_secret =
-            RecoveryMasterSecret::from_mnemonic(mnemonic).map_err(|e| e.to_string())?;
-        let org_seed = decode_hex_secret_exact::<XWING_SECRET_SEED_LEN>(org_seed_hex, "org_seed")?;
-        let (org_secret, org_public) =
-            XWingSecretKey::from_seed_slice(org_seed.as_ref()).map_err(|e| e.to_string())?;
-        let (placeholder_id_sk, _) =
-            Ed25519SigningKey::from_seed_slice(&[0_u8; ED25519_SECRET_SEED_LEN])
-                .map_err(|e| e.to_string())?;
+    /// Wraps the store's `StoreIdentity_Ed25519` signing key and active role-split `X-Wing`
+    /// organization keys into a BIP-39 authenticated `RCREC` v1 recovery backup blob bound to
+    /// explicit `tenant_id_hex`, `privacy_tier`, and `recovery_version`.
+    ///
+    /// Rejects all-zero Ed25519 identity seeds, invalid privacy tiers, and `recovery_version == 0`.
+    #[cfg(feature = "admin-tools")]
+    pub fn wrap_recovery_backup_json(req_json: &str) -> Result<String, String> {
+        let req: WrapRecoveryBackupRequestJson =
+            parse_control_json(req_json, "wrap recovery backup request")?;
+        if req.recovery_version == 0 {
+            return Err(String::from("invalid recovery_version: must be >= 1"));
+        }
+        if req.org_keys.is_empty() || req.org_keys.len() > RECOVERY_BACKUP_MAX_KEYS {
+            return Err(format!(
+                "org_keys count must be 1..={RECOVERY_BACKUP_MAX_KEYS}"
+            ));
+        }
 
-        let privacy_tier = PrivacyTier::Strict;
-        let recovery_version = 1_u32;
+        let tenant_id = decode_hex_exact::<16>(&req.tenant_id_hex, "tenant_id")?;
+        let privacy_tier = PrivacyTier::from_u8(req.privacy_tier).map_err(|e| e.to_string())?;
+        let recovery_secret =
+            RecoveryMasterSecret::from_mnemonic(&req.mnemonic).map_err(|e| e.to_string())?;
+
+        let id_seed = decode_hex_secret_exact::<ED25519_SECRET_SEED_LEN>(
+            &req.store_identity_ed25519_seed_hex,
+            "store_identity_ed25519_seed",
+        )?;
+        if is_all_zero_secret(id_seed.as_ref()) {
+            return Err(String::from(
+                "all-zero store_identity_ed25519_seed is forbidden",
+            ));
+        }
+        let (store_identity_secret, store_identity_public) =
+            Ed25519SigningKey::from_seed_slice(id_seed.as_ref()).map_err(|e| e.to_string())?;
+
+        let mut parsed_org_keys: Vec<(VaultRole, u32, XWingSecretKey, XWingPublicKey)> =
+            Vec::with_capacity(req.org_keys.len());
+        for entry in &req.org_keys {
+            let role = VaultRole::from_u8(entry.vault_role).map_err(|e| e.to_string())?;
+            if entry.key_version == 0 {
+                return Err(String::from("invalid org key_version: must be >= 1"));
+            }
+            let org_seed = decode_hex_secret_exact::<XWING_SECRET_SEED_LEN>(
+                &entry.xwing_seed_hex,
+                "org_xwing_seed",
+            )?;
+            let (org_secret, org_public) =
+                XWingSecretKey::from_seed_slice(org_seed.as_ref()).map_err(|e| e.to_string())?;
+            parsed_org_keys.push((role, entry.key_version, org_secret, org_public));
+        }
+
+        let backup_entries: Vec<OrgKeyBackupEntry<'_>> = parsed_org_keys
+            .iter()
+            .map(|(role, ver, sk, _)| OrgKeyBackupEntry {
+                vault_role: *role,
+                key_version: *ver,
+                xwing_secret: sk,
+            })
+            .collect();
+
         let blob = wrap_recovery_backup(
             &recovery_secret,
             tenant_id,
             privacy_tier,
-            recovery_version,
-            &placeholder_id_sk,
-            &[OrgKeyBackupEntry {
-                vault_role: VaultRole::OrgMaster,
-                key_version: 1,
-                xwing_secret: &org_secret,
-            }],
+            req.recovery_version,
+            &store_identity_secret,
+            &backup_entries,
         )
         .map_err(|e| e.to_string())?;
+
+        let primary_pk = parsed_org_keys
+            .iter()
+            .find(|(role, _, _, _)| *role == VaultRole::OrgMaster)
+            .or_else(|| parsed_org_keys.first())
+            .map(|(_, _, _, pk)| pk)
+            .ok_or_else(|| String::from("recovery backup missing org keys"))?;
 
         let resp = WrapRecoveryBackupResponseJson {
             blob_hex: hex::encode(blob),
             tenant_id_hex: hex::encode(tenant_id),
-            recovery_version,
+            recovery_version: req.recovery_version,
             privacy_tier: privacy_tier.as_u8(),
-            org_public_key_hex: hex::encode(org_public.to_bytes()),
-            org_key_id_hex: hex::encode(org_public.key_id()),
+            store_identity_ed25519_pk_hex: hex::encode(store_identity_public.to_bytes()),
+            org_public_key_hex: hex::encode(primary_pk.to_bytes()),
+            org_key_id_hex: hex::encode(primary_pk.key_id()),
         };
         serde_json::to_string(&resp)
             .map_err(|_| String::from("failed to encode recovery backup json"))
     }
 
-    /// Unwraps a BIP-39 authenticated `RCREC` v1 recovery backup blob bound to `tenant_id_hex`.
+    /// Unwraps a BIP-39 authenticated `RCREC` v1 recovery backup blob strictly verifying
+    /// caller-supplied `tenant_id_hex`, `expected_privacy_tier`, and `expected_recovery_version`
+    /// (preventing version rollback and tier downgrade attacks) and rejecting all-zero Ed25519
+    /// identity seeds.
+    #[cfg(feature = "admin-tools")]
     pub fn unwrap_recovery_backup_json(
         mnemonic: &str,
         blob_hex: &str,
         tenant_id_hex: &str,
+        expected_privacy_tier: u8,
+        expected_recovery_version: u32,
     ) -> Result<Zeroizing<String>, String> {
+        if expected_recovery_version == 0 {
+            return Err(String::from(
+                "invalid expected_recovery_version: must be >= 1",
+            ));
+        }
         let tenant_id = decode_hex_exact::<16>(tenant_id_hex, "tenant_id")?;
+        let privacy_tier =
+            PrivacyTier::from_u8(expected_privacy_tier).map_err(|e| e.to_string())?;
         let recovery_secret =
             RecoveryMasterSecret::from_mnemonic(mnemonic).map_err(|e| e.to_string())?;
         let blob = decode_bounded_hex(blob_hex, MAX_RECOVERY_BLOB_HEX_LEN, "recovery blob")?;
-
-        let parsed = parse_envelope(&blob).map_err(|e| e.to_string())?;
-        if parsed.slots.len() != 1 {
-            return Err(String::from("invalid recovery backup recipient slot count"));
-        }
-        let slot = &parsed.slots[0];
-        if slot.recipient_type != RecipientType::RecoveryBip39 || slot.key_id != tenant_id {
-            return Err(String::from("invalid recovery backup recipient slot"));
-        }
-        let recovery_version = slot.key_version;
 
         let bundle = unwrap_recovery_backup(
             &blob,
             &recovery_secret,
             &tenant_id,
-            PrivacyTier::Strict,
-            recovery_version,
+            privacy_tier,
+            expected_recovery_version,
         )
         .map_err(|e| e.to_string())?;
 
@@ -1624,13 +1762,12 @@ pub mod api {
         let mut primary_seed_hex = Zeroizing::new(hex::encode(primary_seed.as_ref()));
 
         let id_seed = bundle.store_identity_sk().to_seed_bytes();
-        let is_zero_sentinel = id_seed.iter().fold(0_u8, |acc, &b| acc | b) == 0;
-        let store_identity_ed25519_seed_hex = if is_zero_sentinel {
-            None
-        } else {
-            let mut s = Zeroizing::new(hex::encode(id_seed.as_ref()));
-            Some(core::mem::take(&mut *s))
-        };
+        if is_all_zero_secret(id_seed.as_ref()) {
+            return Err(String::from(
+                "recovery bundle contains forbidden all-zero Ed25519 identity seed",
+            ));
+        }
+        let mut id_seed_hex = Zeroizing::new(hex::encode(id_seed.as_ref()));
 
         let mut org_keys = Vec::with_capacity(bundle.org_keys().len());
         for entry in bundle.org_keys() {
@@ -1652,7 +1789,7 @@ pub mod api {
             org_seed_hex: core::mem::take(&mut *primary_seed_hex),
             org_public_key_hex: hex::encode(primary_pk.to_bytes()),
             org_key_id_hex: hex::encode(primary_pk.key_id()),
-            store_identity_ed25519_seed_hex,
+            store_identity_ed25519_seed_hex: core::mem::take(&mut *id_seed_hex),
             org_keys,
         };
         serde_json::to_string(&resp)
@@ -1663,6 +1800,7 @@ pub mod api {
     /// Wraps a VIP group's 32-byte X-Wing secret seed inside a domain-separated `RCVIP` v1
     /// envelope for `1..=8` recipients (e.g. a VIP member's `XWingCustomerVault` or merchant
     /// `XWingOrgKey`).
+    #[cfg(feature = "admin-tools")]
     pub fn wrap_vip_group_key_json(req_json: &str) -> Result<String, String> {
         let req: WrapVipGroupKeyRequestJson =
             parse_control_json(req_json, "wrap VIP group key request")?;
@@ -1736,29 +1874,35 @@ pub fn generate_strict_account_id_bytes() -> Result<Vec<u8>, JsValue> {
 }
 
 #[wasm_bindgen]
-pub fn validate_strict_account_id(input: &str) -> Result<String, JsValue> {
-    api::validate_strict_account_id(input)
+#[allow(clippy::needless_pass_by_value)]
+pub fn validate_strict_account_id(input: String) -> Result<String, JsValue> {
+    let input = zeroize::Zeroizing::new(input);
+    api::validate_strict_account_id(&input)
         .map(unwrap_zeroizing_string)
         .map_err(|e| JsValue::from_str(&e))
 }
 
 /// Derives public Strict session metadata JSON (`auth_lookup_id_hex` + public keys, zero secrets).
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn derive_strict_session_json(
-    account_id: &str,
+    account_id: String,
     tenant_id_hex: &str,
 ) -> Result<String, JsValue> {
-    api::derive_strict_session_json(account_id, tenant_id_hex).map_err(|e| JsValue::from_str(&e))
+    let account_id = zeroize::Zeroizing::new(account_id);
+    api::derive_strict_session_json(&account_id, tenant_id_hex).map_err(|e| JsValue::from_str(&e))
 }
 
 /// Derives the raw 32-byte OPAQUE `auth_secret` as a wipeable `Uint8Array`.
 /// Callers MUST wipe the returned buffer via [`wipe_bytes`] / `buf.fill(0)` after OPAQUE login.
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn derive_strict_auth_secret(
-    account_id: &str,
+    account_id: String,
     tenant_id_hex: &str,
 ) -> Result<Vec<u8>, JsValue> {
-    api::derive_strict_auth_secret(account_id, tenant_id_hex)
+    let account_id = zeroize::Zeroizing::new(account_id);
+    api::derive_strict_auth_secret(&account_id, tenant_id_hex)
         .map(unwrap_zeroizing_vec)
         .map_err(|e| JsValue::from_str(&e))
 }
@@ -1775,9 +1919,9 @@ pub fn verify_skl_json(
 }
 
 #[wasm_bindgen]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 pub fn encrypt_rcenc_xwing(
-    plaintext: &[u8],
+    plaintext: Vec<u8>,
     tenant_id_hex: &str,
     resource_id_hex: &str,
     envelope_kind: u8,
@@ -1785,8 +1929,9 @@ pub fn encrypt_rcenc_xwing(
     schema_version: u16,
     recipients_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
+    let plaintext = zeroize::Zeroizing::new(plaintext);
     api::encrypt_rcenc_xwing(
-        plaintext,
+        &plaintext,
         tenant_id_hex,
         resource_id_hex,
         envelope_kind,
@@ -1800,10 +1945,10 @@ pub fn encrypt_rcenc_xwing(
 /// Decrypts an `RCSTR` v1 encrypted digital file stream for a Strict customer inside WASM.
 /// Callers MUST wipe the returned `Uint8Array` via [`wipe_bytes`] / `buf.fill(0)` once saved.
 #[wasm_bindgen]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 pub fn decrypt_rcstr_strict_customer(
     stream_bytes: &[u8],
-    account_id: &str,
+    account_id: String,
     tenant_id_hex: &str,
     file_id_hex: &str,
     envelope_kind: u8,
@@ -1811,9 +1956,10 @@ pub fn decrypt_rcstr_strict_customer(
     schema_version: u16,
     customer_key_version: u32,
 ) -> Result<Vec<u8>, JsValue> {
+    let account_id = zeroize::Zeroizing::new(account_id);
     api::decrypt_rcstr_strict_customer(
         stream_bytes,
-        account_id,
+        &account_id,
         tenant_id_hex,
         file_id_hex,
         envelope_kind,
@@ -1828,10 +1974,10 @@ pub fn decrypt_rcstr_strict_customer(
 /// Decrypts a Strict customer `RCENC` envelope and returns plaintext as a wipeable `Uint8Array`.
 /// Callers MUST wipe the returned buffer via [`wipe_bytes`] / `buf.fill(0)` once rendered.
 #[wasm_bindgen]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 pub fn decrypt_rcenc_strict_customer(
     envelope: &[u8],
-    account_id: &str,
+    account_id: String,
     tenant_id_hex: &str,
     resource_id_hex: &str,
     envelope_kind: u8,
@@ -1839,9 +1985,10 @@ pub fn decrypt_rcenc_strict_customer(
     schema_version: u16,
     customer_key_version: u32,
 ) -> Result<Vec<u8>, JsValue> {
+    let account_id = zeroize::Zeroizing::new(account_id);
     api::decrypt_rcenc_strict_customer(
         envelope,
-        account_id,
+        &account_id,
         tenant_id_hex,
         resource_id_hex,
         envelope_kind,
@@ -1856,21 +2003,23 @@ pub fn decrypt_rcenc_strict_customer(
 /// Decrypts a password-protected Private Product `RCENC` envelope under `Argon2idBudget::WASM_CLIENT`.
 /// Callers MUST wipe the returned plaintext `Uint8Array` via [`wipe_bytes`] / `buf.fill(0)`.
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn decrypt_private_product_password(
     envelope: &[u8],
     tenant_id_hex: &str,
     product_id_hex: &str,
     privacy_tier: u8,
     schema_version: u16,
-    password: &str,
+    password: String,
 ) -> Result<Vec<u8>, JsValue> {
+    let password = zeroize::Zeroizing::new(password);
     api::decrypt_private_product_password_bytes(
         envelope,
         tenant_id_hex,
         product_id_hex,
         privacy_tier,
         schema_version,
-        password,
+        &password,
     )
     .map(unwrap_zeroizing_vec)
     .map_err(|e| JsValue::from_str(&e))
@@ -1879,6 +2028,7 @@ pub fn decrypt_private_product_password(
 /// Decrypts a VIP Group Private Product `RCENC` envelope via `#k=...` fragment.
 /// Callers MUST wipe the returned plaintext `Uint8Array` via [`wipe_bytes`] / `buf.fill(0)`.
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn decrypt_private_product_vip_fragment(
     envelope: &[u8],
     tenant_id_hex: &str,
@@ -1886,8 +2036,9 @@ pub fn decrypt_private_product_vip_fragment(
     privacy_tier: u8,
     schema_version: u16,
     vip_group_id_hex: &str,
-    url_fragment: &str,
+    url_fragment: String,
 ) -> Result<Vec<u8>, JsValue> {
+    let url_fragment = zeroize::Zeroizing::new(url_fragment);
     api::decrypt_private_product_vip_fragment_bytes(
         envelope,
         tenant_id_hex,
@@ -1895,19 +2046,22 @@ pub fn decrypt_private_product_vip_fragment(
         privacy_tier,
         schema_version,
         vip_group_id_hex,
-        url_fragment,
+        &url_fragment,
     )
     .map(unwrap_zeroizing_vec)
     .map_err(|e| JsValue::from_str(&e))
 }
 
 #[wasm_bindgen]
-pub fn inspect_vip_fragment_json(url_fragment: &str) -> Result<String, JsValue> {
-    api::inspect_vip_fragment_json(url_fragment).map_err(|e| JsValue::from_str(&e))
+#[allow(clippy::needless_pass_by_value)]
+pub fn inspect_vip_fragment_json(url_fragment: String) -> Result<String, JsValue> {
+    let url_fragment = zeroize::Zeroizing::new(url_fragment);
+    api::inspect_vip_fragment_json(&url_fragment).map_err(|e| JsValue::from_str(&e))
 }
 
 /// Generates a 24-word BIP-39 recovery phrase string.
 /// Prefer [`generate_recovery_mnemonic_bytes`] for wipeable JS `Uint8Array` storage.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
 pub fn generate_recovery_mnemonic() -> Result<String, JsValue> {
     api::generate_recovery_mnemonic()
@@ -1917,6 +2071,7 @@ pub fn generate_recovery_mnemonic() -> Result<String, JsValue> {
 
 /// Generates a 24-word BIP-39 recovery phrase as a wipeable UTF-8 `Uint8Array`.
 /// Callers MUST wipe the returned buffer via [`wipe_bytes`] / `buf.fill(0)`.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
 pub fn generate_recovery_mnemonic_bytes() -> Result<Vec<u8>, JsValue> {
     api::generate_recovery_mnemonic_bytes()
@@ -1924,45 +2079,57 @@ pub fn generate_recovery_mnemonic_bytes() -> Result<Vec<u8>, JsValue> {
         .map_err(|e| JsValue::from_str(&e))
 }
 
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
-pub fn validate_recovery_mnemonic(phrase: &str) -> Result<bool, JsValue> {
-    api::validate_recovery_mnemonic(phrase).map_err(|e| JsValue::from_str(&e))
+#[allow(clippy::needless_pass_by_value)]
+pub fn validate_recovery_mnemonic(phrase: String) -> Result<bool, JsValue> {
+    let phrase = zeroize::Zeroizing::new(phrase);
+    api::validate_recovery_mnemonic(&phrase).map_err(|e| JsValue::from_str(&e))
 }
 
 /// Splits a recovery mnemonic into Shamir shares JSON.
 /// **JS boundary note:** Contains share secrets in JSON; discard immediately after export/print.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn split_recovery_mnemonic_shamir_json(
-    phrase: &str,
+    phrase: String,
     tenant_id_hex: &str,
     threshold: u8,
     total_shares: u8,
 ) -> Result<String, JsValue> {
-    api::split_recovery_mnemonic_shamir_json(phrase, tenant_id_hex, threshold, total_shares)
+    let phrase = zeroize::Zeroizing::new(phrase);
+    api::split_recovery_mnemonic_shamir_json(&phrase, tenant_id_hex, threshold, total_shares)
         .map(unwrap_zeroizing_string)
         .map_err(|e| JsValue::from_str(&e))
 }
 
 /// Reconstructs a 24-word BIP-39 recovery phrase string.
 /// Prefer [`combine_shamir_shares_to_mnemonic_bytes`] for wipeable JS `Uint8Array` storage.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn combine_shamir_shares_to_mnemonic(
     tenant_id_hex: &str,
-    share_wires_json: &str,
+    share_wires_json: String,
 ) -> Result<String, JsValue> {
-    api::combine_shamir_shares_to_mnemonic(tenant_id_hex, share_wires_json)
+    let share_wires_json = zeroize::Zeroizing::new(share_wires_json);
+    api::combine_shamir_shares_to_mnemonic(tenant_id_hex, &share_wires_json)
         .map(unwrap_zeroizing_string)
         .map_err(|e| JsValue::from_str(&e))
 }
 
 /// Reconstructs a 24-word BIP-39 recovery phrase as a wipeable UTF-8 `Uint8Array`.
 /// Callers MUST wipe the returned buffer via [`wipe_bytes`] / `buf.fill(0)`.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn combine_shamir_shares_to_mnemonic_bytes(
     tenant_id_hex: &str,
-    share_wires_json: &str,
+    share_wires_json: String,
 ) -> Result<Vec<u8>, JsValue> {
-    api::combine_shamir_shares_to_mnemonic_bytes(tenant_id_hex, share_wires_json)
+    let share_wires_json = zeroize::Zeroizing::new(share_wires_json);
+    api::combine_shamir_shares_to_mnemonic_bytes(tenant_id_hex, &share_wires_json)
         .map(unwrap_zeroizing_vec)
         .map_err(|e| JsValue::from_str(&e))
 }
@@ -1971,6 +2138,7 @@ pub fn combine_shamir_shares_to_mnemonic_bytes(
 ///
 /// **JS boundary note:** Contains raw secret seeds in hex JSON; immediately wrap under the
 /// staff member's personal Vault KEK and discard the returned string.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
 pub fn generate_staff_keypair_json() -> Result<String, JsValue> {
     api::generate_staff_keypair_json()
@@ -1980,13 +2148,16 @@ pub fn generate_staff_keypair_json() -> Result<String, JsValue> {
 
 /// Decrypts an `RCENC` v1 envelope strictly inside WASM using the store org X-Wing private seed.
 /// Callers MUST wipe the returned plaintext `Uint8Array` via [`wipe_bytes`] / `buf.fill(0)`.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn decrypt_rcenc_org_key(
     envelope_bytes: &[u8],
-    org_seed_hex: &str,
+    org_seed_hex: String,
     expected_context_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
-    api::decrypt_rcenc_org_key(envelope_bytes, org_seed_hex, expected_context_json)
+    let org_seed_hex = zeroize::Zeroizing::new(org_seed_hex);
+    api::decrypt_rcenc_org_key(envelope_bytes, &org_seed_hex, expected_context_json)
         .map(unwrap_zeroizing_vec)
         .map_err(|e| JsValue::from_str(&e))
 }
@@ -1994,51 +2165,64 @@ pub fn decrypt_rcenc_org_key(
 /// Decrypts an `RCSTR` v1 stream (bounded by [`MAX_RCSTR_WASM_BYTES`]) strictly inside WASM using
 /// the store org X-Wing private seed.
 /// Callers MUST wipe the returned plaintext `Uint8Array` via [`wipe_bytes`] / `buf.fill(0)`.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn decrypt_rcstr_org_key(
     stream_bytes: &[u8],
-    org_seed_hex: &str,
+    org_seed_hex: String,
     expected_context_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
-    api::decrypt_rcstr_org_key(stream_bytes, org_seed_hex, expected_context_json)
+    let org_seed_hex = zeroize::Zeroizing::new(org_seed_hex);
+    api::decrypt_rcstr_org_key(stream_bytes, &org_seed_hex, expected_context_json)
         .map(unwrap_zeroizing_vec)
         .map_err(|e| JsValue::from_str(&e))
 }
 
 /// Encrypts merchant private media or digital file bytes into a canonical `RCSTR` v1 stream.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn encrypt_rcstr_private_media(
-    plaintext: &[u8],
+    plaintext: Vec<u8>,
     recipients_json: &str,
     context_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
-    api::encrypt_rcstr_private_media(plaintext, recipients_json, context_json)
+    let plaintext = zeroize::Zeroizing::new(plaintext);
+    api::encrypt_rcstr_private_media(&plaintext, recipients_json, context_json)
         .map_err(|e| JsValue::from_str(&e))
 }
 
 /// Encrypts Private Product metadata into a password-protected `RCENC` v1 envelope under
 /// `Argon2idBudget::WASM_CLIENT`.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn encrypt_private_product_password_js(
-    plaintext: &[u8],
-    password: &str,
+    plaintext: Vec<u8>,
+    password: String,
     context_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
-    api::encrypt_private_product_password_js(plaintext, password, context_json)
+    let plaintext = zeroize::Zeroizing::new(plaintext);
+    let password = zeroize::Zeroizing::new(password);
+    api::encrypt_private_product_password_js(&plaintext, &password, context_json)
         .map_err(|e| JsValue::from_str(&e))
 }
 
 /// Encrypts Private Product metadata into a VIP Group `RCENC` v1 envelope.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn encrypt_private_product_vip_js(
-    plaintext: &[u8],
+    plaintext: Vec<u8>,
     vip_group_pk_hex: &str,
     vip_group_id_hex: &str,
     key_version: u32,
     context_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
+    let plaintext = zeroize::Zeroizing::new(plaintext);
     api::encrypt_private_product_vip_js(
-        plaintext,
+        &plaintext,
         vip_group_pk_hex,
         vip_group_id_hex,
         key_version,
@@ -2048,58 +2232,82 @@ pub fn encrypt_private_product_vip_js(
 }
 
 /// Signs a genesis, appended, or identity-rotated `SklEntryV1` with an Ed25519 identity key.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
-pub fn sign_skl_entry_json(req_json: &str) -> Result<String, JsValue> {
-    api::sign_skl_entry_json(req_json).map_err(|e| JsValue::from_str(&e))
+#[allow(clippy::needless_pass_by_value)]
+pub fn sign_skl_entry_json(req_json: String) -> Result<String, JsValue> {
+    let req_json = zeroize::Zeroizing::new(req_json);
+    api::sign_skl_entry_json(&req_json).map_err(|e| JsValue::from_str(&e))
 }
 
 /// Creates a signed `StaffGrantV1` + `RCSKW` v1 wrapped store organization key for a staff member.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
-pub fn wrap_staff_org_key_json(req_json: &str) -> Result<String, JsValue> {
-    api::wrap_staff_org_key_json(req_json).map_err(|e| JsValue::from_str(&e))
+#[allow(clippy::needless_pass_by_value)]
+pub fn wrap_staff_org_key_json(req_json: String) -> Result<String, JsValue> {
+    let req_json = zeroize::Zeroizing::new(req_json);
+    api::wrap_staff_org_key_json(&req_json).map_err(|e| JsValue::from_str(&e))
 }
 
 /// Verifies a `StaffGrantV1` and unwraps an `RCSKW` v1 store organization key.
 ///
 /// **JS boundary note:** Contains the unwrapped `org_xwing_seed_hex` in JSON; store strictly in
 /// client memory and wipe/discard immediately on vault lock.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
-pub fn unwrap_staff_org_key_json(req_json: &str) -> Result<String, JsValue> {
-    api::unwrap_staff_org_key_json(req_json)
+#[allow(clippy::needless_pass_by_value)]
+pub fn unwrap_staff_org_key_json(req_json: String) -> Result<String, JsValue> {
+    let req_json = zeroize::Zeroizing::new(req_json);
+    api::unwrap_staff_org_key_json(&req_json)
         .map(unwrap_zeroizing_string)
         .map_err(|e| JsValue::from_str(&e))
 }
 
-/// Wraps a store organization X-Wing seed into a BIP-39 authenticated `RCREC` v1 recovery blob.
+/// Wraps the store's Ed25519 identity signing key and role-split X-Wing organization keys into a
+/// BIP-39 authenticated `RCREC` v1 recovery blob bound to explicit `tenant_id_hex`,
+/// `privacy_tier`, and `recovery_version`.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
-pub fn wrap_recovery_backup_json(
-    mnemonic: &str,
-    org_seed_hex: &str,
-    tenant_id_hex: &str,
-) -> Result<String, JsValue> {
-    api::wrap_recovery_backup_json(mnemonic, org_seed_hex, tenant_id_hex)
-        .map_err(|e| JsValue::from_str(&e))
+#[allow(clippy::needless_pass_by_value)]
+pub fn wrap_recovery_backup_json(req_json: String) -> Result<String, JsValue> {
+    let req_json = zeroize::Zeroizing::new(req_json);
+    api::wrap_recovery_backup_json(&req_json).map_err(|e| JsValue::from_str(&e))
 }
 
-/// Unwraps a BIP-39 authenticated `RCREC` v1 recovery blob.
+/// Unwraps a BIP-39 authenticated `RCREC` v1 recovery blob, strictly enforcing caller-supplied
+/// `tenant_id_hex`, `expected_privacy_tier`, and `expected_recovery_version`.
 ///
 /// **JS boundary note:** Contains recovered secret seeds in JSON; immediately re-wrap into the
 /// staff vault and discard the returned string.
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
 pub fn unwrap_recovery_backup_json(
-    mnemonic: &str,
+    mnemonic: String,
     blob_hex: &str,
     tenant_id_hex: &str,
+    expected_privacy_tier: u8,
+    expected_recovery_version: u32,
 ) -> Result<String, JsValue> {
-    api::unwrap_recovery_backup_json(mnemonic, blob_hex, tenant_id_hex)
-        .map(unwrap_zeroizing_string)
-        .map_err(|e| JsValue::from_str(&e))
+    let mnemonic = zeroize::Zeroizing::new(mnemonic);
+    api::unwrap_recovery_backup_json(
+        &mnemonic,
+        blob_hex,
+        tenant_id_hex,
+        expected_privacy_tier,
+        expected_recovery_version,
+    )
+    .map(unwrap_zeroizing_string)
+    .map_err(|e| JsValue::from_str(&e))
 }
 
 /// Wraps a VIP group secret seed for `1..=8` recipients (`RCVIP` v1).
+#[cfg(feature = "admin-tools")]
 #[wasm_bindgen]
-pub fn wrap_vip_group_key_json(req_json: &str) -> Result<String, JsValue> {
-    api::wrap_vip_group_key_json(req_json).map_err(|e| JsValue::from_str(&e))
+#[allow(clippy::needless_pass_by_value)]
+pub fn wrap_vip_group_key_json(req_json: String) -> Result<String, JsValue> {
+    let req_json = zeroize::Zeroizing::new(req_json);
+    api::wrap_vip_group_key_json(&req_json).map_err(|e| JsValue::from_str(&e))
 }
 
 #[cfg(test)]
@@ -2315,23 +2523,27 @@ mod tests {
             b"vip-secret"
         );
 
-        // 5. BIP-39 Recovery + Shamir 2-of-3 split & combine (including wipeable byte APIs).
-        let phrase = api::generate_recovery_mnemonic()?;
-        assert!(api::validate_recovery_mnemonic(&phrase)?);
-        let phrase_bytes = api::generate_recovery_mnemonic_bytes()?;
-        assert!(!phrase_bytes.is_empty());
-        let shares_str = api::split_recovery_mnemonic_shamir_json(&phrase, &tenant_hex, 2, 3)?;
-        let shares: Vec<serde_json::Value> =
-            serde_json::from_str(&shares_str).map_err(|e| e.to_string())?;
-        assert_eq!(shares.len(), 3);
-        let subset_json =
-            serde_json::json!([shares[0]["share_wire_hex"], shares[2]["share_wire_hex"]])
-                .to_string();
-        let recovered_phrase = api::combine_shamir_shares_to_mnemonic(&tenant_hex, &subset_json)?;
-        assert_eq!(recovered_phrase.as_str(), phrase.as_str());
-        let recovered_bytes =
-            api::combine_shamir_shares_to_mnemonic_bytes(&tenant_hex, &subset_json)?;
-        assert_eq!(recovered_bytes.as_slice(), phrase.as_bytes());
+        // 5. BIP-39 Recovery + Shamir 2-of-3 split & combine (admin-tools feature).
+        #[cfg(feature = "admin-tools")]
+        {
+            let phrase = api::generate_recovery_mnemonic()?;
+            assert!(api::validate_recovery_mnemonic(&phrase)?);
+            let phrase_bytes = api::generate_recovery_mnemonic_bytes()?;
+            assert!(!phrase_bytes.is_empty());
+            let shares_str = api::split_recovery_mnemonic_shamir_json(&phrase, &tenant_hex, 2, 3)?;
+            let shares: Vec<serde_json::Value> =
+                serde_json::from_str(&shares_str).map_err(|e| e.to_string())?;
+            assert_eq!(shares.len(), 3);
+            let subset_json =
+                serde_json::json!([shares[0]["share_wire_hex"], shares[2]["share_wire_hex"]])
+                    .to_string();
+            let recovered_phrase =
+                api::combine_shamir_shares_to_mnemonic(&tenant_hex, &subset_json)?;
+            assert_eq!(recovered_phrase.as_str(), phrase.as_str());
+            let recovered_bytes =
+                api::combine_shamir_shares_to_mnemonic_bytes(&tenant_hex, &subset_json)?;
+            assert_eq!(recovered_bytes.as_slice(), phrase.as_bytes());
+        }
 
         // 6. RCSTR E2EE digital download decrypt inside WASM for Strict buyer.
         let file_id = [0x55_u8; 16];
@@ -2511,6 +2723,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "admin-tools")]
     #[test]
     fn admin_generate_staff_keypair_json_roundtrip() -> Result<(), String> {
         let kp1_str = api::generate_staff_keypair_json()?;
@@ -2563,6 +2776,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "admin-tools")]
     #[test]
     fn admin_decrypt_rcenc_org_key_and_fail_closed_checks() -> Result<(), String> {
         let tenant_hex = hex::encode([0xA1_u8; 16]);
@@ -2656,6 +2870,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "admin-tools")]
     #[test]
     fn admin_encrypt_and_decrypt_rcstr_private_media_and_caps() -> Result<(), String> {
         let tenant_hex = hex::encode([0xC1_u8; 16]);
@@ -2741,6 +2956,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "admin-tools")]
     #[test]
     fn admin_encrypt_private_product_password_js_roundtrip() -> Result<(), String> {
         let tenant_hex = hex::encode([0xE1_u8; 16]);
@@ -2825,6 +3041,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "admin-tools")]
     #[test]
     fn admin_encrypt_private_product_vip_js_roundtrip() -> Result<(), String> {
         let tenant_hex = hex::encode([0xE1_u8; 16]);
@@ -2897,6 +3114,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "admin-tools")]
     #[test]
     fn admin_sign_skl_entry_json_genesis_append_and_rotation() -> Result<(), String> {
         let tenant_hex = hex::encode([0xF1_u8; 16]);
@@ -3004,6 +3222,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "admin-tools")]
     #[test]
     fn admin_wrap_and_unwrap_staff_org_key_json_roundtrip() -> Result<(), String> {
         let tenant_hex = hex::encode([0x71_u8; 16]);
@@ -3107,91 +3326,278 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "admin-tools")]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn admin_wrap_and_unwrap_recovery_backup_json_roundtrip() -> Result<(), String> {
         let tenant_id = [0x81_u8; 16];
         let tenant_hex = hex::encode(tenant_id);
         let other_tenant_hex = hex::encode([0x82_u8; 16]);
         let mnemonic = api::generate_recovery_mnemonic()?;
         let wrong_mnemonic = api::generate_recovery_mnemonic()?;
+        let (store_id_secret, store_id_public) =
+            Ed25519SigningKey::generate().map_err(|e| e.to_string())?;
+        let store_id_seed_hex = hex::encode(store_id_secret.to_seed_bytes().as_ref());
         let (org_secret, org_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
         let org_seed = org_secret.to_seed_bytes();
         let org_seed_hex = hex::encode(org_seed.as_ref());
 
-        let wrapped_str = api::wrap_recovery_backup_json(&mnemonic, &org_seed_hex, &tenant_hex)?;
+        let wrap_req = serde_json::json!({
+            "mnemonic": mnemonic.as_str(),
+            "tenant_id_hex": tenant_hex,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "recovery_version": 1,
+            "store_identity_ed25519_seed_hex": store_id_seed_hex,
+            "org_keys": [{
+                "vault_role": VaultRole::OrgMaster.as_u8(),
+                "key_version": 1,
+                "xwing_seed_hex": org_seed_hex,
+            }],
+        })
+        .to_string();
+        let wrapped_str = api::wrap_recovery_backup_json(&wrap_req)?;
         let wrapped: serde_json::Value =
             serde_json::from_str(&wrapped_str).map_err(|e| e.to_string())?;
         let blob_hex = wrapped["blob_hex"]
             .as_str()
             .ok_or_else(|| String::from("missing blob_hex"))?;
         assert_eq!(wrapped["recovery_version"], 1);
+        assert_eq!(wrapped["privacy_tier"], PrivacyTier::Strict.as_u8());
+        assert_eq!(
+            wrapped["store_identity_ed25519_pk_hex"],
+            hex::encode(store_id_public.to_bytes())
+        );
         assert_eq!(wrapped["org_key_id_hex"], hex::encode(org_public.key_id()));
 
-        let unwrapped_str = api::unwrap_recovery_backup_json(&mnemonic, blob_hex, &tenant_hex)?;
+        let unwrapped_str = api::unwrap_recovery_backup_json(
+            &mnemonic,
+            blob_hex,
+            &tenant_hex,
+            PrivacyTier::Strict.as_u8(),
+            1,
+        )?;
         let unwrapped: serde_json::Value =
             serde_json::from_str(&unwrapped_str).map_err(|e| e.to_string())?;
+        assert_eq!(unwrapped["recovery_version"], 1);
         assert_eq!(unwrapped["org_seed_hex"], org_seed_hex);
         assert_eq!(
             unwrapped["org_public_key_hex"],
             hex::encode(org_public.to_bytes())
         );
-        assert!(unwrapped["store_identity_ed25519_seed_hex"].is_null());
+        assert_eq!(
+            unwrapped["store_identity_ed25519_seed_hex"],
+            store_id_seed_hex
+        );
         assert_eq!(unwrapped["org_keys"][0]["vault_role"], 1);
         assert_eq!(unwrapped["org_keys"][0]["xwing_seed_hex"], org_seed_hex);
 
+        // SEC-H5: Reject all-zero Ed25519 identity seed, version 0, and invalid tier on wrap.
+        let zero_seed_req = serde_json::json!({
+            "mnemonic": mnemonic.as_str(),
+            "tenant_id_hex": tenant_hex,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "recovery_version": 1,
+            "store_identity_ed25519_seed_hex": hex::encode([0_u8; 32]),
+            "org_keys": [{
+                "vault_role": VaultRole::OrgMaster.as_u8(),
+                "key_version": 1,
+                "xwing_seed_hex": org_seed_hex,
+            }],
+        })
+        .to_string();
+        assert!(api::wrap_recovery_backup_json(&zero_seed_req).is_err());
+
+        let zero_ver_req = serde_json::json!({
+            "mnemonic": mnemonic.as_str(),
+            "tenant_id_hex": tenant_hex,
+            "privacy_tier": PrivacyTier::Strict.as_u8(),
+            "recovery_version": 0,
+            "store_identity_ed25519_seed_hex": store_id_seed_hex,
+            "org_keys": [{
+                "vault_role": VaultRole::OrgMaster.as_u8(),
+                "key_version": 1,
+                "xwing_seed_hex": org_seed_hex,
+            }],
+        })
+        .to_string();
+        assert!(api::wrap_recovery_backup_json(&zero_ver_req).is_err());
+
+        let invalid_tier_req = serde_json::json!({
+            "mnemonic": mnemonic.as_str(),
+            "tenant_id_hex": tenant_hex,
+            "privacy_tier": 99,
+            "recovery_version": 1,
+            "store_identity_ed25519_seed_hex": store_id_seed_hex,
+            "org_keys": [{
+                "vault_role": VaultRole::OrgMaster.as_u8(),
+                "key_version": 1,
+                "xwing_seed_hex": org_seed_hex,
+            }],
+        })
+        .to_string();
+        assert!(api::wrap_recovery_backup_json(&invalid_tier_req).is_err());
+
+        // SEC-H5: Anti-rollback and privacy-tier binding on unwrap!
+        // Replaying v1 blob when caller expects v2 MUST fail closed.
+        assert!(
+            api::unwrap_recovery_backup_json(
+                &mnemonic,
+                blob_hex,
+                &tenant_hex,
+                PrivacyTier::Strict.as_u8(),
+                2,
+            )
+            .is_err()
+        );
+        // Zero expected_recovery_version MUST fail closed.
+        assert!(
+            api::unwrap_recovery_backup_json(
+                &mnemonic,
+                blob_hex,
+                &tenant_hex,
+                PrivacyTier::Strict.as_u8(),
+                0,
+            )
+            .is_err()
+        );
+        // Privacy tier mismatch (Enhanced vs Strict) and unknown tier (0, 99) MUST fail closed.
+        assert!(
+            api::unwrap_recovery_backup_json(
+                &mnemonic,
+                blob_hex,
+                &tenant_hex,
+                PrivacyTier::Enhanced.as_u8(),
+                1,
+            )
+            .is_err()
+        );
+        assert!(api::unwrap_recovery_backup_json(&mnemonic, blob_hex, &tenant_hex, 0, 1).is_err());
+        assert!(api::unwrap_recovery_backup_json(&mnemonic, blob_hex, &tenant_hex, 99, 1).is_err());
+
         // Fail closed on wrong mnemonic, wrong tenant, and tampered/oversized blob.
-        assert!(api::unwrap_recovery_backup_json(&wrong_mnemonic, blob_hex, &tenant_hex).is_err());
-        assert!(api::unwrap_recovery_backup_json(&mnemonic, blob_hex, &other_tenant_hex).is_err());
+        assert!(
+            api::unwrap_recovery_backup_json(
+                &wrong_mnemonic,
+                blob_hex,
+                &tenant_hex,
+                PrivacyTier::Strict.as_u8(),
+                1,
+            )
+            .is_err()
+        );
+        assert!(
+            api::unwrap_recovery_backup_json(
+                &mnemonic,
+                blob_hex,
+                &other_tenant_hex,
+                PrivacyTier::Strict.as_u8(),
+                1,
+            )
+            .is_err()
+        );
         let mut tampered_blob = hex::decode(blob_hex).map_err(|e| e.to_string())?;
         let last_idx = tampered_blob.len().saturating_sub(1);
         tampered_blob[last_idx] ^= 0x01;
         assert!(
-            api::unwrap_recovery_backup_json(&mnemonic, &hex::encode(tampered_blob), &tenant_hex)
-                .is_err()
+            api::unwrap_recovery_backup_json(
+                &mnemonic,
+                &hex::encode(tampered_blob),
+                &tenant_hex,
+                PrivacyTier::Strict.as_u8(),
+                1,
+            )
+            .is_err()
         );
         assert!(
-            api::unwrap_recovery_backup_json(&mnemonic, &"aa".repeat(1025), &tenant_hex).is_err()
+            api::unwrap_recovery_backup_json(
+                &mnemonic,
+                &"aa".repeat(1025),
+                &tenant_hex,
+                PrivacyTier::Strict.as_u8(),
+                1,
+            )
+            .is_err()
         );
 
-        // Also verifies unwrapping a full multi-role core RCREC bundle with real StoreIdentity SK.
-        let secret = sovret_crypto_core::RecoveryMasterSecret::from_mnemonic(&mnemonic)
-            .map_err(|e| e.to_string())?;
-        let (store_id_sk, _) = Ed25519SigningKey::generate().map_err(|e| e.to_string())?;
+        // Multi-role (OrgMaster + Fulfillment + Accounting) v2 wrap & unwrap via WASM JSON API.
+        let (ful_sk, _) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
         let (acc_sk, _) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
-        let full_blob = sovret_crypto_core::wrap_recovery_backup(
-            &secret,
-            tenant_id,
-            PrivacyTier::Strict,
+        let full_wrap_req = serde_json::json!({
+            "mnemonic": mnemonic.as_str(),
+            "tenant_id_hex": tenant_hex,
+            "privacy_tier": PrivacyTier::Enhanced.as_u8(),
+            "recovery_version": 2,
+            "store_identity_ed25519_seed_hex": store_id_seed_hex,
+            "org_keys": [
+                {
+                    "vault_role": VaultRole::OrgMaster.as_u8(),
+                    "key_version": 3,
+                    "xwing_seed_hex": org_seed_hex,
+                },
+                {
+                    "vault_role": VaultRole::Fulfillment.as_u8(),
+                    "key_version": 2,
+                    "xwing_seed_hex": hex::encode(ful_sk.to_seed_bytes().as_ref()),
+                },
+                {
+                    "vault_role": VaultRole::Accounting.as_u8(),
+                    "key_version": 1,
+                    "xwing_seed_hex": hex::encode(acc_sk.to_seed_bytes().as_ref()),
+                }
+            ]
+        })
+        .to_string();
+        let full_wrapped: serde_json::Value =
+            serde_json::from_str(&api::wrap_recovery_backup_json(&full_wrap_req)?)
+                .map_err(|e| e.to_string())?;
+        let full_blob_hex = full_wrapped["blob_hex"]
+            .as_str()
+            .ok_or_else(|| String::from("missing full blob_hex"))?;
+        assert_eq!(full_wrapped["recovery_version"], 2);
+        assert_eq!(full_wrapped["privacy_tier"], PrivacyTier::Enhanced.as_u8());
+
+        // Expecting Strict or v1 on an Enhanced v2 blob MUST fail closed.
+        assert!(
+            api::unwrap_recovery_backup_json(
+                &mnemonic,
+                full_blob_hex,
+                &tenant_hex,
+                PrivacyTier::Strict.as_u8(),
+                2,
+            )
+            .is_err()
+        );
+        assert!(
+            api::unwrap_recovery_backup_json(
+                &mnemonic,
+                full_blob_hex,
+                &tenant_hex,
+                PrivacyTier::Enhanced.as_u8(),
+                1,
+            )
+            .is_err()
+        );
+
+        let full_unwrapped_str = api::unwrap_recovery_backup_json(
+            &mnemonic,
+            full_blob_hex,
+            &tenant_hex,
+            PrivacyTier::Enhanced.as_u8(),
             2,
-            &store_id_sk,
-            &[
-                sovret_crypto_core::OrgKeyBackupEntry {
-                    vault_role: VaultRole::OrgMaster,
-                    key_version: 3,
-                    xwing_secret: &org_secret,
-                },
-                sovret_crypto_core::OrgKeyBackupEntry {
-                    vault_role: VaultRole::Accounting,
-                    key_version: 1,
-                    xwing_secret: &acc_sk,
-                },
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-        let full_unwrapped_str =
-            api::unwrap_recovery_backup_json(&mnemonic, &hex::encode(full_blob), &tenant_hex)?;
+        )?;
         let full_unwrapped: serde_json::Value =
             serde_json::from_str(&full_unwrapped_str).map_err(|e| e.to_string())?;
         assert_eq!(full_unwrapped["recovery_version"], 2);
         assert_eq!(full_unwrapped["org_seed_hex"], org_seed_hex);
         assert_eq!(
             full_unwrapped["store_identity_ed25519_seed_hex"],
-            hex::encode(store_id_sk.to_seed_bytes().as_ref())
+            store_id_seed_hex
         );
-        assert_eq!(full_unwrapped["org_keys"].as_array().map(Vec::len), Some(2));
+        assert_eq!(full_unwrapped["org_keys"].as_array().map(Vec::len), Some(3));
         Ok(())
     }
 
+    #[cfg(feature = "admin-tools")]
     #[test]
     fn admin_wrap_vip_group_key_json_roundtrip_and_guards() -> Result<(), String> {
         let tenant_id = [0x91_u8; 16];
@@ -3285,6 +3691,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "admin-tools")]
     #[test]
     fn admin_wrap_vip_group_key_json_rejects_invalid_targets_and_versions() -> Result<(), String> {
         let tenant_hex = hex::encode([0x93_u8; 16]);

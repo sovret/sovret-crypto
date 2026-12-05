@@ -5,143 +5,74 @@
 (() => {
   "use strict";
 
+  const doc = typeof document !== "undefined" ? document : null;
+  const win = typeof window !== "undefined" ? window : null;
+
   // Synchronously apply persisted color-mode before <style> evaluation / first paint (zero FOUC).
   try {
-    const htmlEl = typeof document !== "undefined" ? document.documentElement : null;
-    if (htmlEl && typeof htmlEl.getAttribute === "function") {
-      const initialMode = htmlEl.getAttribute("data-color-mode") || "";
-      if (initialMode !== "dark_only" && typeof window !== "undefined" && window.localStorage) {
-        const savedMode = window.localStorage.getItem("sovret_color_mode");
-        if (savedMode === "dark" || savedMode === "light") {
-          htmlEl.setAttribute("data-color-mode", savedMode);
-          if (typeof document.querySelector === "function") {
-            const meta = document.querySelector('meta[name="color-scheme"]');
-            if (meta && typeof meta.setAttribute === "function") {
-              meta.setAttribute("content", savedMode);
-            }
-          }
-        }
+    const htmlEl = doc && doc.documentElement;
+    if (htmlEl && typeof htmlEl.getAttribute === "function" && (htmlEl.getAttribute("data-color-mode") || "") !== "dark_only" && win && win.localStorage) {
+      const savedMode = win.localStorage.getItem("sovret_color_mode");
+      if (savedMode === "dark" || savedMode === "light") {
+        htmlEl.setAttribute("data-color-mode", savedMode);
+        const meta = doc.querySelector && doc.querySelector('meta[name="color-scheme"]');
+        if (meta && typeof meta.setAttribute === "function") meta.setAttribute("content", savedMode);
       }
     }
   } catch {}
 
   const XHTML_NS = "http://www.w3.org/1999/xhtml";
 
-  function protoGetter(proto, prop) {
-    let cur = proto;
-    while (cur) {
-      const desc = Object.getOwnPropertyDescriptor(cur, prop);
-      if (desc && typeof desc.get === "function") return desc.get;
-      cur = Object.getPrototypeOf(cur);
+  function protoDesc(proto, prop, kind) {
+    for (let cur = proto; cur; cur = Object.getPrototypeOf(cur)) {
+      const d = Object.getOwnPropertyDescriptor(cur, prop);
+      if (d && typeof d[kind] === "function") return d[kind];
     }
     return null;
   }
 
-  function protoSetter(proto, prop) {
-    let cur = proto;
-    while (cur) {
-      const desc = Object.getOwnPropertyDescriptor(cur, prop);
-      if (desc && typeof desc.set === "function") return desc.set;
-      cur = Object.getPrototypeOf(cur);
-    }
-    return null;
-  }
+  const getter = (proto, prop) => {
+    const fn = proto ? protoDesc(proto, prop, "get") : null;
+    return (o) => (fn ? fn.call(o) : o[prop]);
+  };
+  const elP = Element.prototype, nP = Node.prototype, aP = typeof Attr !== "undefined" ? Attr.prototype : null;
+  const { getAttribute: elGetAttribute, setAttribute: elSetAttribute, hasAttribute: elHasAttribute, removeAttribute: elRemoveAttribute, remove: elRemove, replaceWith: elReplaceWith } = elP;
+  const { insertBefore: nodeInsertBefore, removeChild: nodeRemoveChild } = nP;
 
-  const elTagNameGet = protoGetter(Element.prototype, "tagName");
-  const elNamespaceGet = protoGetter(Element.prototype, "namespaceURI");
-  const elAttributesGet = protoGetter(Element.prototype, "attributes");
-  const elIdGet = protoGetter(Element.prototype, "id");
-  const elChildrenGet = protoGetter(Element.prototype, "children");
-  const elGetAttribute = Element.prototype.getAttribute;
-  const elSetAttribute = Element.prototype.setAttribute;
-  const elHasAttribute = Element.prototype.hasAttribute;
-  const elRemoveAttribute = Element.prototype.removeAttribute;
-  const elRemove = Element.prototype.remove;
-  const elReplaceWith = Element.prototype.replaceWith;
-
-  const nodeTypeGet = protoGetter(Node.prototype, "nodeType");
-  const childNodesGet = protoGetter(Node.prototype, "childNodes");
-  const firstChildGet = protoGetter(Node.prototype, "firstChild");
-  const nextSiblingGet = protoGetter(Node.prototype, "nextSibling");
-  const textContentGet = protoGetter(Node.prototype, "textContent");
-  const textContentSet = protoSetter(Node.prototype, "textContent");
-  const nodeInsertBefore = Node.prototype.insertBefore;
-  const nodeRemoveChild = Node.prototype.removeChild;
-
-  const attrNameGet = typeof Attr !== "undefined" ? protoGetter(Attr.prototype, "name") : null;
-  const attrValueGet = typeof Attr !== "undefined" ? protoGetter(Attr.prototype, "value") : null;
-
-  const getTag = (el) => String(elTagNameGet ? elTagNameGet.call(el) : el.tagName).toUpperCase();
-  const getNs = (el) => (elNamespaceGet ? elNamespaceGet.call(el) : el.namespaceURI);
-  const getAttrs = (el) => Array.from(elAttributesGet ? elAttributesGet.call(el) : el.attributes);
-  const getAttrName = (a) => (attrNameGet ? attrNameGet.call(a) : a.name);
-  const getAttrVal = (a) => (attrValueGet ? attrValueGet.call(a) : a.value);
-  const getId = (el) => (elIdGet ? elIdGet.call(el) : el.id);
-  const getChildren = (el) => Array.from(elChildrenGet ? elChildrenGet.call(el) : el.children);
-  const getChildNodes = (n) => Array.from(childNodesGet ? childNodesGet.call(n) : n.childNodes);
-  const getFirstChild = (n) => (firstChildGet ? firstChildGet.call(n) : n.firstChild);
-  const getNextSibling = (n) => (nextSiblingGet ? nextSiblingGet.call(n) : n.nextSibling);
-  const getNodeType = (n) => (nodeTypeGet ? nodeTypeGet.call(n) : n.nodeType);
-  const getText = (n) => (textContentGet ? textContentGet.call(n) : n.textContent);
+  const rawTag = getter(elP, "tagName");
+  const getTag = (el) => String(rawTag(el)).toUpperCase();
+  const getNs = getter(elP, "namespaceURI");
+  const rawAttrs = getter(elP, "attributes");
+  const getAttrs = (el) => Array.from(rawAttrs(el));
+  const getId = getter(elP, "id");
+  const rawChildren = getter(elP, "children");
+  const getChildren = (el) => Array.from(rawChildren(el));
+  const getAttrName = getter(aP, "name");
+  const getAttrVal = getter(aP, "value");
+  const getNodeType = getter(nP, "nodeType");
+  const rawChildNodes = getter(nP, "childNodes");
+  const getChildNodes = (n) => Array.from(rawChildNodes(n));
+  const getFirstChild = getter(nP, "firstChild");
+  const getNextSibling = getter(nP, "nextSibling");
+  const getText = getter(nP, "textContent");
+  const textContentSet = protoDesc(nP, "textContent", "set");
   const setText = (n, v) => {
     if (textContentSet) textContentSet.call(n, v);
     else n.textContent = v;
   };
 
-  const BLOCKED_TAGS = new Set([
-    "SCRIPT",
-    "IFRAME",
-    "OBJECT",
-    "EMBED",
-    "APPLET",
-    "SVG",
-    "MATH",
-    "BASE",
-    "META",
-    "LINK",
-    "NOSCRIPT",
-    "STYLE",
-    "TEMPLATE",
-    "FRAME",
-    "FRAMESET",
-    "PORTAL",
-    "NOEMBED",
-    "NOFRAMES",
-    "XMP",
-    "PLAINTEXT",
-  ]);
-
-  const URI_ATTRS = new Set([
-    "href",
-    "src",
-    "action",
-    "formaction",
-    "poster",
-    "data",
-    "srcset",
-    "imagesrcset",
-    "ping",
-    "xlink:href",
-    "background",
-  ]);
+  const BLOCKED_TAGS = new Set(
+    "SCRIPT IFRAME OBJECT EMBED APPLET SVG MATH BASE META LINK NOSCRIPT STYLE TEMPLATE FRAME FRAMESET PORTAL NOEMBED NOFRAMES XMP PLAINTEXT".split(" "),
+  );
+  const URI_ATTRS = new Set("href src action formaction poster data srcset imagesrcset ping xlink:href background".split(" "));
 
   function isSafeUri(val) {
     const norm = String(val ?? "").replace(/[\u0000-\u0020\u007f]+/g, "");
     if (!norm) return true;
     if (norm.includes("\\")) return false;
     const lower = norm.toLowerCase();
-    if (
-      lower.startsWith("https://") ||
-      lower.startsWith("http://") ||
-      lower.startsWith("mailto:") ||
-      lower.startsWith("#") ||
-      lower.startsWith("?")
-    ) {
-      return true;
-    }
-    if (lower.startsWith("/")) {
-      return !lower.startsWith("//");
-    }
+    if (/^(?:https?:\/\/|mailto:|#|\?)/.test(lower)) return true;
+    if (lower.startsWith("/")) return !lower.startsWith("//");
     const colonIdx = lower.indexOf(":");
     if (colonIdx === -1) return true;
     const slashIdx = lower.search(/[/?#]/);
@@ -151,53 +82,28 @@
   function isSafeUriAttr(name, val) {
     const raw = String(val ?? "");
     if (name === "srcset" || name === "imagesrcset") {
-      const parts = raw.split(",");
-      for (const part of parts) {
+      return raw.split(",").every((part) => {
         const trimmed = part.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "");
-        if (!trimmed) return false;
-        const urlTok = trimmed.split(/[\u0000-\u0020]+/)[0];
-        if (!isSafeUri(urlTok)) return false;
-      }
-      return true;
+        return Boolean(trimmed) && isSafeUri(trimmed.split(/[\u0000-\u0020]+/)[0]);
+      });
     }
-    if (name === "ping") {
-      const tokens = raw.split(/[\u0000-\u0020]+/).filter(Boolean);
-      for (const tok of tokens) {
-        if (!isSafeUri(tok)) return false;
-      }
-      return true;
-    }
+    if (name === "ping") return raw.split(/[\u0000-\u0020]+/).filter(Boolean).every(isSafeUri);
     return isSafeUri(raw);
   }
 
   function isSafeStyleAttr(val) {
     const raw = String(val ?? "");
     if (raw.includes("\\")) return false;
-    const stripped = raw
-      .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "")
-      .replace(/[\u0000-\u0020\u007f]+/g, "")
-      .toLowerCase();
-    return !(
-      stripped.includes("url(") ||
-      stripped.includes("@import") ||
-      stripped.includes("expression(")
-    );
+    const stripped = raw.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "").replace(/[\u0000-\u0020\u007f]+/g, "").toLowerCase();
+    return !/(?:url|image-set|src|cross-fade|expression)\(|@import/.test(stripped);
   }
 
-  function isBlockedElement(el) {
-    return getNs(el) !== XHTML_NS || BLOCKED_TAGS.has(getTag(el));
-  }
+  const isBlockedElement = (el) => getNs(el) !== XHTML_NS || BLOCKED_TAGS.has(getTag(el));
 
   function sanitizeElementAttributes(el) {
     for (const attr of getAttrs(el)) {
-      const rawName = getAttrName(attr);
-      const name = rawName.toLowerCase();
-      const val = getAttrVal(attr);
-      if (name.startsWith("on") || name === "srcdoc") {
-        elRemoveAttribute.call(el, rawName);
-      } else if (name === "style" && !isSafeStyleAttr(val)) {
-        elRemoveAttribute.call(el, rawName);
-      } else if (URI_ATTRS.has(name) && !isSafeUriAttr(name, val)) {
+      const rawName = getAttrName(attr), name = rawName.toLowerCase(), val = getAttrVal(attr);
+      if (name.startsWith("on") || name === "srcdoc" || (name === "style" && !isSafeStyleAttr(val)) || (URI_ATTRS.has(name) && !isSafeUriAttr(name, val))) {
         elRemoveAttribute.call(el, rawName);
       }
     }
@@ -205,59 +111,36 @@
 
   function sanitizeNodeTree(root) {
     if (getNodeType(root) === Node.ELEMENT_NODE) {
-      if (isBlockedElement(root)) {
-        elRemove.call(root);
-        return false;
-      }
+      if (isBlockedElement(root)) { elRemove.call(root); return false; }
       sanitizeElementAttributes(root);
     }
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-    const toRemove = [];
-    let el = walker.nextNode();
-    while (el) {
-      if (isBlockedElement(el)) {
-        toRemove.push(el);
-      } else {
-        sanitizeElementAttributes(el);
-      }
-      el = walker.nextNode();
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT), toRemove = [];
+    for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+      if (isBlockedElement(el)) toRemove.push(el);
+      else sanitizeElementAttributes(el);
     }
-    for (const bad of toRemove) {
-      elRemove.call(bad);
-    }
+    for (const bad of toRemove) elRemove.call(bad);
     return true;
   }
 
   function parseHtmlFragment(html) {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(String(html || ""), "text/html");
-    sanitizeNodeTree(doc.body);
-    return doc.body;
+    const d = new DOMParser().parseFromString(String(html || ""), "text/html");
+    sanitizeNodeTree(d.body);
+    return d.body;
   }
 
   function syncAttributes(target, source) {
     for (const attr of getAttrs(target)) {
       const name = getAttrName(attr);
-      if (!elHasAttribute.call(source, name)) {
-        elRemoveAttribute.call(target, name);
-      }
+      if (!elHasAttribute.call(source, name)) elRemoveAttribute.call(target, name);
     }
     for (const attr of getAttrs(source)) {
-      const name = getAttrName(attr);
-      const val = getAttrVal(attr);
-      if (elGetAttribute.call(target, name) !== val) {
-        elSetAttribute.call(target, name, val);
-      }
+      const name = getAttrName(attr), val = getAttrVal(attr);
+      if (elGetAttribute.call(target, name) !== val) elSetAttribute.call(target, name, val);
     }
   }
 
-  function morphKeyOf(el) {
-    return (
-      getId(el) ||
-      elGetAttribute.call(el, "data-morph-key") ||
-      elGetAttribute.call(el, "data-product-id")
-    );
-  }
+  const morphKeyOf = (el) => getId(el) || elGetAttribute.call(el, "data-morph-key") || elGetAttribute.call(el, "data-product-id");
 
   function morphChildren(target, source) {
     const existingById = new Map();
@@ -265,57 +148,33 @@
       const key = morphKeyOf(child);
       if (key) existingById.set(key, child);
     }
-
-    const nextNodes = getChildNodes(source);
     let cursor = getFirstChild(target);
-
-    for (const incoming of nextNodes) {
+    for (const incoming of getChildNodes(source)) {
       const incomingType = getNodeType(incoming);
       if (incomingType === Node.TEXT_NODE) {
         if (cursor && getNodeType(cursor) === Node.TEXT_NODE) {
           const nextText = getText(incoming);
-          if (getText(cursor) !== nextText) {
-            setText(cursor, nextText);
-          }
+          if (getText(cursor) !== nextText) setText(cursor, nextText);
           cursor = getNextSibling(cursor);
         } else {
-          nodeInsertBefore.call(target, document.createTextNode(getText(incoming) || ""), cursor);
+          nodeInsertBefore.call(target, doc.createTextNode(getText(incoming) || ""), cursor);
         }
         continue;
       }
-
-      if (incomingType !== Node.ELEMENT_NODE) {
-        continue;
-      }
-
+      if (incomingType !== Node.ELEMENT_NODE) continue;
       const key = morphKeyOf(incoming);
       let match = key ? existingById.get(key) : null;
-
-      if (
-        !match &&
-        cursor &&
-        getNodeType(cursor) === Node.ELEMENT_NODE &&
-        getTag(cursor) === getTag(incoming)
-      ) {
-        const curKey = morphKeyOf(cursor);
-        if (!curKey && !key) {
-          match = cursor;
-        }
+      if (!match && cursor && getNodeType(cursor) === Node.ELEMENT_NODE && getTag(cursor) === getTag(incoming) && !morphKeyOf(cursor) && !key) {
+        match = cursor;
       }
-
       if (match) {
-        if (match !== cursor) {
-          nodeInsertBefore.call(target, match, cursor);
-        } else {
-          cursor = getNextSibling(cursor);
-        }
+        if (match !== cursor) nodeInsertBefore.call(target, match, cursor);
+        else cursor = getNextSibling(cursor);
         morphElementClean(match, incoming);
       } else {
-        const cloned = document.importNode(incoming, true);
-        nodeInsertBefore.call(target, cloned, cursor);
+        nodeInsertBefore.call(target, doc.importNode(incoming, true), cursor);
       }
     }
-
     while (cursor) {
       const next = getNextSibling(cursor);
       nodeRemoveChild.call(target, cursor);
@@ -325,19 +184,12 @@
 
   function morphElementClean(target, source) {
     const targetTag = getTag(target);
-    if (targetTag !== getTag(source)) {
-      elReplaceWith.call(target, document.importNode(source, true));
-      return;
-    }
+    if (targetTag !== getTag(source)) { elReplaceWith.call(target, doc.importNode(source, true)); return; }
     syncAttributes(target, source);
     if (targetTag === "INPUT" || targetTag === "TEXTAREA" || targetTag === "SELECT") {
-      if (document.activeElement !== target) {
-        if ("value" in source && target.value !== source.value) {
-          target.value = source.value;
-        }
-        if ("checked" in source && target.checked !== source.checked) {
-          target.checked = source.checked;
-        }
+      if (doc.activeElement !== target) {
+        if ("value" in source && target.value !== source.value) target.value = source.value;
+        if ("checked" in source && target.checked !== source.checked) target.checked = source.checked;
       }
       return;
     }
@@ -345,16 +197,12 @@
   }
 
   function morphElement(target, source) {
-    if (!target || !source) return;
-    if (getNodeType(target) !== Node.ELEMENT_NODE || getNodeType(source) !== Node.ELEMENT_NODE) {
-      return;
-    }
-    if (!sanitizeNodeTree(source)) return;
+    if (!target || !source || getNodeType(target) !== Node.ELEMENT_NODE || getNodeType(source) !== Node.ELEMENT_NODE || !sanitizeNodeTree(source)) return;
     morphElementClean(target, source);
   }
 
   function morphById(elementId, fragmentHtml) {
-    const target = document.getElementById(elementId);
+    const target = doc.getElementById(elementId);
     if (!target) return false;
     const body = parseHtmlFragment(fragmentHtml);
     const incoming = body.querySelector("#" + CSS.escape(elementId)) || body.firstElementChild;
@@ -363,35 +211,110 @@
     return true;
   }
 
+  function readCustomerCsrfCookie() {
+    let fb = "";
+    for (const p of String((doc && doc.cookie) || "").split(";")) {
+      const i = p.indexOf("=");
+      if (i <= 0) continue;
+      const k = p.slice(0, i).trim();
+      if (k !== "__Host-rc_cust_csrf" && k !== "rc_cust_csrf") continue;
+      try {
+        const v = decodeURIComponent(p.slice(i + 1).trim());
+        if (!v) continue;
+        if (k === "__Host-rc_cust_csrf") return v;
+        if (!fb) fb = v;
+      } catch {}
+    }
+    return fb;
+  }
+
   async function fetchSameOrigin(url, options) {
-    const origin = window.location.origin;
-    if (!origin || origin === "null") {
-      throw new Error("opaque origin blocked by Sovret JS-Proof runtime");
+    const origin = win.location.origin, raw = String(url || "");
+    const deny = (m) => { throw new Error(m + " blocked by Sovret JS-Proof runtime"); };
+    if (!origin || origin === "null") deny("opaque origin");
+    if (!raw || raw.includes("\\")) deny("invalid request URL");
+    const r = new URL(raw, origin);
+    if (r.origin !== origin || (r.protocol !== "https:" && r.protocol !== "http:") || !r.pathname.startsWith("/") || r.pathname.startsWith("//")) deny("cross-origin request");
+    if (options && options.redirect !== undefined && options.redirect !== "error") deny("redirect override");
+    if (options && options.credentials !== undefined && options.credentials !== "same-origin") deny("credentials override");
+    const opts = { ...(options || {}) };
+    if (!/^(?:GET|HEAD|OPTIONS)$/i.test(opts.method || "GET")) {
+      const csrf = readCustomerCsrfCookie();
+      if (csrf) {
+        const h = opts.headers;
+        const hdrs = Object.fromEntries(Array.isArray(h) ? h : h && h.entries ? h.entries() : Object.entries(h || {}));
+        if (!Object.keys(hdrs).some((k) => k.toLowerCase() === "x-sovret-csrf")) hdrs["X-Sovret-Csrf"] = csrf;
+        opts.headers = hdrs;
+      }
     }
-    const raw = String(url || "");
-    if (!raw || raw.includes("\\")) {
-      throw new Error("invalid request URL blocked by Sovret JS-Proof runtime");
+    return fetch(r.href, { ...opts, credentials: "same-origin", redirect: "error" });
+  }
+
+  let I18N = null;
+  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+  function getLang() {
+    const r = doc && doc.documentElement;
+    return String((r && (r.lang || (r.getAttribute && r.getAttribute("lang")))) || "").trim();
+  }
+
+  function readI18n() {
+    if (I18N !== null) return I18N;
+    const el = doc && doc.getElementById && doc.getElementById("sovret-i18n");
+    if (el) {
+      try {
+        const p = JSON.parse(el.textContent || "");
+        I18N = p && typeof p === "object" && !Array.isArray(p) ? p : {};
+      } catch {
+        I18N = {};
+      }
+      return I18N;
     }
-    const resolved = new URL(raw, origin);
-    if (
-      resolved.origin !== origin ||
-      (resolved.protocol !== "https:" && resolved.protocol !== "http:") ||
-      !resolved.pathname.startsWith("/") ||
-      resolved.pathname.startsWith("//")
-    ) {
-      throw new Error("cross-origin request blocked by Sovret JS-Proof runtime");
+    return doc && doc.readyState !== "loading" ? (I18N = {}) : {};
+  }
+
+  function t(key, fallback, vars) {
+    const d = readI18n();
+    const s = own(d, key) && typeof d[key] === "string" && d[key] ? d[key] : fallback;
+    return vars ? String(s).replace(/\{\$?(\w+)\}/g, (m, k) => (own(vars, k) ? String(vars[k]) : m)) : s;
+  }
+
+  function pickI18n(map, fallback) {
+    if (!map || typeof map !== "object") return fallback || "";
+    const entries = Object.entries(map).filter(([, v]) => typeof v === "string" && v.trim());
+    if (!entries.length) return fallback || "";
+    const lo = getLang().toLowerCase(), dash = lo.lastIndexOf("-");
+    const byLo = new Map(entries.map(([k, v]) => [k.toLowerCase(), v.trim()]));
+    for (const c of [lo, dash > 0 ? lo.slice(0, dash) : "", lo.split("-")[0], "en-us", "en"]) {
+      if (c && byLo.has(c)) return byLo.get(c);
     }
-    if (options && options.redirect !== undefined && options.redirect !== "error") {
-      throw new Error("redirect override blocked by Sovret JS-Proof runtime");
+    return entries[0][1].trim();
+  }
+
+  function formatMoney(minor, currency) {
+    const n = Number(minor);
+    if (!Number.isFinite(n)) return "";
+    const cur = String(currency || "EUR").trim().toUpperCase(), loc = getLang() || (typeof navigator !== "undefined" && navigator.language) || "en";
+    if (typeof Intl !== "undefined" && Intl.NumberFormat) {
+      try {
+        const nf = new Intl.NumberFormat(loc, { style: "currency", currency: cur }), defD = nf.resolvedOptions().maximumFractionDigits;
+        const d = cur === "HUF" ? 2 : cur === "IQD" ? 3 : defD;
+        return (d === defD ? nf : new Intl.NumberFormat(loc, { style: "currency", currency: cur, minimumFractionDigits: d, maximumFractionDigits: d })).format(d ? n / 10 ** d : Math.round(n));
+      } catch {}
     }
-    if (options && options.credentials !== undefined && options.credentials !== "same-origin") {
-      throw new Error("credentials override blocked by Sovret JS-Proof runtime");
-    }
-    return fetch(resolved.href, {
-      ...(options || {}),
-      credentials: "same-origin",
-      redirect: "error",
-    });
+    return (n < 0 ? "-" : "") + (Math.abs(n) / 100).toFixed(2) + (cur ? " " + cur : "");
+  }
+
+  function mkEl(tag, attrs, text) {
+    const n = doc.createElement(tag);
+    if (attrs) for (const [k, v] of Object.entries(attrs)) if (v !== undefined && v !== null) n.setAttribute(k, String(v));
+    if (text !== undefined) n.textContent = String(text);
+    return n;
+  }
+
+  function extractApiError(j, fallback) {
+    if (j && typeof j === "object") for (const k of ["detail", "title", "error"]) if (typeof j[k] === "string" && j[k].trim()) return j[k].trim();
+    return fallback;
   }
 
   window.SovretDatastar = Object.freeze({
@@ -400,5 +323,12 @@
     morphElement,
     parseHtmlFragment,
     fetchSameOrigin,
+    readCustomerCsrfCookie,
+    getLang,
+    t,
+    pickI18n,
+    formatMoney,
+    mkEl,
+    extractApiError,
   });
 })();

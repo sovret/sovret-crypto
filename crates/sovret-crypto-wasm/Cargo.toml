@@ -10,6 +10,10 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+admin-tools = []
+
 [lints]
 workspace = true
 

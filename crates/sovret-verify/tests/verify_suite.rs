@@ -8,11 +8,11 @@ use std::thread;
 use base64ct::{Base64, Encoding};
 use der::asn1::{BitString, GeneralizedTime, Int, OctetString, SetOfVec, Utf8StringRef};
 use der::{Any, Decode, Encode, Header, Length, Sequence, Tag};
-use p256::ecdsa::signature::Signer as _;
+use p256::ecdsa::signature::{Signer as _, hazmat::PrehashSigner as _};
 use p256::ecdsa::{DerSignature as P256DerSig, SigningKey as P256SigningKey};
 use p256::pkcs8::EncodePublicKey as _;
 use p384::ecdsa::{DerSignature as P384DerSig, SigningKey as P384SigningKey};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use sovret_crypto_core::{Ed25519SigningKey, SklEntryV1, VaultRole, XWingSecretKey};
 use sovret_verify::{
     DEFAULT_GITHUB_OIDC_ISSUER, DEFAULT_SOVRET_SAN_PREFIX, ReleaseManifestV1, SigstorePolicy,
@@ -35,10 +35,15 @@ use x509_cert::serial_number::SerialNumber;
 use x509_cert::spki::{AlgorithmIdentifierOwned, ObjectIdentifier, SubjectPublicKeyInfoOwned};
 use x509_cert::time::{Time, Validity};
 
+const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const OID_ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 const OID_ECDSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
 const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 const OID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+const OID_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.2");
+const OID_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
+const OID_CT_PRECERT_SCTS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.11129.2.4.2");
 const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
 const OID_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
 const OID_SUBJECT_ALT_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.17");
@@ -236,6 +241,186 @@ fn build_test_tsa_leaf(
     Ok((cert, der))
 }
 
+fn build_test_tsa_leaf_p384(
+    tsa_ca_sk: &P384SigningKey,
+    tsa_ca_cert: &Certificate,
+    tsa_leaf_sk: &P384SigningKey,
+    not_before: u64,
+    not_after: u64,
+) -> Result<(Certificate, Vec<u8>), Box<dyn std::error::Error>> {
+    let spki_der = tsa_leaf_sk.verifying_key().to_public_key_der()?;
+    let spki = SubjectPublicKeyInfoOwned::from_der(spki_der.as_bytes())?;
+    let subject: Name = "CN=test-sigstore-tsa-p384".parse()?;
+    let exts = vec![
+        Extension {
+            extn_id: OID_BASIC_CONSTRAINTS,
+            critical: true,
+            extn_value: OctetString::new(
+                BasicConstraints {
+                    ca: false,
+                    path_len_constraint: None,
+                }
+                .to_der()?,
+            )?,
+        },
+        Extension {
+            extn_id: OID_KEY_USAGE,
+            critical: true,
+            extn_value: OctetString::new(KeyUsage(KeyUsages::DigitalSignature.into()).to_der()?)?,
+        },
+        Extension {
+            extn_id: OID_EXT_KEY_USAGE,
+            critical: true,
+            extn_value: OctetString::new(ExtendedKeyUsage(vec![OID_KP_TIME_STAMPING]).to_der()?)?,
+        },
+    ];
+    let sig_alg = AlgorithmIdentifierOwned {
+        oid: OID_ECDSA_SHA384,
+        parameters: None,
+    };
+    let tbs = RawTbsCertificate {
+        version: Version::V3,
+        serial_number: SerialNumber::new(&[8])?,
+        signature: sig_alg.clone(),
+        issuer: tsa_ca_cert.tbs_certificate().subject().clone(),
+        validity: Validity::new(unix_time(not_before)?, unix_time(not_after)?),
+        subject,
+        subject_public_key_info: spki,
+        extensions: Some(exts),
+    };
+    let tbs_der = tbs.to_der()?;
+    let sig: P384DerSig = tsa_ca_sk.sign(&tbs_der);
+    let raw = RawX509Certificate {
+        tbs_certificate: tbs,
+        signature_algorithm: sig_alg,
+        signature: BitString::from_bytes(sig.as_bytes())?,
+    };
+    let der = raw.to_der()?;
+    let cert = Certificate::from_der(&der)?;
+    Ok((cert, der))
+}
+
+fn hash_test_bytes(alg_oid: ObjectIdentifier, data: &[u8]) -> Vec<u8> {
+    if alg_oid == OID_SHA256 {
+        Sha256::digest(data).to_vec()
+    } else if alg_oid == OID_SHA384 {
+        Sha384::digest(data).to_vec()
+    } else {
+        Sha512::digest(data).to_vec()
+    }
+}
+
+/// Builds a real DER RFC 3161 `TimeStampToken` signed by a P-384 TSA key using explicit CMS
+/// `digest_alg_oid` (SHA-256 / SHA-384 / SHA-512) and `sig_alg_oid` (e.g. `id-ecPublicKey` or
+/// `ecdsa-with-SHA*`).
+fn build_real_rfc3161_token_p384_with_algs(
+    tsa_leaf_sk: &P384SigningKey,
+    tsa_leaf_cert: &Certificate,
+    artifact_signature: &[u8],
+    gen_time_unix: u64,
+    digest_alg_oid: ObjectIdentifier,
+    sig_alg_oid: ObjectIdentifier,
+    sign_with_digest_oid: ObjectIdentifier,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let sig_hash = Sha256::digest(artifact_signature);
+    let tst = TestTstInfo {
+        version: 1,
+        policy: OID_TST_POLICY_TEST,
+        message_imprint: TestMessageImprint {
+            hash_algorithm: AlgorithmIdentifierOwned {
+                oid: OID_SHA256,
+                parameters: None,
+            },
+            hashed_message: OctetString::new(sig_hash.as_slice())?,
+        },
+        serial_number: Int::new(&[2])?,
+        gen_time: GeneralizedTime::from_unix_duration(std::time::Duration::from_secs(
+            gen_time_unix,
+        ))?,
+    };
+    let tst_der = tst.to_der()?;
+    let tst_hash = hash_test_bytes(digest_alg_oid, &tst_der);
+
+    let mut ct_vals = SetOfVec::new();
+    ct_vals.insert(Any::from_der(&OID_ID_CT_TST_INFO.to_der()?)?)?;
+    let attr_ct = TestCmsAttr {
+        attr_type: OID_CMS_CONTENT_TYPE,
+        attr_values: ct_vals,
+    };
+
+    let mut md_vals = SetOfVec::new();
+    md_vals.insert(Any::from_der(&OctetString::new(tst_hash)?.to_der()?)?)?;
+    let attr_md = TestCmsAttr {
+        attr_type: OID_CMS_MESSAGE_DIGEST,
+        attr_values: md_vals,
+    };
+
+    let mut signed_attrs_set = SetOfVec::new();
+    signed_attrs_set.insert(Any::from_der(&attr_ct.to_der()?)?)?;
+    signed_attrs_set.insert(Any::from_der(&attr_md.to_der()?)?)?;
+    let signed_attrs_set_der = signed_attrs_set.to_der()?;
+    let prehash = hash_test_bytes(sign_with_digest_oid, &signed_attrs_set_der);
+    let tsa_sig: P384DerSig = tsa_leaf_sk.sign_prehash(&prehash)?;
+
+    let signed_attrs_inner = Any::from_der(&signed_attrs_set_der)?;
+    let mut implicit_attrs = Vec::new();
+    implicit_attrs.push(0xA0_u8);
+    Length::try_from(signed_attrs_inner.value().len())?.encode_to_vec(&mut implicit_attrs)?;
+    implicit_attrs.extend_from_slice(signed_attrs_inner.value());
+
+    let sid = TestIssuerAndSerial {
+        issuer: tsa_leaf_cert.tbs_certificate().issuer().clone(),
+        serial_number: tsa_leaf_cert.tbs_certificate().serial_number().clone(),
+    };
+    let digest_alg = AlgorithmIdentifierOwned {
+        oid: digest_alg_oid,
+        parameters: None,
+    };
+    let sig_alg = AlgorithmIdentifierOwned {
+        oid: sig_alg_oid,
+        parameters: None,
+    };
+
+    let mut si_body = Vec::new();
+    1_u8.encode_to_vec(&mut si_body)?;
+    sid.encode_to_vec(&mut si_body)?;
+    digest_alg.encode_to_vec(&mut si_body)?;
+    si_body.extend_from_slice(&implicit_attrs);
+    sig_alg.encode_to_vec(&mut si_body)?;
+    OctetString::new(tsa_sig.as_bytes())?.encode_to_vec(&mut si_body)?;
+
+    let mut si_seq = Vec::new();
+    Header::new(Tag::Sequence, Length::try_from(si_body.len())?).encode_to_vec(&mut si_seq)?;
+    si_seq.extend_from_slice(&si_body);
+
+    let mut si_set = Vec::new();
+    Header::new(Tag::Set, Length::try_from(si_seq.len())?).encode_to_vec(&mut si_set)?;
+    si_set.extend_from_slice(&si_seq);
+
+    let mut digest_algs = SetOfVec::new();
+    digest_algs.insert(digest_alg)?;
+    let encap = TestEncapContentInfo {
+        e_content_type: OID_ID_CT_TST_INFO,
+        e_content: OctetString::new(tst_der)?,
+    };
+
+    let mut sd_body = Vec::new();
+    3_u8.encode_to_vec(&mut sd_body)?;
+    digest_algs.encode_to_vec(&mut sd_body)?;
+    encap.encode_to_vec(&mut sd_body)?;
+    sd_body.extend_from_slice(&si_set);
+
+    let mut sd_seq = Vec::new();
+    Header::new(Tag::Sequence, Length::try_from(sd_body.len())?).encode_to_vec(&mut sd_seq)?;
+    sd_seq.extend_from_slice(&sd_body);
+
+    let ci = TestContentInfo {
+        content_type: OID_CMS_SIGNED_DATA,
+        content: Any::from_der(&sd_seq)?,
+    };
+    Ok(ci.to_der()?)
+}
+
 /// Builds a real DER RFC 3161 `TimeStampToken` (CMS `ContentInfo` `SignedData` encapsulating
 /// `TSTInfo` over `SHA-256(artifact_signature)`) signed by `tsa_leaf_sk`.
 fn build_real_rfc3161_token(
@@ -347,6 +532,64 @@ fn build_real_rfc3161_token(
     Ok(ci.to_der()?)
 }
 
+fn build_embedded_sct_ext(
+    precert_tbs_der: &[u8],
+    issuer_ca: &Certificate,
+    ctlog_sk: &P256SigningKey,
+    sct_timestamp_ms: u64,
+    tamper_sig: bool,
+) -> Result<Extension, Box<dyn std::error::Error>> {
+    let ct_spki = ctlog_sk.verifying_key().to_public_key_der()?;
+    let log_id: [u8; 32] = Sha256::digest(ct_spki.as_bytes()).into();
+    let issuer_spki_der = issuer_ca
+        .tbs_certificate()
+        .subject_public_key_info()
+        .to_der()?;
+    let issuer_key_hash: [u8; 32] = Sha256::digest(&issuer_spki_der).into();
+    let tbs_len_be = u32::try_from(precert_tbs_der.len())?.to_be_bytes();
+
+    let mut signed_data = Vec::new();
+    signed_data.push(0x00_u8); // v1
+    signed_data.push(0x00_u8); // certificate_timestamp
+    signed_data.extend_from_slice(&sct_timestamp_ms.to_be_bytes());
+    signed_data.extend_from_slice(&[0x00_u8, 0x01_u8]); // precert_entry
+    signed_data.extend_from_slice(&issuer_key_hash);
+    signed_data.extend_from_slice(&tbs_len_be[1..4]);
+    signed_data.extend_from_slice(precert_tbs_der);
+    signed_data.extend_from_slice(&0_u16.to_be_bytes()); // empty extensions
+
+    let sct_sig: P256DerSig = ctlog_sk.sign(&signed_data);
+    let mut sig_bytes = sct_sig.as_bytes().to_vec();
+    if tamper_sig && let Some(last) = sig_bytes.last_mut() {
+        *last ^= 0x01;
+    }
+
+    let mut sct = Vec::new();
+    sct.push(0x00_u8); // v1
+    sct.extend_from_slice(&log_id);
+    sct.extend_from_slice(&sct_timestamp_ms.to_be_bytes());
+    sct.extend_from_slice(&0_u16.to_be_bytes()); // empty extensions
+    sct.push(4_u8); // SHA-256
+    sct.push(3_u8); // ECDSA
+    sct.extend_from_slice(&u16::try_from(sig_bytes.len())?.to_be_bytes());
+    sct.extend_from_slice(&sig_bytes);
+
+    let mut sct_entry = Vec::new();
+    sct_entry.extend_from_slice(&u16::try_from(sct.len())?.to_be_bytes());
+    sct_entry.extend_from_slice(&sct);
+
+    let mut sct_list = Vec::new();
+    sct_list.extend_from_slice(&u16::try_from(sct_entry.len())?.to_be_bytes());
+    sct_list.extend_from_slice(&sct_entry);
+
+    let ext_der = OctetString::new(sct_list)?.to_der()?;
+    Ok(Extension {
+        extn_id: OID_CT_PRECERT_SCTS,
+        critical: false,
+        extn_value: OctetString::new(ext_der)?,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_test_fulcio_leaf(
     ca_sk: &P384SigningKey,
@@ -360,6 +603,7 @@ fn build_test_fulcio_leaf(
     include_code_signing_eku: bool,
     mark_as_ca: bool,
     extra_unknown_critical_ext: bool,
+    ct_sct: Option<(&P256SigningKey, u64, bool)>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let spki_der = leaf_sk.verifying_key().to_public_key_der()?;
     let spki = SubjectPublicKeyInfoOwned::from_der(spki_der.as_bytes())?;
@@ -428,7 +672,7 @@ fn build_test_fulcio_leaf(
         oid: OID_ECDSA_SHA384,
         parameters: None,
     };
-    let tbs = RawTbsCertificate {
+    let mut tbs = RawTbsCertificate {
         version: Version::V3,
         serial_number: SerialNumber::new(&[2])?,
         signature: sig_alg.clone(),
@@ -438,6 +682,14 @@ fn build_test_fulcio_leaf(
         subject_public_key_info: spki,
         extensions: Some(exts),
     };
+    if let Some((ctlog_sk, sct_ts_ms, tamper_sct)) = ct_sct {
+        let precert_tbs_der = tbs.to_der()?;
+        let sct_ext =
+            build_embedded_sct_ext(&precert_tbs_der, ca_cert, ctlog_sk, sct_ts_ms, tamper_sct)?;
+        if let Some(ref mut ext_list) = tbs.extensions {
+            ext_list.push(sct_ext);
+        }
+    }
     let tbs_der = tbs.to_der()?;
     let sig: P384DerSig = ca_sk.sign(&tbs_der);
     let raw_cert = RawX509Certificate {
@@ -540,8 +792,20 @@ fn embedded_sigstore_public_good_trust_root_and_strict_rfc3339_dates()
 -> Result<(), Box<dyn std::error::Error>> {
     let tr = SigstoreTrustRoot::public_good()?;
     assert!(tr.tlog_count() >= 2, "expected Rekor v1 + Rekor v2 tlogs");
+    assert!(tr.ctlog_count() >= 2, "expected Fulcio CT logs (ctlogs)");
     assert!(tr.ca_count() >= 2, "expected Fulcio CA chains");
     assert!(tr.tsa_count() >= 1, "expected Sigstore TSA chain");
+
+    // Cosign v3 workflow check: deprecated v2 flags MUST NOT be present in release-wasm.yml.
+    let workflow_yml = include_str!("../../../.github/workflows/release-wasm.yml");
+    assert!(
+        !workflow_yml.contains("--new-bundle-format"),
+        "release-wasm.yml must not pass deprecated Cosign v2 flag --new-bundle-format"
+    );
+    assert!(
+        !workflow_yml.contains("--use-signing-config"),
+        "release-wasm.yml must not pass deprecated Cosign v2 flag --use-signing-config"
+    );
 
     assert_eq!(parse_rfc3339_utc_unix("1970-01-01T00:00:00Z")?, 0);
     assert_eq!(
@@ -629,10 +893,19 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
     let manifest_bytes = manifest.to_canonical_json()?.into_bytes();
     let manifest_sha256: [u8; 32] = Sha256::digest(&manifest_bytes).into();
 
-    // Real Fulcio Root CA + P-256 ephemeral leaf cert (with Source Repository Digest OID .13).
+    // Real Fulcio Root CA + CT log key + P-256 ephemeral leaf cert (with OID .13 + embedded CT SCT).
     let ca_sk = P384SigningKey::from_slice(&[0x42_u8; 48])?;
     let (ca_cert, ca_der) =
         build_test_ca_cert(&ca_sk, "Test Fulcio Root CA", 1_700_000_000, 1_900_000_000)?;
+    let ctlog_sk = P256SigningKey::from_slice(&[0x99_u8; 32])?;
+    let ctlog_spki = ctlog_sk.verifying_key().to_public_key_der()?;
+    let ctlog_id: [u8; 32] = Sha256::digest(ctlog_spki.as_bytes()).into();
+    let retired_ctlog_sk = P256SigningKey::from_slice(&[0x9A_u8; 32])?;
+    let retired_ctlog_spki = retired_ctlog_sk.verifying_key().to_public_key_der()?;
+    let retired_ctlog_id: [u8; 32] = Sha256::digest(retired_ctlog_spki.as_bytes()).into();
+    let mid_retired_ctlog_sk = P256SigningKey::from_slice(&[0x9B_u8; 32])?;
+    let mid_retired_ctlog_spki = mid_retired_ctlog_sk.verifying_key().to_public_key_der()?;
+    let mid_retired_ctlog_id: [u8; 32] = Sha256::digest(mid_retired_ctlog_spki.as_bytes()).into();
     let leaf_sk = P256SigningKey::from_slice(&[0x24_u8; 32])?;
     let san_uri = format!("{DEFAULT_SOVRET_SAN_PREFIX}v{}", manifest.release_version);
     let signing_ts = 1_795_400_300_u64;
@@ -648,10 +921,11 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         true,
         false,
         false,
+        Some((&ctlog_sk, signing_ts * 1_000, false)),
     )?;
     let blob_sig: P256DerSig = leaf_sk.sign(&manifest_bytes);
 
-    // Real RFC 3161 TSA CA + TSA signer cert + real CMS SignedData TimeStampToken over blob_sig.
+    // Real RFC 3161 TSA CA + P-256 & P-384 TSA signer certs + real CMS SignedData TimeStampToken.
     let tsa_ca_sk = P384SigningKey::from_slice(&[0x53_u8; 48])?;
     let (tsa_ca_cert, tsa_ca_der) = build_test_ca_cert(
         &tsa_ca_sk,
@@ -664,6 +938,14 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         &tsa_ca_sk,
         &tsa_ca_cert,
         &tsa_leaf_sk,
+        1_700_000_000,
+        1_900_000_000,
+    )?;
+    let tsa_p384_sk = P384SigningKey::from_slice(&[0x65_u8; 48])?;
+    let (tsa_p384_cert, tsa_p384_der) = build_test_tsa_leaf_p384(
+        &tsa_ca_sk,
+        &tsa_ca_cert,
+        &tsa_p384_sk,
         1_700_000_000,
         1_900_000_000,
     )?;
@@ -711,21 +993,74 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
                 "logId": { "keyId": Base64::encode_string(&rekor_v1_log_id) }
             }
         ],
+        "ctlogs": [
+            {
+                "baseUrl": "https://ctfe.sigstore.dev/2022",
+                "hashAlgorithm": "SHA2_256",
+                "publicKey": {
+                    "rawBytes": Base64::encode_string(ctlog_spki.as_bytes()),
+                    "keyDetails": "PKIX_ECDSA_P256_SHA_256",
+                    "validFor": {
+                        "start": "2022-10-20T00:00:00Z",
+                        "end": "2028-01-01T00:00:00Z"
+                    }
+                },
+                "logId": { "keyId": Base64::encode_string(&ctlog_id) }
+            },
+            {
+                "baseUrl": "https://ctfe.sigstore.dev/test",
+                "hashAlgorithm": "SHA2_256",
+                "publicKey": {
+                    "rawBytes": Base64::encode_string(retired_ctlog_spki.as_bytes()),
+                    "keyDetails": "PKIX_ECDSA_P256_SHA_256",
+                    "validFor": {
+                        "start": "2021-01-01T00:00:00Z",
+                        "end": "2022-10-31T23:59:59Z"
+                    }
+                },
+                "logId": { "keyId": Base64::encode_string(&retired_ctlog_id) }
+            },
+            {
+                "baseUrl": "https://ctfe.sigstore.dev/mid-retired",
+                "hashAlgorithm": "SHA2_256",
+                "publicKey": {
+                    "rawBytes": Base64::encode_string(mid_retired_ctlog_spki.as_bytes()),
+                    "keyDetails": "PKIX_ECDSA_P256_SHA_256",
+                    "validFor": {
+                        "start": "2022-10-20T00:00:00Z",
+                        "end": "2026-11-23T02:15:00Z"
+                    }
+                },
+                "logId": { "keyId": Base64::encode_string(&mid_retired_ctlog_id) }
+            }
+        ],
         "certificateAuthorities": [{
             "uri": "https://fulcio.sigstore.dev",
             "certChain": { "certificates": [{ "rawBytes": Base64::encode_string(&ca_der) }] },
             "validFor": { "start": "2024-01-01T00:00:00Z" }
         }],
-        "timestampAuthorities": [{
-            "uri": "https://timestamp.sigstore.dev/api/v1/timestamp",
-            "certChain": {
-                "certificates": [
-                    { "rawBytes": Base64::encode_string(&tsa_leaf_der) },
-                    { "rawBytes": Base64::encode_string(&tsa_ca_der) }
-                ]
+        "timestampAuthorities": [
+            {
+                "uri": "https://timestamp.sigstore.dev/api/v1/timestamp",
+                "certChain": {
+                    "certificates": [
+                        { "rawBytes": Base64::encode_string(&tsa_leaf_der) },
+                        { "rawBytes": Base64::encode_string(&tsa_ca_der) }
+                    ]
+                },
+                "validFor": { "start": "2025-07-04T00:00:00Z" }
             },
-            "validFor": { "start": "2025-07-04T00:00:00Z" }
-        }]
+            {
+                "uri": "https://timestamp-p384.sigstore.dev/api/v1/timestamp",
+                "certChain": {
+                    "certificates": [
+                        { "rawBytes": Base64::encode_string(&tsa_p384_der) },
+                        { "rawBytes": Base64::encode_string(&tsa_ca_der) }
+                    ]
+                },
+                "validFor": { "start": "2025-07-04T00:00:00Z" }
+            }
+        ]
     });
     let trust_root = SigstoreTrustRoot::from_json_bytes(trust_root_json.to_string().as_bytes())?;
 
@@ -956,6 +1291,7 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         true,
         false,
         true,
+        Some((&ctlog_sk, signing_ts * 1_000, false)),
     )?;
     let mut crit_bundle: serde_json::Value = serde_json::from_slice(&bundle_bytes)?;
     crit_bundle["verificationMaterial"]["certificate"]["rawBytes"] =
@@ -968,6 +1304,340 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
             &policy
         )
         .is_err()
+    );
+
+    // Helper to build a completely valid Rekor v2 bundle for an arbitrary leaf cert & TSA token,
+    // isolating Fulcio CT/SCT and RFC 3161 CMS ECDSA algorithm verification tests.
+    let build_v3_bundle_for = |alt_leaf_der: &[u8], alt_tsa_der: &[u8]| -> Vec<u8> {
+        let alt_body = serde_json::json!({
+            "apiVersion": "0.0.2",
+            "kind": "hashedrekord",
+            "spec": {
+                "hashedRekordV002": {
+                    "data": {
+                        "algorithm": "SHA2_256",
+                        "digest": Base64::encode_string(&manifest_sha256)
+                    },
+                    "signature": {
+                        "content": Base64::encode_string(blob_sig.as_bytes()),
+                        "verifier": {
+                            "x509Certificate": { "rawBytes": Base64::encode_string(alt_leaf_der) }
+                        }
+                    }
+                }
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let (alt_root, alt_proof) = build_rfc6962_merkle_proof(&[&alt_body], 0);
+        let alt_note = format!(
+            "log2025-1.rekor.sigstore.dev\n1\n{}",
+            Base64::encode_string(&alt_root)
+        );
+        let alt_sig = rekor_ed_sk.sign(format!("{alt_note}\n").as_bytes());
+        let mut alt_payload = Vec::with_capacity(68);
+        alt_payload.extend_from_slice(&rekor_log_id[..4]);
+        alt_payload.extend_from_slice(&alt_sig);
+        let alt_ckpt = format!(
+            "{alt_note}\n\n\u{2014} log2025-1.rekor.sigstore.dev {}\n",
+            Base64::encode_string(&alt_payload)
+        );
+        serde_json::json!({
+            "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+            "verificationMaterial": {
+                "certificate": { "rawBytes": Base64::encode_string(alt_leaf_der) },
+                "timestampVerificationData": {
+                    "rfc3161Timestamps": [{ "signedTimestamp": Base64::encode_string(alt_tsa_der) }]
+                },
+                "tlogEntries": [{
+                    "logIndex": "0",
+                    "logId": { "keyId": Base64::encode_string(&rekor_log_id) },
+                    "kindVersion": { "kind": "hashedrekord", "version": "0.0.2" },
+                    "canonicalizedBody": Base64::encode_string(&alt_body),
+                    "inclusionProof": {
+                        "logIndex": "0",
+                        "rootHash": Base64::encode_string(&alt_root),
+                        "treeSize": "1",
+                        "hashes": alt_proof.iter().map(|h| Base64::encode_string(h)).collect::<Vec<_>>(),
+                        "checkpoint": { "envelope": alt_ckpt }
+                    }
+                }]
+            },
+            "messageSignature": {
+                "messageDigest": {
+                    "algorithm": "SHA2_256",
+                    "digest": Base64::encode_string(&manifest_sha256)
+                },
+                "signature": Base64::encode_string(blob_sig.as_bytes())
+            }
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    // Attack 4b (Sec 14 CT/SCT regression): Missing SCT, tampered SCT sig, untrusted CT log,
+    // and out-of-window SCT timestamp MUST ALL FAIL CLOSED!
+    let no_sct_leaf = build_test_fulcio_leaf(
+        &ca_sk,
+        &ca_cert,
+        &leaf_sk,
+        1_795_400_000,
+        1_795_400_600,
+        DEFAULT_GITHUB_OIDC_ISSUER,
+        &san_uri,
+        Some(&manifest.git_commit),
+        true,
+        false,
+        false,
+        None,
+    )?;
+    assert!(
+        verify_sigstore_bundle(
+            &manifest_bytes,
+            &build_v3_bundle_for(&no_sct_leaf, &rfc3161_der),
+            &trust_root,
+            &policy
+        )
+        .is_err(),
+        "Fulcio leaf without embedded CT SCT must fail closed"
+    );
+
+    let tampered_sct_leaf = build_test_fulcio_leaf(
+        &ca_sk,
+        &ca_cert,
+        &leaf_sk,
+        1_795_400_000,
+        1_795_400_600,
+        DEFAULT_GITHUB_OIDC_ISSUER,
+        &san_uri,
+        Some(&manifest.git_commit),
+        true,
+        false,
+        false,
+        Some((&ctlog_sk, signing_ts * 1_000, true)),
+    )?;
+    assert!(
+        verify_sigstore_bundle(
+            &manifest_bytes,
+            &build_v3_bundle_for(&tampered_sct_leaf, &rfc3161_der),
+            &trust_root,
+            &policy
+        )
+        .is_err(),
+        "Fulcio leaf with 1-bit flipped CT SCT signature must fail closed"
+    );
+
+    let rogue_ctlog_sk = P256SigningKey::from_slice(&[0xAB_u8; 32])?;
+    let untrusted_sct_leaf = build_test_fulcio_leaf(
+        &ca_sk,
+        &ca_cert,
+        &leaf_sk,
+        1_795_400_000,
+        1_795_400_600,
+        DEFAULT_GITHUB_OIDC_ISSUER,
+        &san_uri,
+        Some(&manifest.git_commit),
+        true,
+        false,
+        false,
+        Some((&rogue_ctlog_sk, signing_ts * 1_000, false)),
+    )?;
+    assert!(
+        verify_sigstore_bundle(
+            &manifest_bytes,
+            &build_v3_bundle_for(&untrusted_sct_leaf, &rfc3161_der),
+            &trust_root,
+            &policy
+        )
+        .is_err(),
+        "Fulcio leaf with SCT signed by untrusted CT log must fail closed"
+    );
+
+    // SCT timestamp after ctlog.valid_for.end (2028-01-01T00:00:00Z = 1_830_297_600) MUST FAIL!
+    let expired_ctlog_sct_leaf = build_test_fulcio_leaf(
+        &ca_sk,
+        &ca_cert,
+        &leaf_sk,
+        1_795_400_000,
+        1_795_400_600,
+        DEFAULT_GITHUB_OIDC_ISSUER,
+        &san_uri,
+        Some(&manifest.git_commit),
+        true,
+        false,
+        false,
+        Some((&ctlog_sk, 1_850_000_000_u64 * 1_000, false)),
+    )?;
+    assert!(
+        verify_sigstore_bundle(
+            &manifest_bytes,
+            &build_v3_bundle_for(&expired_ctlog_sct_leaf, &rfc3161_der),
+            &trust_root,
+            &policy
+        )
+        .is_err(),
+        "Fulcio leaf with SCT outside ctlog validFor window must fail closed"
+    );
+
+    // MEDIUM-1 regression 1: Retired 2022 CT log signing a backdated 2022 SCT inside a 2026 leaf MUST FAIL!
+    let retired_backdated_sct_leaf = build_test_fulcio_leaf(
+        &ca_sk,
+        &ca_cert,
+        &leaf_sk,
+        1_795_400_000,
+        1_795_400_600,
+        DEFAULT_GITHUB_OIDC_ISSUER,
+        &san_uri,
+        Some(&manifest.git_commit),
+        true,
+        false,
+        false,
+        Some((&retired_ctlog_sk, 1_651_363_200_u64 * 1_000, false)),
+    )?;
+    assert!(
+        verify_sigstore_bundle(
+            &manifest_bytes,
+            &build_v3_bundle_for(&retired_backdated_sct_leaf, &rfc3161_der),
+            &trust_root,
+            &policy
+        )
+        .is_err(),
+        "MEDIUM-1: backdated SCT from retired CT log must fail closed"
+    );
+
+    // MEDIUM-1 regression 2: SCT inside both leaf & CT log window, but verified_timestamp exceeds ctlog.valid_end MUST FAIL!
+    let retired_at_signing_sct_leaf = build_test_fulcio_leaf(
+        &ca_sk,
+        &ca_cert,
+        &leaf_sk,
+        1_795_400_000,
+        1_795_400_600,
+        DEFAULT_GITHUB_OIDC_ISSUER,
+        &san_uri,
+        Some(&manifest.git_commit),
+        true,
+        false,
+        false,
+        Some((&mid_retired_ctlog_sk, 1_795_400_050_u64 * 1_000, false)),
+    )?;
+    assert!(
+        verify_sigstore_bundle(
+            &manifest_bytes,
+            &build_v3_bundle_for(&retired_at_signing_sct_leaf, &rfc3161_der),
+            &trust_root,
+            &policy
+        )
+        .is_err(),
+        "MEDIUM-1: SCT from CT log retired before verified_timestamp must fail closed"
+    );
+
+    // MEDIUM-1 regression 3: Active CT log SCT outside Fulcio leaf validity window (-120s before notBefore, +10s after notAfter) MUST FAIL!
+    for (label, bad_sct_secs) in [
+        ("120s before leaf notBefore", 1_795_400_000_u64 - 120),
+        ("10s after leaf notAfter", 1_795_400_600_u64 + 10),
+    ] {
+        let out_of_life_leaf = build_test_fulcio_leaf(
+            &ca_sk,
+            &ca_cert,
+            &leaf_sk,
+            1_795_400_000,
+            1_795_400_600,
+            DEFAULT_GITHUB_OIDC_ISSUER,
+            &san_uri,
+            Some(&manifest.git_commit),
+            true,
+            false,
+            false,
+            Some((&ctlog_sk, bad_sct_secs * 1_000, false)),
+        )?;
+        assert!(
+            verify_sigstore_bundle(
+                &manifest_bytes,
+                &build_v3_bundle_for(&out_of_life_leaf, &rfc3161_der),
+                &trust_root,
+                &policy
+            )
+            .is_err(),
+            "MEDIUM-1: SCT {label} must fail closed"
+        );
+    }
+
+    // MEDIUM-1 positive boundary: SCT 30s before leaf notBefore (within 60s precert clock skew) MUST PASS!
+    let skew_ok_leaf = build_test_fulcio_leaf(
+        &ca_sk,
+        &ca_cert,
+        &leaf_sk,
+        1_795_400_000,
+        1_795_400_600,
+        DEFAULT_GITHUB_OIDC_ISSUER,
+        &san_uri,
+        Some(&manifest.git_commit),
+        true,
+        false,
+        false,
+        Some((&ctlog_sk, (1_795_400_000_u64 - 30) * 1_000, false)),
+    )?;
+    verify_sigstore_bundle(
+        &manifest_bytes,
+        &build_v3_bundle_for(&skew_ok_leaf, &rfc3161_der),
+        &trust_root,
+        &policy,
+    )?;
+
+    // Sec 14 RFC 3161 CMS ECDSA `id-ecPublicKey` dispatch on `si.digest_alg`:
+    // P-384 TSA signing with `sig_alg = id-ecPublicKey` + `digest_alg = SHA-256` MUST PASS!
+    let p384_sha256_tsa = build_real_rfc3161_token_p384_with_algs(
+        &tsa_p384_sk,
+        &tsa_p384_cert,
+        blob_sig.as_bytes(),
+        signing_ts,
+        OID_SHA256,
+        OID_EC_PUBLIC_KEY,
+        OID_SHA256,
+    )?;
+    verify_sigstore_bundle(
+        &manifest_bytes,
+        &build_v3_bundle_for(&leaf_der, &p384_sha256_tsa),
+        &trust_root,
+        &policy,
+    )?;
+
+    // P-384 TSA signing with `sig_alg = id-ecPublicKey` + `digest_alg = SHA-512` MUST PASS!
+    let p384_sha512_tsa = build_real_rfc3161_token_p384_with_algs(
+        &tsa_p384_sk,
+        &tsa_p384_cert,
+        blob_sig.as_bytes(),
+        signing_ts,
+        OID_SHA512,
+        OID_EC_PUBLIC_KEY,
+        OID_SHA512,
+    )?;
+    verify_sigstore_bundle(
+        &manifest_bytes,
+        &build_v3_bundle_for(&leaf_der, &p384_sha512_tsa),
+        &trust_root,
+        &policy,
+    )?;
+
+    // Mismatched explicit `sig_alg = ecdsa-with-SHA256` paired with `digest_alg = SHA-384` MUST FAIL!
+    let mismatched_cms_alg_tsa = build_real_rfc3161_token_p384_with_algs(
+        &tsa_p384_sk,
+        &tsa_p384_cert,
+        blob_sig.as_bytes(),
+        signing_ts,
+        OID_SHA384,
+        OID_ECDSA_SHA256,
+        OID_SHA256,
+    )?;
+    assert!(
+        verify_sigstore_bundle(
+            &manifest_bytes,
+            &build_v3_bundle_for(&leaf_der, &mismatched_cms_alg_tsa),
+            &trust_root,
+            &policy
+        )
+        .is_err(),
+        "CMS SignerInfo with ecdsa-with-SHA256 and SHA-384 digestAlgorithm must fail closed"
     );
 
     // Attack 5 (High #6 + Finding #11 regression): Wrong git commit OR wrong SAN tag fails
@@ -1078,17 +1748,24 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
     let (manifest, js_bytes, wasm_bytes) = sample_manifest()?;
     let js_sri = compute_sri_sha384(&js_bytes);
 
-    // Strict allowlist CSP passes (including `'wasm-unsafe-eval'` + multi-header intersection).
+    // Strict allowlist CSP passes (including `'wasm-unsafe-eval'`, browsing/WASM CSPs & multi-header intersection).
     audit_csp_header(
         "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; script-src-elem 'self'; script-src-attr 'none'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
+    )?;
+    audit_csp_header(
+        "default-src 'none'; script-src 'self'; script-src-elem 'self'; script-src-attr 'none'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; frame-ancestors 'none'",
+    )?;
+    audit_csp_header(
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; script-src-elem 'self'; script-src-attr 'none'; style-src 'unsafe-inline'; img-src 'self' blob:; font-src 'self'; media-src 'self' blob:; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; frame-src 'none'; frame-ancestors 'none'",
     )?;
     audit_csp_headers(&[
         "default-src 'self'",
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'none'; frame-ancestors 'self'",
     ])?;
 
-    // CSP attacks (Critical #2 + H-6 regressions): comma-splitting, script-src-elem/attr overrides,
-    // external HTTPS hosts, nonces, hashes, missing worker-src fallback, missing/external form-action & frame-ancestors!
+    // CSP attacks (Critical #2 + H-6 + M-8 regressions): comma-splitting, script-src-elem/attr overrides,
+    // external HTTPS hosts, nonces, hashes, missing worker-src fallback, missing/external form-action & frame-ancestors,
+    // and permissive frame-src / style-src / img-src / font-src / media-src directives!
     for bad_csp in [
         "",
         "default-src 'none'; script-src 'self' https://evil.example; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
@@ -1103,8 +1780,23 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action https://evil.example; frame-ancestors 'none'",
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'",
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors https://evil.example",
+        // M-8: Permissive frame-src, style-src, img-src, font-src, media-src (external/wildcard/missing default-src) -> MUST FAIL!
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; frame-src 'self'",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; frame-src https://evil.example",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'self' https://evil.example",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; style-src *",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; style-src-elem https://evil.example",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; img-src 'self' https://tracker.example",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; img-src *",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; img-src data:",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; font-src https://fonts.example",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; media-src https://cdn.example",
+        "script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
         // Comma-smuggled multi-policy with permissive second policy and weak first policy -> MUST FAIL!
         "x foo, script-src 'unsafe-inline' https://evil.example; default-src 'none'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
+        // HIGH-1: blob: MUST remain forbidden in script-src and script-src-elem!
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' blob:; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; script-src-elem 'self' blob:; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
         // Duplicate directive -> MUST FAIL!
         "default-src 'none'; script-src 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
     ] {
@@ -1114,25 +1806,116 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
         );
     }
 
-    // Valid checkout HTML passes.
+    // Valid checkout HTML passes (including escaped `&lt;` in <title>, `>` combinator in <style>,
+    // <select>/<option>, <textarea>, and verified `data-wasm-*` SRI attributes).
+    let wasm_sri = compute_sri_sha384(&wasm_bytes);
     let good_html = format!(
         r#"<!doctype html>
-<html>
+<html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}">
 <head>
-  <title>Sovret Checkout</title>
+  <title>Sovret &lt; Checkout</title>
+  <style>.sv-btn > span {{ color: #111; }}</style>
   <!-- <script>inert inside comment</script> -->
   <script type="application/ld+json">{{"@type":"Product","name":"Widget"}}</script>
   <script type="module" src="/assets/v0.1.0/sovret_crypto_wasm.js" integrity="{js_sri}" crossorigin="anonymous"></script>
 </head>
-<body><main>Checkout</main></body>
+<body><main><select name="country"><option value="DE">DE</option></select><textarea name="note"></textarea>Checkout</main></body>
 </html>"#
     );
     let scripts = audit_html_scripts(&good_html, &manifest)?;
     assert_eq!(scripts.len(), 1);
     assert_eq!(scripts[0].src_path, "/assets/v0.1.0/sovret_crypto_wasm.js");
 
-    // ALL Critical #3 HTML5 smuggling & XSS vectors MUST FAIL:
+    // SEC-C1: `checkout.js` / `portal.js` require verified `data-wasm-*-path` + `data-wasm-*-integrity` on `<html>`.
+    let checkout_js_bytes = b"/* checkout */\n".to_vec();
+    let checkout_sri = compute_sri_sha384(&checkout_js_bytes);
+    let mut checkout_artifacts = manifest.artifacts.clone();
+    checkout_artifacts.push(hash_manifest_artifact(
+        "/assets/v0.1.0/checkout.js".to_owned(),
+        "text/javascript".to_owned(),
+        &checkout_js_bytes,
+    ));
+    let checkout_manifest = ReleaseManifestV1::build_from_artifacts(
+        manifest.release_version.clone(),
+        manifest.git_commit.clone(),
+        manifest.source_date_epoch,
+        manifest.builder_image_digest.clone(),
+        manifest.toolchain.clone(),
+        checkout_artifacts,
+    )?;
+    let valid_checkout_page = format!(
+        r#"<!doctype html><html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><head><link rel="stylesheet" href="/assets/v0.1.0/store.css"><link rel="modulepreload" href="/assets/v0.1.0/sovret_crypto_wasm.js" integrity="{js_sri}" crossorigin="anonymous"><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}" defer></script></head><body></body></html>"#
+    );
+    assert!(audit_html_scripts(&valid_checkout_page, &checkout_manifest).is_ok());
+    for bad_wasm_html in [
+        // HIGH-1 defense-in-depth: unverified/mismatched/unlisted modulepreload or script preload (Module Map pre-poisoning)
+        format!(
+            r#"<!doctype html><html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><head><link rel="modulepreload" href="/assets/v0.1.0/sovret_crypto_wasm.js"><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}"></script></head><body></body></html>"#
+        ),
+        format!(
+            r#"<!doctype html><html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><head><link rel="modulepreload" href="/assets/v0.1.0/sovret_crypto_wasm.js" integrity="{wasm_sri}"><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}"></script></head><body></body></html>"#
+        ),
+        format!(
+            r#"<!doctype html><html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><head><link rel="modulepreload" href="/assets/v0.1.0/unlisted.js" integrity="{js_sri}"><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}"></script></head><body></body></html>"#
+        ),
+        format!(
+            r#"<!doctype html><html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><head><link rel="preload" as="script" href="/assets/v0.1.0/sovret_crypto_wasm.js"><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}"></script></head><body></body></html>"#
+        ),
+        format!(
+            r#"<!doctype html><html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><head><link rel="preload" as="worker" href="/assets/v0.1.0/sovret_crypto_wasm.js" integrity="{js_sri}"><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}"></script></head><body></body></html>"#
+        ),
+        format!(
+            r#"<!doctype html><html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><head><link rel="import" href="/assets/v0.1.0/sovret_crypto_wasm.js"><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}"></script></head><body></body></html>"#
+        ),
+        // Missing data-wasm-* when checkout.js is loaded
+        format!(
+            r#"<!doctype html><html><head><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}"></script></head><body></body></html>"#
+        ),
+        // Unlisted backdoor data-wasm-js-path
+        format!(
+            r#"<!doctype html><html data-wasm-js-path="/assets/v0.1.0/backdoor.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><head><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}"></script></head><body></body></html>"#
+        ),
+        // Missing data-wasm-js-integrity / data-wasm-bin-integrity
+        format!(
+            r#"<!doctype html><html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm"><head><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}"></script></head><body></body></html>"#
+        ),
+        // Mismatched data-wasm-bin-integrity
+        format!(
+            r#"<!doctype html><html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{js_sri}"><head><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}"></script></head><body></body></html>"#
+        ),
+        // Forbidden data-sovret-dev-mode on audited page
+        format!(
+            r#"<!doctype html><html data-sovret-dev-mode="true" data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><head></head><body></body></html>"#
+        ),
+        // Duplicate <html> attribute-merging attack
+        format!(
+            r#"<!doctype html><html><html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><body></body></html>"#
+        ),
+        // data-wasm-js-path smuggled on non-<html> element
+        r#"<!doctype html><html><body><div data-wasm-js-path="/assets/v0.1.0/evil.js"></div></body></html>"#
+            .to_owned(),
+    ] {
+        assert!(
+            audit_html_scripts(&bad_wasm_html, &checkout_manifest).is_err(),
+            "SEC-C1 expected WASM dataset reject: {bad_wasm_html}"
+        );
+    }
+
+    // ALL Critical #3 + SEC-C2 HTML5 smuggling & parser-differential vectors MUST FAIL:
     let bad_htmls = [
+        // SEC-C2 exact regression payloads: singular <noframe> RAWTEXT differential & <select><title> RCDATA differential!
+        "<noframe><script src=\"/evil.js\"></script></noframe>".to_owned(),
+        "<select><title></select><script src=\"/evil.js\"></script></title>".to_owned(),
+        "<select><style></select><script src=\"/evil.js\"></script></style>".to_owned(),
+        "<select><textarea></select><script src=\"/evil.js\"></script></textarea>".to_owned(),
+        "<colgroup><title></colgroup><script src=\"/evil.js\"></script></title>".to_owned(),
+        "<title><script src=\"/evil.js\"></script></title>".to_owned(),
+        "<textarea><script src=\"/evil.js\"></script></textarea>".to_owned(),
+        "<style><script src=\"/evil.js\"></script></style>".to_owned(),
+        "<title/><script src=\"/evil.js\"></script></title>".to_owned(),
+        "<style/><script src=\"/evil.js\"></script></style>".to_owned(),
+        "<noframes><script src=\"/evil.js\"></script></noframes>".to_owned(),
+        "<noembed><script src=\"/evil.js\"></script></noembed>".to_owned(),
         // 1. Abruptly / bang-closed comments (`<!-->` and `--!>`).
         "<!--><script>alert(1)</script><!-- -->".to_owned(),
         "<!-- comment --!><script>alert(1)</script><!-- -->".to_owned(),
@@ -1833,8 +2616,9 @@ fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 
 fn s52_workflow_hardening_and_storefront_js_security_suite()
 -> Result<(), Box<dyn std::error::Error>> {
     use sovret_crypto_core::{
-        EnvelopeContext, EnvelopeFlags, EnvelopeKind, PrivacyTier, RecipientSpec, RecipientType,
-        StrictAccountId, XWingPublicKey, decrypt, encrypt,
+        DEFAULT_CHUNK_SIZE, EnvelopeContext, EnvelopeFlags, EnvelopeKind, PrivacyTier,
+        RecipientSpec, RecipientType, StrictAccountId, VipInviteFragment, XWingPublicKey, decrypt,
+        encrypt, encrypt_stream,
     };
     use sovret_verify::decrypt_strict_offline;
     use std::io::Write as _;
@@ -2081,8 +2865,158 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
         "signature": challenge_sig,
     });
 
+    // Wave 1C golden vectors:
+    // (a) Real 74-byte `RCVIP` v1 frame + Rust `VipInviteFragment` (`#k=...` with BLAKE3 checksum)
+    //     to verify `checkout.js`'s pure-JS `buildVipFragmentFromSeed` byte-for-byte.
+    let vip_group_id = [0x73_u8; 16];
+    let vip_group_hex = hex::encode(vip_group_id);
+    let vip_key_version: u32 = 3;
+    let (vip_sk, _vip_pk) = XWingSecretKey::generate()?;
+    let vip_seed = vip_sk.to_seed_bytes();
+    let expected_vip_fragment =
+        VipInviteFragment::from_secret_key(vip_key_version, &vip_sk)?.to_url_fragment();
+    let mut rcvip_frame = Vec::with_capacity(74);
+    rcvip_frame.extend_from_slice(b"RCVIP");
+    rcvip_frame.push(1_u8);
+    rcvip_frame.extend_from_slice(&tenant_id);
+    rcvip_frame.extend_from_slice(&vip_group_id);
+    rcvip_frame.extend_from_slice(&vip_key_version.to_be_bytes());
+    rcvip_frame.extend_from_slice(vip_seed.as_ref());
+
+    // (b) Real Rust-sealed E2EE `.txt` license key envelope (OrderFulfillment, schema_version=2)
+    //     and FileDEK grant envelope (OrderFulfillment, schema_version=3) for Strict buyer.
+    let dual_specs = [
+        RecipientSpec::XWing {
+            recipient_type: RecipientType::XWingOrgKey,
+            key_id: org_pk.key_id(),
+            key_version: 1,
+            public_key: &org_pk,
+        },
+        RecipientSpec::XWing {
+            recipient_type: RecipientType::XWingCustomerVault,
+            key_id: strict_vault.xwing_public().key_id(),
+            key_version: 1,
+            public_key: strict_vault.xwing_public(),
+        },
+    ];
+    let license_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::OrderFulfillment,
+        tenant_id,
+        resource_id: order_id,
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 2,
+    };
+    let license_rcenc = encrypt(
+        b"SOVRET-LICENSE-WAVE1C-9999",
+        &license_ctx,
+        EnvelopeFlags::default(),
+        &dual_specs,
+    )?;
+    let file_id_hex = "74747474747474747474747474747474";
+    let file_dek_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let file_dek_grant_json = serde_json::json!({
+        "file_dek_hex": file_dek_hex,
+        "file_id_hex": file_id_hex,
+        "filename": "e2ee-manual.pdf",
+    })
+    .to_string();
+    let file_dek_grant_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::OrderFulfillment,
+        tenant_id,
+        resource_id: order_id,
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 3,
+    };
+    let file_dek_grant_rcenc = encrypt(
+        file_dek_grant_json.as_bytes(),
+        &file_dek_grant_ctx,
+        EnvelopeFlags::default(),
+        &dual_specs,
+    )?;
+
+    // Wave 2 golden contract cryptographic vectors anchored to `storefront_contracts_golden.json`:
+    let golden_contracts_rel =
+        "crates/sovret-verify/tests/fixtures/storefront_contracts_golden.json";
+    let golden_contracts_raw = std::fs::read_to_string(workspace_root.join(golden_contracts_rel))?;
+    let golden_contracts: serde_json::Value = serde_json::from_str(&golden_contracts_raw)?;
+    let golden_order_hex = golden_contracts["checkout_order"]["order_id"]
+        .as_str()
+        .ok_or("missing golden checkout_order.order_id")?
+        .replace('-', "");
+    let mut golden_order_id = [0_u8; 16];
+    hex::decode_to_slice(&golden_order_hex, &mut golden_order_id)?;
+    let golden_file_hex = golden_contracts["portal_entitlement"]["file_id_hex"]
+        .as_str()
+        .ok_or("missing golden portal_entitlement.file_id_hex")?;
+    let mut golden_file_id = [0_u8; 16];
+    hex::decode_to_slice(golden_file_hex, &mut golden_file_id)?;
+
+    let wave2_license_plaintext =
+        golden_contracts["e2ee_payload_shapes"]["license_key_aad"]["plaintext_license_key"]
+            .as_str()
+            .ok_or("missing golden e2ee license plaintext")?;
+    let wave2_license_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::OrderFulfillment,
+        tenant_id,
+        resource_id: golden_order_id,
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 2,
+    };
+    let wave2_golden_license_rcenc = encrypt(
+        wave2_license_plaintext.as_bytes(),
+        &wave2_license_ctx,
+        EnvelopeFlags::default(),
+        &dual_specs,
+    )?;
+
+    let wave2_file_dek_json_bytes = serde_json::to_vec(
+        &golden_contracts["e2ee_payload_shapes"]["file_dek_grant_aad"]["json_payload"],
+    )?;
+    let wave2_file_dek_grant_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::OrderFulfillment,
+        tenant_id,
+        resource_id: golden_order_id,
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 3,
+    };
+    let wave2_golden_file_dek_json_rcenc = encrypt(
+        &wave2_file_dek_json_bytes,
+        &wave2_file_dek_grant_ctx,
+        EnvelopeFlags::default(),
+        &dual_specs,
+    )?;
+
+    let wave2_file_dek_raw32_bytes = hex::decode(
+        golden_contracts["e2ee_payload_shapes"]["file_dek_grant_aad"]["raw_32b_dek_hex"]
+            .as_str()
+            .ok_or("missing golden raw_32b_dek_hex")?,
+    )?;
+    assert_eq!(wave2_file_dek_raw32_bytes.len(), 32);
+    let wave2_golden_file_dek_raw32_rcenc = encrypt(
+        &wave2_file_dek_raw32_bytes,
+        &wave2_file_dek_grant_ctx,
+        EnvelopeFlags::default(),
+        &dual_specs,
+    )?;
+
+    let wave2_rcstr_plaintext = b"%PDF-1.7\n% Sovret Wave 2 Golden RCSTR E2EE Asset\n%%EOF\n";
+    let wave2_rcstr_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::PortalMessage,
+        tenant_id,
+        resource_id: golden_file_id,
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 1,
+    };
+    let wave2_golden_rcstr_stream = encrypt_stream(
+        wave2_rcstr_plaintext,
+        &wave2_rcstr_ctx,
+        DEFAULT_CHUNK_SIZE,
+        &dual_specs,
+    )?;
+
     let harness_input = serde_json::json!({
         "storefront_js_dir": "storefront-js",
+        "golden_contracts_path": golden_contracts_rel,
         "tenant_id_hex": tenant_hex,
         "order_id_hex": order_hex,
         "valid_skl_json": valid_skl_json,
@@ -2091,6 +3025,20 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
         "strict_account_id": strict_id_str.as_str(),
         "strict_session_json": strict_session.to_string(),
         "altcha_challenge": altcha_challenge,
+        "vip_invite_vector": {
+            "vip_group_id_hex": vip_group_hex,
+            "group_key_version": vip_key_version,
+            "rcvip_frame_hex": hex::encode(&rcvip_frame),
+            "expected_fragment": expected_vip_fragment.as_str(),
+        },
+        "e2ee_license_rcenc_hex": hex::encode(&license_rcenc),
+        "e2ee_file_dek_grant_rcenc_hex": hex::encode(&file_dek_grant_rcenc),
+        "e2ee_file_dek_expected_hex": file_dek_hex,
+        "e2ee_file_id_hex": file_id_hex,
+        "wave2_golden_license_rcenc_hex": hex::encode(&wave2_golden_license_rcenc),
+        "wave2_golden_file_dek_json_rcenc_hex": hex::encode(&wave2_golden_file_dek_json_rcenc),
+        "wave2_golden_file_dek_raw32_rcenc_hex": hex::encode(&wave2_golden_file_dek_raw32_rcenc),
+        "wave2_golden_rcstr_stream_hex": hex::encode(&wave2_golden_rcstr_stream),
     });
 
     let mut child = Command::new(node_bin)
@@ -2253,6 +3201,306 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
         )
         .is_err()
     );
+
+    // Verify Wave 1C cryptographic contracts in Rust:
+    // 1. `checkout.js` pure-JS BLAKE3 `buildVipFragmentFromSeed` matches Rust `VipInviteFragment` byte-for-byte.
+    let wave1c = &js_res["wave1c"];
+    let js_vip_frag = wave1c["rcvip_derived_fragment"]
+        .as_str()
+        .ok_or("missing wave1c.rcvip_derived_fragment")?;
+    assert_eq!(js_vip_frag, expected_vip_fragment.as_str());
+    let parsed_vip = VipInviteFragment::parse_url_fragment(js_vip_frag)?;
+    assert_eq!(parsed_vip.key_version(), vip_key_version);
+
+    // 2. `portal.js` E2EE `.txt` license key AAD tuple decrypts real Rust-sealed `schema_version=2` envelope.
+    let lic_aad = &wave1c["license_aad_call"];
+    let lic_pt = decrypt_strict_offline(
+        &license_rcenc,
+        &strict_id_str,
+        lic_aad["tenant_id_hex"]
+            .as_str()
+            .ok_or("missing license tenant_id_hex")?,
+        lic_aad["resource_id_hex"]
+            .as_str()
+            .ok_or("missing license resource_id_hex")?,
+        EnvelopeKind::from_u8(u8::try_from(
+            lic_aad["envelope_kind"]
+                .as_u64()
+                .ok_or("missing license envelope_kind")?,
+        )?)?,
+        PrivacyTier::from_u8(u8::try_from(
+            lic_aad["privacy_tier"]
+                .as_u64()
+                .ok_or("missing license privacy_tier")?,
+        )?)?,
+        u16::try_from(
+            lic_aad["schema_version"]
+                .as_u64()
+                .ok_or("missing license schema_version")?,
+        )?,
+        u32::try_from(
+            lic_aad["customer_key_version"]
+                .as_u64()
+                .ok_or("missing license customer_key_version")?,
+        )?,
+    )?;
+    assert_eq!(lic_pt.as_slice(), b"SOVRET-LICENSE-WAVE1C-9999");
+
+    // 3. `portal.js` E2EE FileDEK grant AAD tuple decrypts real Rust-sealed `schema_version=3` envelope.
+    let grant_aad = &wave1c["file_dek_grant_aad_call"];
+    let grant_pt = decrypt_strict_offline(
+        &file_dek_grant_rcenc,
+        &strict_id_str,
+        grant_aad["tenant_id_hex"]
+            .as_str()
+            .ok_or("missing grant tenant_id_hex")?,
+        grant_aad["resource_id_hex"]
+            .as_str()
+            .ok_or("missing grant resource_id_hex")?,
+        EnvelopeKind::from_u8(u8::try_from(
+            grant_aad["envelope_kind"]
+                .as_u64()
+                .ok_or("missing grant envelope_kind")?,
+        )?)?,
+        PrivacyTier::from_u8(u8::try_from(
+            grant_aad["privacy_tier"]
+                .as_u64()
+                .ok_or("missing grant privacy_tier")?,
+        )?)?,
+        u16::try_from(
+            grant_aad["schema_version"]
+                .as_u64()
+                .ok_or("missing grant schema_version")?,
+        )?,
+        u32::try_from(
+            grant_aad["customer_key_version"]
+                .as_u64()
+                .ok_or("missing grant customer_key_version")?,
+        )?,
+    )?;
+    assert_eq!(grant_pt.as_slice(), file_dek_grant_json.as_bytes());
+
+    // Verify Wave 2 Brotli payload budgets & golden contract JS <-> Rust wire round-trips:
+    let browsing_brotli = js_res["browsing_brotli_bytes"]
+        .as_u64()
+        .ok_or("missing browsing_brotli_bytes")?;
+    let total_brotli = js_res["total_brotli_bytes"]
+        .as_u64()
+        .ok_or("missing total_brotli_bytes")?;
+    assert!(
+        browsing_brotli <= 20_480,
+        "browsing Brotli budget exceeded 20 KiB: {browsing_brotli} bytes"
+    );
+    assert!(
+        total_brotli <= 50_000,
+        "total Brotli budget exceeded 50 KB: {total_brotli} bytes"
+    );
+
+    let wave2 = &js_res["wave2_contracts"];
+    assert_eq!(wave2["all_fixtures_verified"], true);
+    let fixtures_checked = wave2["fixtures_checked"]
+        .as_array()
+        .ok_or("missing wave2_contracts.fixtures_checked")?;
+    assert!(
+        fixtures_checked.len() >= 10,
+        "expected >= 10 golden fixture groups verified, got {}",
+        fixtures_checked.len()
+    );
+
+    let decrypt_from_js_aad = |ciphertext: &[u8],
+                               aad: &serde_json::Value,
+                               res_field: &str|
+     -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let pt = decrypt_strict_offline(
+            ciphertext,
+            &strict_id_str,
+            aad["tenant_id_hex"]
+                .as_str()
+                .ok_or("missing wave2 tenant_id_hex")?,
+            aad[res_field]
+                .as_str()
+                .ok_or("missing wave2 resource/file id hex")?,
+            EnvelopeKind::from_u8(u8::try_from(
+                aad["envelope_kind"]
+                    .as_u64()
+                    .ok_or("missing wave2 envelope_kind")?,
+            )?)?,
+            PrivacyTier::from_u8(u8::try_from(
+                aad["privacy_tier"]
+                    .as_u64()
+                    .ok_or("missing wave2 privacy_tier")?,
+            )?)?,
+            u16::try_from(
+                aad["schema_version"]
+                    .as_u64()
+                    .ok_or("missing wave2 schema_version")?,
+            )?,
+            u32::try_from(
+                aad["customer_key_version"]
+                    .as_u64()
+                    .ok_or("missing wave2 customer_key_version")?,
+            )?,
+        )?;
+        Ok(pt.to_vec())
+    };
+
+    // Wave 2a: E2EE `PortalLicenseDto` AAD tuple decrypts real Rust-sealed license envelope.
+    let w2_lic_pt = decrypt_from_js_aad(
+        &wave2_golden_license_rcenc,
+        &wave2["license_aad_call"],
+        "resource_id_hex",
+    )?;
+    assert_eq!(w2_lic_pt.as_slice(), wave2_license_plaintext.as_bytes());
+
+    // Wave 2b: Canonical `PortalEntitlementDto` JSON FileDEK grant AAD tuple decrypts cleanly.
+    let w2_json_grant_pt = decrypt_from_js_aad(
+        &wave2_golden_file_dek_json_rcenc,
+        &wave2["file_dek_json_aad_call"],
+        "resource_id_hex",
+    )?;
+    assert_eq!(
+        w2_json_grant_pt.as_slice(),
+        wave2_file_dek_json_bytes.as_slice()
+    );
+
+    // Wave 2c: Ticket-flow raw 32-byte FileDEK grant AAD tuple decrypts cleanly.
+    let w2_raw_grant_pt = decrypt_from_js_aad(
+        &wave2_golden_file_dek_raw32_rcenc,
+        &wave2["file_dek_raw32_aad_call"],
+        "resource_id_hex",
+    )?;
+    assert_eq!(
+        w2_raw_grant_pt.as_slice(),
+        wave2_file_dek_raw32_bytes.as_slice()
+    );
+
+    // Wave 2d: Direct buyer-recipient `RCSTR` fallback AAD tuple decrypts real Rust RCSTR stream.
+    let w2_rcstr_pt = decrypt_from_js_aad(
+        &wave2_golden_rcstr_stream,
+        &wave2["rcstr_direct_aad_call"],
+        "file_id_hex",
+    )?;
+    assert_eq!(w2_rcstr_pt.as_slice(), wave2_rcstr_plaintext);
+
+    // Wave 3: Dynamic i18n dictionary, Intl currency/date formatting, pickI18n & structured flags.
+    assert_eq!(js_res["wave3_i18n"]["all_verified"], true);
+
+    Ok(())
+}
+
+#[test]
+fn wave2_storefront_golden_fixtures_schema_and_invariants() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::path::Path;
+
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/storefront_contracts_golden.json");
+    let raw = std::fs::read_to_string(&fixture_path)?;
+    let doc: serde_json::Value = serde_json::from_str(&raw)?;
+
+    assert_eq!(doc["schema_version"], 1);
+
+    // RFC 9457 ProblemDetailsDto invariants
+    assert_eq!(doc["problem_details"]["status"], 429);
+    assert_eq!(doc["problem_details"]["code"], "rate_limited");
+    assert_eq!(
+        doc["problem_details_queue_token_required"]["code"],
+        "queue_token_required"
+    );
+
+    // All 10 canonical PaymentMethodKindSlug values present
+    let kinds: Vec<&str> = doc["payment_method_kinds"]
+        .as_array()
+        .ok_or("missing payment_method_kinds")?
+        .iter()
+        .map(|v| v.as_str().ok_or("non-string payment method kind"))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        kinds,
+        vec![
+            "stripe_byo",
+            "btcpay_byo",
+            "monero_selfhosted",
+            "mollie_byo",
+            "paypal_redirect",
+            "manual_invoice",
+            "manual_sepa_bank",
+            "manual_cod_pickup",
+            "manual_b2b_net_invoice",
+            "plugin_wasm",
+        ]
+    );
+
+    // Canonical PromoPreviewResponseDto free-shipping contract (`discount_minor: 0`)
+    let promo = &doc["promo_preview"];
+    assert_eq!(promo["valid"], true);
+    assert_eq!(promo["applied"], true);
+    assert_eq!(promo["free_shipping"], true);
+    assert_eq!(promo["discount_minor"], 0);
+    assert_eq!(promo["code"], "FREESHIP26");
+
+    // CheckoutOrderResponseDto & cross-fixture ID alignment
+    let checkout = &doc["checkout_order"];
+    let order_id_hex = checkout["order_id"]
+        .as_str()
+        .ok_or("missing checkout_order.order_id")?
+        .replace('-', "");
+    assert_eq!(order_id_hex.len(), 32);
+    assert_eq!(checkout["eu_withdrawal_waiver_required"], true);
+    assert_eq!(checkout["eu_withdrawal_waiver_accepted"], true);
+    assert!(
+        checkout["checkout_redirect_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("https://"))
+    );
+
+    // PortalLicenseDto aligns `resource_id_hex` to `checkout_order.order_id`
+    let license = &doc["portal_license"];
+    assert_eq!(
+        license["resource_id_hex"].as_str(),
+        Some(order_id_hex.as_str())
+    );
+    assert_eq!(license["plaintext_license_key"], "SOVRET-2026-AAAA-BBBB");
+    assert!(license["encrypted_key_rcenc_hex"].is_null());
+
+    // PortalEntitlementDto aligns `id` <-> `entitlement_id_hex` and valid 32-hex `file_id_hex`
+    let entitlement = &doc["portal_entitlement"];
+    let ent_id_hex = entitlement["id"]
+        .as_str()
+        .ok_or("missing portal_entitlement.id")?
+        .replace('-', "");
+    assert_eq!(
+        entitlement["entitlement_id_hex"].as_str(),
+        Some(ent_id_hex.as_str())
+    );
+    assert_eq!(entitlement["is_e2ee_rcstr"], true);
+    let file_id_hex = entitlement["file_id_hex"]
+        .as_str()
+        .ok_or("missing portal_entitlement.file_id_hex")?;
+    assert_eq!(file_id_hex.len(), 32);
+    assert!(hex::decode(file_id_hex).is_ok());
+
+    // GDPR Art. 7 Strict consent contract forces all 5 opt-ins to false
+    let strict_consents =
+        &doc["checkout_request_consent_contract"]["gdpr_consents_strict_expected"];
+    for key in [
+        "marketing_email_opt_in",
+        "abandoned_cart_opt_in",
+        "ai_personalization_opt_in",
+        "review_magic_link_opt_in",
+        "carrier_data_sharing_opt_in",
+    ] {
+        assert_eq!(
+            strict_consents[key], false,
+            "Strict consent {key} must be false"
+        );
+    }
+
+    // ai_reply shapes cover both structured objects and legacy string
+    let ai_shapes = &doc["portal_message_ai_reply_shapes"];
+    assert!(ai_shapes["object_plaintext_body"]["ai_reply"].is_object());
+    assert!(ai_shapes["object_reply_text"]["ai_reply"].is_object());
+    assert!(ai_shapes["legacy_string"]["ai_reply"].is_string());
 
     Ok(())
 }

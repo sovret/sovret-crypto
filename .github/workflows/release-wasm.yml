@@ -171,8 +171,6 @@ jobs:
       - name: Sign release-manifest.json via Sigstore Cosign OIDC -> Rekor v2 + TSA
         run: |
           cosign sign-blob --yes \
-            --new-bundle-format \
-            --use-signing-config \
             --bundle dist/release-manifest.sigstore.json \
             dist/release-manifest.json
 

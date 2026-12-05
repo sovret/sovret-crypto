@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::Duration;
 
-use html5gum::{DefaultEmitter, Error as HtmlError, Token, Tokenizer};
+use html5gum::{DefaultEmitter, Error as HtmlError, State, Token, Tokenizer};
 use subtle::ConstantTimeEq;
 
 use crate::VerifyError;
@@ -28,6 +28,7 @@ const FORBIDDEN_ELEMENTS: &[&str] = &[
     "noscript",
     "noembed",
     "noframes",
+    "noframe",
     "xmp",
     "plaintext",
 ];
@@ -78,6 +79,40 @@ fn is_allowed_script_src(tokens: &[String], allow_wasm_unsafe_eval: bool) -> boo
     has_self
 }
 
+fn is_allowed_none_or_self(tokens: &[String]) -> bool {
+    tokens == ["'none'"] || tokens == ["'self'"]
+}
+
+fn is_allowed_style_src(tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    if tokens == ["'none'"] {
+        return true;
+    }
+    tokens
+        .iter()
+        .all(|tok| matches!(tok.as_str(), "'self'" | "'unsafe-inline'"))
+}
+
+fn is_allowed_same_origin_or_blob(tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    if tokens == ["'none'"] {
+        return true;
+    }
+    let mut has_self = false;
+    for tok in tokens {
+        match tok.as_str() {
+            "'self'" => has_self = true,
+            "blob:" => {}
+            _ => return false,
+        }
+    }
+    has_self
+}
+
 /// Parses a single CSP policy (already split on `,`) and checks syntax + duplicate directives.
 fn parse_single_csp_policy(policy: &str) -> Result<BTreeMap<String, Vec<String>>, VerifyError> {
     let trimmed_policy = policy.trim();
@@ -119,6 +154,7 @@ fn parse_single_csp_policy(policy: &str) -> Result<BTreeMap<String, Vec<String>>
 }
 
 /// Evaluates whether a single parsed CSP policy satisfies all strict JS-Proof allowlist invariants.
+#[allow(clippy::too_many_lines)]
 fn check_strict_csp_policy(directives: &BTreeMap<String, Vec<String>>) -> Result<(), VerifyError> {
     let script_vals = directives
         .get("script-src")
@@ -215,10 +251,98 @@ fn check_strict_csp_policy(directives: &BTreeMap<String, Vec<String>>) -> Result
             "CSP must explicitly set frame-ancestors 'none' or 'self'".to_owned(),
         )
     })?;
-    if frame_vals.as_slice() != ["'none'"] && frame_vals.as_slice() != ["'self'"] {
+    if !is_allowed_none_or_self(frame_vals) {
         return Err(VerifyError::InvalidCsp(format!(
             "CSP frame-ancestors must be strictly 'none' or 'self', got '{}'",
             frame_vals.join(" ")
+        )));
+    }
+
+    // Effective frame-src fallback chain per W3C CSP3: frame-src -> child-src -> default-src.
+    let frame_src_vals = directives
+        .get("frame-src")
+        .or_else(|| directives.get("child-src"))
+        .or_else(|| directives.get("default-src"));
+    if frame_src_vals.map(Vec::as_slice) != Some(&["'none'".to_owned()]) {
+        return Err(VerifyError::InvalidCsp(
+            "CSP effective frame-src (via frame-src/child-src/default-src) must resolve to 'none'"
+                .to_owned(),
+        ));
+    }
+
+    // Effective style-src (and style-src-elem/style-src-attr if specified) must never allow
+    // external origins, wildcards, or active URI schemes (CSS exfiltration defense, M-8).
+    let style_vals = directives
+        .get("style-src")
+        .or_else(|| directives.get("default-src"))
+        .ok_or_else(|| {
+            VerifyError::InvalidCsp(
+                "CSP must restrict style-src (or default-src) to same-origin/inline only"
+                    .to_owned(),
+            )
+        })?;
+    if !is_allowed_style_src(style_vals) {
+        return Err(VerifyError::InvalidCsp(format!(
+            "CSP effective style-src must be strictly 'none', 'self', and/or 'unsafe-inline', got '{}'",
+            style_vals.join(" ")
+        )));
+    }
+    for sub in ["style-src-elem", "style-src-attr"] {
+        if let Some(sub_vals) = directives.get(sub)
+            && !is_allowed_style_src(sub_vals)
+        {
+            return Err(VerifyError::InvalidCsp(format!(
+                "CSP {sub} must be strictly 'none', 'self', and/or 'unsafe-inline', got '{}'",
+                sub_vals.join(" ")
+            )));
+        }
+    }
+
+    // Effective img-src, font-src, and media-src must block third-party telemetry/exfiltration hosts.
+    let img_vals = directives
+        .get("img-src")
+        .or_else(|| directives.get("default-src"))
+        .ok_or_else(|| {
+            VerifyError::InvalidCsp(
+                "CSP must restrict img-src (or default-src) to 'none' or 'self' [optional blob:]"
+                    .to_owned(),
+            )
+        })?;
+    if !is_allowed_same_origin_or_blob(img_vals) {
+        return Err(VerifyError::InvalidCsp(format!(
+            "CSP effective img-src must be strictly 'none' or 'self' [optional blob:], got '{}'",
+            img_vals.join(" ")
+        )));
+    }
+
+    let font_vals = directives
+        .get("font-src")
+        .or_else(|| directives.get("default-src"))
+        .ok_or_else(|| {
+            VerifyError::InvalidCsp(
+                "CSP must restrict font-src (or default-src) to 'none' or 'self'".to_owned(),
+            )
+        })?;
+    if !is_allowed_none_or_self(font_vals) {
+        return Err(VerifyError::InvalidCsp(format!(
+            "CSP effective font-src must be strictly 'none' or 'self', got '{}'",
+            font_vals.join(" ")
+        )));
+    }
+
+    let media_vals = directives
+        .get("media-src")
+        .or_else(|| directives.get("default-src"))
+        .ok_or_else(|| {
+            VerifyError::InvalidCsp(
+                "CSP must restrict media-src (or default-src) to 'none' or 'self' [optional blob:]"
+                    .to_owned(),
+            )
+        })?;
+    if !is_allowed_same_origin_or_blob(media_vals) {
+        return Err(VerifyError::InvalidCsp(format!(
+            "CSP effective media-src must be strictly 'none' or 'self' [optional blob:], got '{}'",
+            media_vals.join(" ")
         )));
     }
 
@@ -271,6 +395,24 @@ struct OpenScriptTag {
     body: String,
 }
 
+struct OpenRawElement {
+    tag: &'static str,
+    body_start: usize,
+}
+
+#[derive(Default)]
+struct HtmlAuditState {
+    html_tag_count: usize,
+    in_select: bool,
+    in_colgroup: bool,
+    wasm_js_path: Option<String>,
+    wasm_bin_path: Option<String>,
+    wasm_js_integrity: Option<String>,
+    wasm_bin_integrity: Option<String>,
+    open_script: Option<OpenScriptTag>,
+    open_raw_elem: Option<OpenRawElement>,
+}
+
 fn check_html_parse_error(err: HtmlError) -> Result<(), VerifyError> {
     if matches!(
         err,
@@ -286,6 +428,7 @@ fn check_html_parse_error(err: HtmlError) -> Result<(), VerifyError> {
             | HtmlError::EofInComment
             | HtmlError::EofInScriptHtmlCommentLikeText
             | HtmlError::UnexpectedSolidusInTag
+            | HtmlError::UnexpectedNullCharacter
     ) {
         return Err(VerifyError::HtmlScriptViolation(format!(
             "forbidden HTML5 tokenizer error (possible smuggling): {err:?}"
@@ -409,9 +552,14 @@ fn finalize_script_tag(
             "forbidden inline executable <script> (type='{mime}')"
         )));
     }
-    if script.body.to_ascii_lowercase().contains("</script") {
+    let lower_body = script.body.to_ascii_lowercase();
+    if lower_body.contains("</script")
+        || lower_body.contains("<script")
+        || lower_body.contains("<!--")
+        || lower_body.contains("-->")
+    {
         return Err(VerifyError::HtmlScriptViolation(
-            "inline JSON script block contains forbidden '</script' sequence".to_owned(),
+            "inline JSON script block contains forbidden script/comment delimiter".to_owned(),
         ));
     }
     serde_json::from_str::<serde_json::Value>(&script.body).map_err(|_| {
@@ -422,15 +570,215 @@ fn finalize_script_tag(
     Ok(None)
 }
 
-fn audit_start_tag(
-    tag: &html5gum::StartTag<()>,
-    open_script: &mut Option<OpenScriptTag>,
+fn verify_wasm_html_dataset(
+    state: &HtmlAuditState,
+    verified_scripts: &[VerifiedScriptTag],
+    manifest: &ReleaseManifestV1,
 ) -> Result<(), VerifyError> {
+    let requires_wasm_attrs = verified_scripts
+        .iter()
+        .any(|s| s.src_path.ends_with("/checkout.js") || s.src_path.ends_with("/portal.js"));
+    let has_any_wasm_attr = state.wasm_js_path.is_some()
+        || state.wasm_bin_path.is_some()
+        || state.wasm_js_integrity.is_some()
+        || state.wasm_bin_integrity.is_some();
+
+    if !requires_wasm_attrs && !has_any_wasm_attr {
+        return Ok(());
+    }
+
+    if state.html_tag_count != 1 {
+        return Err(VerifyError::HtmlScriptViolation(
+            "JS-Proof WASM page must contain exactly one <html> element".to_owned(),
+        ));
+    }
+
+    let js_path = state
+        .wasm_js_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            VerifyError::HtmlScriptViolation(
+                "missing required <html> data-wasm-js-path attribute".to_owned(),
+            )
+        })?;
+    let bin_path = state
+        .wasm_bin_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            VerifyError::HtmlScriptViolation(
+                "missing required <html> data-wasm-bin-path attribute".to_owned(),
+            )
+        })?;
+    let js_integrity = state
+        .wasm_js_integrity
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            VerifyError::HtmlScriptViolation(
+                "missing required <html> data-wasm-js-integrity SRI attribute".to_owned(),
+            )
+        })?;
+    let bin_integrity = state
+        .wasm_bin_integrity
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            VerifyError::HtmlScriptViolation(
+                "missing required <html> data-wasm-bin-integrity SRI attribute".to_owned(),
+            )
+        })?;
+
+    let js_art = manifest.find_artifact(js_path).ok_or_else(|| {
+        VerifyError::HtmlScriptViolation(format!(
+            "unlisted data-wasm-js-path=\"{js_path}\" not declared in release-manifest.json"
+        ))
+    })?;
+    if !matches!(
+        js_art.media_type.as_str(),
+        "text/javascript" | "application/javascript"
+    ) {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "data-wasm-js-path=\"{js_path}\" references non-JavaScript artifact '{}'",
+            js_art.media_type
+        )));
+    }
+    if !bool::from(js_integrity.as_bytes().ct_eq(js_art.sri_sha384.as_bytes())) {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "data-wasm-js-integrity SRI mismatch for '{js_path}'"
+        )));
+    }
+
+    let bin_art = manifest.find_artifact(bin_path).ok_or_else(|| {
+        VerifyError::HtmlScriptViolation(format!(
+            "unlisted data-wasm-bin-path=\"{bin_path}\" not declared in release-manifest.json"
+        ))
+    })?;
+    if bin_art.media_type != "application/wasm" {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "data-wasm-bin-path=\"{bin_path}\" references non-WASM artifact '{}'",
+            bin_art.media_type
+        )));
+    }
+    if !bool::from(
+        bin_integrity
+            .as_bytes()
+            .ct_eq(bin_art.sri_sha384.as_bytes()),
+    ) {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "data-wasm-bin-integrity SRI mismatch for '{bin_path}'"
+        )));
+    }
+
+    Ok(())
+}
+
+fn audit_link_tag(
+    tag: &html5gum::StartTag<usize>,
+    manifest: &ReleaseManifestV1,
+) -> Result<(), VerifyError> {
+    let rel_str = tag
+        .attributes
+        .get(b"rel".as_slice())
+        .map(|v| String::from_utf8_lossy(&v.value.0).into_owned())
+        .unwrap_or_default();
+    let rel_tokens: Vec<String> = rel_str
+        .split_ascii_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if rel_tokens.iter().any(|r| r == "import") {
+        return Err(VerifyError::HtmlScriptViolation(
+            "forbidden <link rel=\"import\"> on JS-Proof page".to_owned(),
+        ));
+    }
+    let as_val = tag
+        .attributes
+        .get(b"as".as_slice())
+        .map(|v| {
+            String::from_utf8_lossy(&v.value.0)
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    let is_modulepreload = rel_tokens.iter().any(|r| r == "modulepreload");
+    let is_preload = rel_tokens.iter().any(|r| r == "preload");
+    if (is_modulepreload || is_preload)
+        && matches!(as_val.as_str(), "worker" | "sharedworker" | "serviceworker")
+    {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "forbidden <link rel=\"{rel_str}\" as=\"{as_val}\"> on JS-Proof page"
+        )));
+    }
+    if is_modulepreload && !as_val.is_empty() && as_val != "script" {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "forbidden <link rel=\"modulepreload\" as=\"{as_val}\"> on JS-Proof page"
+        )));
+    }
+    if is_modulepreload || (is_preload && as_val == "script") {
+        let href = tag
+            .attributes
+            .get(b"href".as_slice())
+            .map(|v| String::from_utf8_lossy(&v.value.0).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                VerifyError::HtmlScriptViolation(format!(
+                    "<link rel=\"{rel_str}\"> missing required href attribute"
+                ))
+            })?;
+        let artifact = manifest.find_artifact(&href).ok_or_else(|| {
+            VerifyError::HtmlScriptViolation(format!(
+                "unlisted <link rel=\"{rel_str}\" href=\"{href}\"> not declared in release-manifest.json"
+            ))
+        })?;
+        if !matches!(
+            artifact.media_type.as_str(),
+            "text/javascript" | "application/javascript"
+        ) {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "<link rel=\"{rel_str}\" href=\"{href}\"> references non-JavaScript manifest artifact '{}'",
+                artifact.media_type
+            )));
+        }
+        let integrity = tag
+            .attributes
+            .get(b"integrity".as_slice())
+            .map(|v| String::from_utf8_lossy(&v.value.0).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                VerifyError::HtmlScriptViolation(format!(
+                    "<link rel=\"{rel_str}\" href=\"{href}\"> missing required SRI integrity attribute"
+                ))
+            })?;
+        if !bool::from(integrity.as_bytes().ct_eq(artifact.sri_sha384.as_bytes())) {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "<link rel=\"{rel_str}\" href=\"{href}\"> SRI integrity mismatch"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn audit_start_tag(
+    tag: &html5gum::StartTag<usize>,
+    state: &mut HtmlAuditState,
+    manifest: &ReleaseManifestV1,
+) -> Result<Option<State>, VerifyError> {
     let tag_name = String::from_utf8_lossy(&tag.name.0).to_ascii_lowercase();
     if FORBIDDEN_ELEMENTS.contains(&tag_name.as_str()) {
         return Err(VerifyError::HtmlScriptViolation(format!(
             "forbidden active element <{tag_name}> on JS-Proof page"
         )));
+    }
+
+    if tag_name == "html" {
+        state.html_tag_count += 1;
+        if state.html_tag_count > 1 {
+            return Err(VerifyError::HtmlScriptViolation(
+                "duplicate <html> element is forbidden".to_owned(),
+            ));
+        }
     }
 
     for (raw_k, raw_v) in &tag.attributes {
@@ -441,6 +789,30 @@ fn audit_start_tag(
             return Err(VerifyError::HtmlScriptViolation(format!(
                 "forbidden inline handler/srcdoc attribute '{attr_name}' on <{tag_name}>"
             )));
+        }
+        if attr_name == "data-sovret-dev-mode" {
+            return Err(VerifyError::HtmlScriptViolation(
+                "forbidden data-sovret-dev-mode attribute on JS-Proof page".to_owned(),
+            ));
+        }
+        if attr_name.starts_with("data-wasm-") {
+            if tag_name != "html" {
+                return Err(VerifyError::HtmlScriptViolation(format!(
+                    "forbidden '{attr_name}' attribute on non-<html> element <{tag_name}>"
+                )));
+            }
+            let trimmed = attr_val.trim().to_owned();
+            match attr_name.as_str() {
+                "data-wasm-js-path" => state.wasm_js_path = Some(trimmed),
+                "data-wasm-bin-path" => state.wasm_bin_path = Some(trimmed),
+                "data-wasm-js-integrity" => state.wasm_js_integrity = Some(trimmed),
+                "data-wasm-bin-integrity" => state.wasm_bin_integrity = Some(trimmed),
+                _ => {
+                    return Err(VerifyError::HtmlScriptViolation(format!(
+                        "unrecognized WASM dataset attribute '{attr_name}' on <html>"
+                    )));
+                }
+            }
         }
         if URI_ATTRS.contains(&attr_name.as_str()) {
             let norm: String = attr_val
@@ -468,6 +840,10 @@ fn audit_start_tag(
                 "forbidden <base href=\"{href_str}\"> tag"
             )));
         }
+    }
+
+    if tag_name == "link" {
+        audit_link_tag(tag, manifest)?;
     }
 
     if tag_name == "meta" {
@@ -500,40 +876,91 @@ fn audit_start_tag(
         }
     }
 
-    if tag_name == "script" {
-        if tag.self_closing {
-            return Err(VerifyError::HtmlScriptViolation(
-                "self-closing <script/> syntax is forbidden".to_owned(),
-            ));
-        }
-        let src = tag
-            .attributes
-            .get(b"src".as_slice())
-            .map(|v| String::from_utf8_lossy(&v.value.0).into_owned());
-        let integrity = tag
-            .attributes
-            .get(b"integrity".as_slice())
-            .map(|v| String::from_utf8_lossy(&v.value.0).into_owned());
-        let script_type = tag
-            .attributes
-            .get(b"type".as_slice())
-            .map(|v| String::from_utf8_lossy(&v.value.0).into_owned());
-        *open_script = Some(OpenScriptTag {
-            src,
-            integrity,
-            script_type,
-            body: String::new(),
-        });
+    if tag_name == "select" {
+        state.in_select = true;
+    } else if tag_name == "colgroup" {
+        state.in_colgroup = true;
     }
-    Ok(())
+
+    match tag_name.as_str() {
+        "title" | "textarea" | "style" => {
+            if tag.self_closing {
+                return Err(VerifyError::HtmlScriptViolation(format!(
+                    "self-closing <{tag_name}/> syntax is forbidden (HTML5 parser differential)"
+                )));
+            }
+            if state.in_select || state.in_colgroup {
+                return Err(VerifyError::HtmlScriptViolation(format!(
+                    "forbidden <{tag_name}> inside <select>/<colgroup> (HTML5 parser differential)"
+                )));
+            }
+            if state.open_raw_elem.is_some() || state.open_script.is_some() {
+                return Err(VerifyError::HtmlScriptViolation(format!(
+                    "nested <{tag_name}> inside raw/script element is forbidden"
+                )));
+            }
+            let (static_name, next_state) = match tag_name.as_str() {
+                "title" => ("title", State::RcData),
+                "textarea" => ("textarea", State::RcData),
+                _ => ("style", State::RawText),
+            };
+            state.open_raw_elem = Some(OpenRawElement {
+                tag: static_name,
+                body_start: tag.span.end,
+            });
+            return Ok(Some(next_state));
+        }
+        "script" => {
+            if tag.self_closing {
+                return Err(VerifyError::HtmlScriptViolation(
+                    "self-closing <script/> syntax is forbidden".to_owned(),
+                ));
+            }
+            if state.open_raw_elem.is_some() || state.open_script.is_some() {
+                return Err(VerifyError::HtmlScriptViolation(
+                    "nested <script> inside raw/script element is forbidden".to_owned(),
+                ));
+            }
+            let src = tag
+                .attributes
+                .get(b"src".as_slice())
+                .map(|v| String::from_utf8_lossy(&v.value.0).into_owned());
+            let integrity = tag
+                .attributes
+                .get(b"integrity".as_slice())
+                .map(|v| String::from_utf8_lossy(&v.value.0).into_owned());
+            let script_type = tag
+                .attributes
+                .get(b"type".as_slice())
+                .map(|v| String::from_utf8_lossy(&v.value.0).into_owned());
+            state.open_script = Some(OpenScriptTag {
+                src,
+                integrity,
+                script_type,
+                body: String::new(),
+            });
+            return Ok(Some(State::ScriptData));
+        }
+        _ => {}
+    }
+    Ok(None)
 }
 
-/// Strictly audits checkout HTML against `manifest` using a spec-compliant WHATWG HTML5
-/// tokenizer (`html5gum` with RCDATA/RAWTEXT/ScriptData state switching and entity decoding):
+/// Strictly audits checkout HTML against `manifest` using a context-aware WHATWG HTML5
+/// tokenizer (`html5gum` with explicit context-gated RCDATA/RAWTEXT/ScriptData switching,
+/// never `naively_switch_states(true)`):
 /// - Fails closed on smuggling-relevant HTML5 parse errors (duplicate attrs, abrupt/bang
-///   comments `<!-->`/`--!>`, non-minimal end tags `</script/>`, EOF in tag/comment).
-/// - Forbids dangerous active elements (`<iframe>`, `<object>`, `<embed>`, `<applet>`, `<svg>`,
-///   `<math>`, `<portal>`, `<frame>`, `<frameset>`).
+///   comments `<!-->`/`--!>`, non-minimal end tags `</script/>`, NUL bytes, EOF in tag/comment).
+/// - Forbids dangerous active and differential elements (`<iframe>`, `<object>`, `<embed>`,
+///   `<applet>`, `<svg>`, `<math>`, `<portal>`, `<frame>`, `<frameset>`, `<noscript>`,
+///   `<noembed>`, `<noframes>`, `<noframe>`, `<xmp>`, `<plaintext>`).
+/// - Rejects `<title>`, `<textarea>`, and `<style>` inside `<select>`/`<colgroup>`, forbids
+///   self-closing syntax on raw/rcdata/script elements, and fails closed if raw source inside
+///   `<title>`, `<textarea>`, or `<style>` contains `<` (eliminating RCDATA/RAWTEXT differentials).
+/// - Audits `<html>` `data-wasm-js-path`, `data-wasm-bin-path`, `data-wasm-js-integrity`, and
+///   `data-wasm-bin-integrity` against `manifest.artifacts` (mandatory when `checkout.js` or
+///   `portal.js` is present or whenever any `data-wasm-*` attribute appears) and forbids
+///   `data-sovret-dev-mode` and duplicate `<html>` tags.
 /// - Rejects ALL inline `on*=` event handlers, `srcdoc`, and `javascript:`/`vbscript:`/`data:`
 ///   URI schemes (post-entity-decoding) on URI attributes (`href`, `src`, `action`, `formaction`,
 ///   `xlink:href`, `data`, `poster`).
@@ -549,14 +976,13 @@ pub fn audit_html_scripts(
     }
     manifest.validate()?;
 
-    let mut emitter: DefaultEmitter<()> = DefaultEmitter::new_with_span();
-    emitter.naively_switch_states(true);
-    let tokenizer = Tokenizer::new_with_emitter(html, emitter);
+    let emitter: DefaultEmitter<usize> = DefaultEmitter::new_with_span();
+    let mut tokenizer = Tokenizer::new_with_emitter(html, emitter);
 
     let mut verified_scripts = Vec::new();
-    let mut open_script: Option<OpenScriptTag> = None;
+    let mut state = HtmlAuditState::default();
 
-    for token_res in tokenizer {
+    while let Some(token_res) = tokenizer.next() {
         let token = token_res.map_err(|e| {
             VerifyError::HtmlScriptViolation(format!("HTML5 tokenization failed: {e}"))
         })?;
@@ -564,7 +990,7 @@ pub fn audit_html_scripts(
         match token {
             Token::Error(err) => check_html_parse_error(err.value)?,
             Token::String(text) => {
-                if let Some(ref mut script) = open_script {
+                if let Some(ref mut script) = state.open_script {
                     let chunk = core::str::from_utf8(&text.value.0).map_err(|_| {
                         VerifyError::HtmlScriptViolation(
                             "non-UTF-8 content inside <script>".to_owned(),
@@ -573,11 +999,40 @@ pub fn audit_html_scripts(
                     script.body.push_str(chunk);
                 }
             }
-            Token::StartTag(tag) => audit_start_tag(&tag, &mut open_script)?,
+            Token::StartTag(tag) => {
+                if let Some(next_state) = audit_start_tag(&tag, &mut state, manifest)? {
+                    tokenizer.set_state(next_state);
+                }
+            }
             Token::EndTag(tag) => {
                 let tag_name = String::from_utf8_lossy(&tag.name.0).to_ascii_lowercase();
+                if tag_name == "select" {
+                    state.in_select = false;
+                } else if tag_name == "colgroup" {
+                    state.in_colgroup = false;
+                }
+                if let Some(ref raw) = state.open_raw_elem
+                    && raw.tag == tag_name
+                {
+                    let raw_slice = html
+                        .as_bytes()
+                        .get(raw.body_start..tag.span.start)
+                        .ok_or_else(|| {
+                            VerifyError::HtmlScriptViolation(format!(
+                                "invalid span inside <{}>",
+                                raw.tag
+                            ))
+                        })?;
+                    if raw_slice.contains(&b'<') {
+                        return Err(VerifyError::HtmlScriptViolation(format!(
+                            "forbidden raw '<' character inside <{}> (HTML5 parser differential)",
+                            raw.tag
+                        )));
+                    }
+                    state.open_raw_elem = None;
+                }
                 if tag_name == "script"
-                    && let Some(script) = open_script.take()
+                    && let Some(script) = state.open_script.take()
                     && let Some(verified) = finalize_script_tag(script, manifest)?
                 {
                     verified_scripts.push(verified);
@@ -587,11 +1042,19 @@ pub fn audit_html_scripts(
         }
     }
 
-    if open_script.is_some() {
+    if state.open_script.is_some() {
         return Err(VerifyError::HtmlScriptViolation(
             "unterminated <script> element at EOF".to_owned(),
         ));
     }
+    if let Some(raw) = state.open_raw_elem {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "unterminated <{}> element at EOF",
+            raw.tag
+        )));
+    }
+
+    verify_wasm_html_dataset(&state, &verified_scripts, manifest)?;
 
     Ok(verified_scripts)
 }

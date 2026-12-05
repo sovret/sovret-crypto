@@ -433,6 +433,9 @@ fn wrap_recovery_backup_with_entropy<E: EntropySource>(
     payload.extend_from_slice(&tenant_id);
     payload.extend_from_slice(&recovery_version.to_be_bytes());
     let id_seed = store_identity_sk.to_seed_bytes();
+    if bool::from(id_seed.as_slice().ct_eq(&[0_u8; ED25519_SECRET_SEED_LEN])) {
+        return Err(CryptoError::InvalidSecretKey);
+    }
     payload.extend_from_slice(id_seed.as_ref());
     let key_count_u8 =
         u8::try_from(org_keys.len()).map_err(|_| CryptoError::InvalidRecoveryPayload)?;
@@ -534,6 +537,9 @@ fn parse_recovery_bundle_payload(
         return Err(CryptoError::InvalidRecoveryPayload);
     }
 
+    if bool::from(pt[26..58].ct_eq(&[0_u8; ED25519_SECRET_SEED_LEN])) {
+        return Err(CryptoError::InvalidRecoveryPayload);
+    }
     let (store_identity_sk, _) = Ed25519SigningKey::from_seed_slice(&pt[26..58])?;
     let key_count = usize::from(pt[58]);
     if key_count == 0
