@@ -1,891 +1,821 @@
-/* Sovret Buyer Tracking, Strict Zero-Knowledge Portal & E2EE Digital Delivery (portal.js)
- * Public AGPL-3.0 auditable client runtime (ADR-026, ADR-032).
- * Loaded ONLY on /portal pages; self-contained, strict CSP safe (zero eval, zero innerHTML),
- * performs 100% local WASM decryption and buffer wiping.
- */
+/* AGPL-3.0 */
 (() => {
-  "use strict";
-
-  const MAX_RCSTR_DOWNLOAD_BYTES = 33 * 1024 * 1024;
-  const LEGACY_PORTAL_TOKEN_KEY = "sovret_portal_token";
-
-  const doc = document, win = window, root = doc.documentElement, ds = root.dataset;
-  const byId = (id) => doc.getElementById(id);
-  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
-  const tenantIdHex = (ds.tenantIdHex || "").trim().toLowerCase(), privacyTierName = (ds.privacyTier || "").trim().toLowerCase();
-  const wasmJsPath = ds.wasmJsPath || "", wasmBinPath = ds.wasmBinPath || "";
-  const wasmJsIntegrity = (ds.wasmJsIntegrity || "").trim(), wasmBinIntegrity = (ds.wasmBinIntegrity || "").trim();
-  const isLoopbackHost = (h) => /^(?:127\.0\.0\.1|localhost|\[::1\])$/.test(h || "");
-  const sovretDevMode = win.location?.protocol === "http:" && isLoopbackHost(win.location?.hostname) && ds.sovretDevMode === "true";
-
-  let wasmPromise = null, activePortalToken = "", activeOrder = null, activeStrictAccountId = "", I18N = null;
-  const memCheckpoints = new Map();
-
-  function getStoreSlug() {
-    if (ds.storeSlug) return ds.storeSlug;
-    try { return new URLSearchParams(win.location.search || "").get("store") || ""; } catch { return ""; }
-  }
-
-  function portalTokenStorageKey() {
-    if (/^[0-9a-f]{32}$/.test(tenantIdHex)) return "sovret_portal_token:" + tenantIdHex;
-    const slug = String(getStoreSlug() || "").trim().toLowerCase();
-    if (slug) return "sovret_portal_token:slug:" + slug;
-    const host = String(win.location?.host || "").trim().toLowerCase();
-    return "sovret_portal_token:" + (host ? "host:" + host : "default");
-  }
-
-  function tokenStorage(op, token) {
-    try {
-      const s = win.sessionStorage;
-      if (!s) return "";
-      const k = portalTokenStorageKey();
-      const v = op === "get" ? (s.getItem(k) || "").trim() : "";
-      if (op === "set") s.setItem(k, String(token));
-      else if (op === "del") s.removeItem?.(k);
-      s.removeItem?.(LEGACY_PORTAL_TOKEN_KEY);
-      return v;
-    } catch { return ""; }
-  }
-
-  function storeQuery(extra) {
-    const params = new URLSearchParams(), slug = getStoreSlug();
-    if (slug) params.set("store", slug);
-    if (extra) for (const [k, v] of Object.entries(extra)) if (v != null && v !== "") params.set(k, String(v));
-    const qs = params.toString();
-    return qs ? "?" + qs : "";
-  }
-
-  const tierRank = (name) => ({ legacy: 1, enhanced: 2, strict: 3 }[String(name || "").trim().toLowerCase()] || 0);
-  function parsePrivacyTier(name) {
-    const r = tierRank(name);
-    if (r > 0) return r;
-    throw new Error("unknown or missing store privacy tier");
-  }
-  const findStrictIdInput = (scope) => (scope || doc).querySelector("input[data-sovret-field='strict_account_id'], #portal-strict-id, input[name='strict_account_id']");
-  const bytesToHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  function hexToBytes(hex) {
-    const clean = String(hex || "").trim();
-    if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) throw new Error("invalid hex payload");
-    const out = new Uint8Array(clean.length / 2);
-    for (let i = 0; i < out.length; i += 1) out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-    return out;
-  }
-
-  const getLang = () => String(root.lang || root.getAttribute?.("lang") || "").trim();
-  const getLocale = () => getLang() || (typeof navigator !== "undefined" && navigator.language) || "en";
-
-  function readI18n() {
-    if (I18N !== null) return I18N;
-    const el = byId("sovret-i18n");
-    if (el) {
-      try { const p = JSON.parse(el.textContent || ""); I18N = p && typeof p === "object" && !Array.isArray(p) ? p : {}; } catch { I18N = {}; }
-      return I18N;
-    }
-    return doc.readyState !== "loading" ? (I18N = {}) : {};
-  }
-
-  function t(key, fallback, vars) {
-    const d = readI18n(), s = own(d, key) && typeof d[key] === "string" && d[key] ? d[key] : fallback;
-    return vars ? String(s).replace(/\{\$?(\w+)\}/g, (m, k) => (own(vars, k) ? String(vars[k]) : m)) : s;
-  }
-  const tp = (k, fb, v) => t("portal." + k, fb, v);
-  const pMuted = (txt, extra) => mkEl("p", extra ? { class: "sv-muted", ...extra } : { class: "sv-muted" }, txt);
-  const fetchSame = (url, opts) => fetch(url, { ...(opts || {}), credentials: "same-origin", redirect: "error" });
-
-  function formatMoney(minor, currency) {
-    const n = Number(minor);
-    if (!Number.isFinite(n)) return "";
-    const cur = String(currency || "EUR").trim().toUpperCase(), loc = getLocale();
-    if (typeof Intl !== "undefined" && Intl.NumberFormat) {
-      try {
-        const nf = new Intl.NumberFormat(loc, { style: "currency", currency: cur }), defD = nf.resolvedOptions().maximumFractionDigits;
-        const d = cur === "HUF" ? 2 : cur === "IQD" ? 3 : defD;
-        return (d === defD ? nf : new Intl.NumberFormat(loc, { style: "currency", currency: cur, minimumFractionDigits: d, maximumFractionDigits: d })).format(d ? n / 10 ** d : Math.round(n));
-      } catch {}
-    }
-    return (n < 0 ? "-" : "") + (Math.abs(n) / 100).toFixed(2) + (cur ? " " + cur : "");
-  }
-
-  function formatDateShort(raw) {
-    if (!raw) return "";
-    const ms = Date.parse(String(raw));
-    if (!Number.isFinite(ms)) return String(raw);
-    const d = new Date(ms);
-    if (typeof Intl !== "undefined" && Intl.DateTimeFormat) {
-      try { return new Intl.DateTimeFormat(getLocale(), { dateStyle: "medium", timeStyle: "short" }).format(d); } catch {}
-    }
-    return d.toISOString().replace("T", " ").slice(0, 16) + " UTC";
-  }
-
-  function sanitizeDownloadFilename(raw, fallback) {
-    const c = String(raw || "").replace(/[\u0000-\u001f\u007f\\/]+/g, "_").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/\.{2,}/g, "_").replace(/^[._]+|[._]+$/g, "").slice(0, 128);
-    return c && c !== "." && c !== ".." ? c : fallback;
-  }
-
-  function resolveSameOriginHref(rawUrl, requireWasmAssetExt) {
-    const origin = win.location.origin, raw = String(rawUrl || "").trim();
-    if (!origin || origin === "null") throw new Error("opaque origin rejected");
-    if (!raw || raw.includes("\\")) throw new Error("invalid same-origin path");
-    if (requireWasmAssetExt && /[?#]|\.\./.test(raw)) throw new Error("unpinned WASM path rejected");
-    const r = new URL(raw, origin);
-    if (r.origin !== origin || !/^https?:$/.test(r.protocol) || !r.pathname.startsWith("/") || r.pathname.startsWith("//")) throw new Error("cross-origin URL rejected");
-    if (requireWasmAssetExt) {
-      const ext = typeof requireWasmAssetExt === "string" ? requireWasmAssetExt : "";
-      if (r.search || r.hash || (ext && !r.pathname.endsWith(ext)) || !/^\/assets\/v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\/[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(r.pathname)) {
-        throw new Error("unpinned WASM asset path rejected");
-      }
-    }
-    return r.href;
-  }
-
-  function parseSriIntegrity(rawIntegrity, label) {
-    const raw = String(rawIntegrity || "").trim();
-    if (!raw) return null;
-    const m = raw.match(/^(sha384|sha256)-([A-Za-z0-9+/]+=*)$/);
-    if (!m) throw new Error("invalid WASM SRI format (" + label + ")");
-    let bin;
-    try { bin = atob(m[2]); } catch { throw new Error("invalid WASM SRI base64 (" + label + ")"); }
-    if (bin.length !== (m[1] === "sha384" ? 48 : 32)) throw new Error("invalid WASM SRI length (" + label + ")");
-    return { raw, alg: m[1] === "sha384" ? "SHA-384" : "SHA-256", expected: Uint8Array.from(bin, (c) => c.charCodeAt(0)) };
-  }
-
-  async function verifySubresourceIntegrity(arrayBuf, sri, label) {
-    if (typeof win.crypto?.subtle?.digest !== "function") throw new Error("WebCrypto unavailable for WASM SRI (" + label + ")");
-    const actual = new Uint8Array(await win.crypto.subtle.digest(sri.alg, arrayBuf));
-    let diff = actual.length ^ sri.expected.length;
-    for (let i = 0; i < actual.length; i += 1) diff |= actual[i] ^ sri.expected[i];
-    if (diff !== 0) throw new Error("WASM SRI mismatch (" + label + ")");
-  }
-
-  function mkEl(tag, attrs, text) {
-    const n = doc.createElement(tag);
-    if (attrs) for (const [k, v] of Object.entries(attrs)) if (v != null) n.setAttribute(k, String(v));
-    if (text !== undefined) n.textContent = String(text);
-    return n;
-  }
-
-  function classifyDownloadUrl(rawUrl) {
-    const origin = win.location.origin, raw = String(rawUrl || "").trim();
-    if (!origin || origin === "null") throw new Error("Blocked download from opaque origin.");
-    if (!raw || raw.length > 4096 || raw.includes("\\") || raw.startsWith("//") || /[\u0000-\u001f\u007f]/.test(raw)) throw new Error("Blocked unsafe download URL.");
-    const r = new URL(raw, origin);
-    if (r.username || r.password) throw new Error("Blocked download URL credentials.");
-    if (r.origin === origin) {
-      if ((r.protocol !== "https:" && r.protocol !== "http:") || !r.pathname.startsWith("/") || r.pathname.startsWith("//")) throw new Error("Blocked unsafe same-origin path.");
-      return { kind: "same-origin", href: r.href };
-    }
-    if (r.protocol === "https:" || (sovretDevMode && r.protocol === "http:" && isLoopbackHost(r.hostname))) return { kind: "presigned-https", href: r.href };
-    throw new Error("Blocked non-HTTPS cross-origin download URL.");
-  }
-
-  const safeExternalOrSameOriginHref = (rawUrl) => { try { return classifyDownloadUrl(rawUrl).href; } catch { return null; } };
-
-  function extractAiReply(aiReply) {
-    if (!aiReply) return null;
-    if (typeof aiReply === "string") { const s = aiReply.trim(); return s ? { text: s, createdAt: null } : null; }
-    if (typeof aiReply === "object" && !Array.isArray(aiReply)) {
-      const raw = aiReply.plaintext_body ?? aiReply.reply_text ?? aiReply.reply ?? aiReply.text ?? aiReply.body ?? "", s = typeof raw === "string" ? raw.trim() : "";
-      return s ? { text: s, createdAt: typeof aiReply.created_at === "string" ? aiReply.created_at : null } : null;
-    }
-    return null;
-  }
-
-  function extractApiError(j, fallback) {
-    if (j && typeof j === "object") for (const k of ["detail", "title"]) if (typeof j[k] === "string" && j[k].trim()) return j[k].trim();
-    return fallback;
-  }
-
-  async function fetchSameOriginJson(pathWithQuery, opts) {
-    const resp = await fetchSame(resolveSameOriginHref(pathWithQuery, false), opts);
-    return { resp, data: await resp.json().catch(() => ({})) };
-  }
-
-  const loadMod = (href, sri) => new Promise((res, rej) => {
-    const m = doc.head || doc.documentElement, el = m && mkEl("script", { type: "module", integrity: sri.raw, crossorigin: "anonymous" });
-    if (!el || !("integrity" in el)) return rej(new Error("script SRI unsupported"));
-    el.addEventListener("load", () => res(), { once: true });
-    el.addEventListener("error", () => { try { el.remove(); } catch {} rej(new Error("WASM JS SRI failed")); }, { once: true });
-    el.setAttribute("src", href); m.appendChild(el);
-  });
-
-  async function loadCryptoWasm() {
-    if (!wasmPromise) {
-      wasmPromise = (async () => {
-        const jsHref = resolveSameOriginHref(wasmJsPath, ".js"), binHref = resolveSameOriginHref(wasmBinPath, ".wasm");
-        if (new URL(jsHref).pathname.replace(/\/[^/]+$/, "") !== new URL(binHref).pathname.replace(/\/[^/]+$/, "")) throw new Error("WASM release dir mismatch");
-        const jsSri = parseSriIntegrity(wasmJsIntegrity, "wasm-js"), binSri = parseSriIntegrity(wasmBinIntegrity, "wasm-bin");
-        if ((!jsSri || !binSri) && (!sovretDevMode || jsSri || binSri)) throw new Error("missing WASM SRI hash");
-        if (jsSri) await loadMod(jsHref, jsSri);
-        const mod = await import(jsHref);
-        const r = await fetchSame(binHref, binSri ? { integrity: binSri.raw } : undefined);
-        if (!r.ok) throw new Error("WASM binary fetch failed (" + r.status + ")");
-        const b = await r.arrayBuffer();
-        if (binSri) await verifySubresourceIntegrity(b, binSri, "wasm-bin");
-        await mod.default({ module_or_path: b });
-        return mod;
-      })().catch((err) => { wasmPromise = null; throw err; });
-    }
-    return wasmPromise;
-  }
-
-  async function fetchVerifiedStoreKeys(wasm) {
-    if (!/^[0-9a-f]{32}$/.test(tenantIdHex)) throw new Error("invalid 32-hex store tenant ID");
-    const storageKey = "sovret_skl_checkpoint:" + tenantIdHex;
-    let storedPin = memCheckpoints.get(tenantIdHex) || null;
-    try { const v = win.localStorage?.getItem(storageKey); if (v) storedPin = v; } catch {}
-    const datasetPin = String(ds.sklCheckpointJson || "").trim() || null;
-    const resp = await fetchSame(resolveSameOriginHref("/.well-known/sovret-skl.json" + storeQuery(), false));
-    if (!resp.ok) throw new Error("failed to fetch store SKL");
-    const sklText = await resp.text();
-    if (storedPin && datasetPin && storedPin !== datasetPin) wasm.verify_skl_json(tenantIdHex, sklText, datasetPin);
-    const verified = JSON.parse(wasm.verify_skl_json(tenantIdHex, sklText, storedPin || datasetPin));
-    if (!verified || !Number.isInteger(verified.latest_seq) || verified.latest_seq < 0 || !/^[0-9a-f]{64}$/i.test(verified.latest_entry_hash_hex || "") || !/^[0-9a-f]{64}$/i.test(verified.current_identity_pk_hex || "")) {
-      throw new Error("verified SKL missing checkpoint fields");
-    }
-    const nextPin = JSON.stringify({ seq: verified.latest_seq, entry_hash_hex: verified.latest_entry_hash_hex, identity_ed25519_pk_hex: verified.current_identity_pk_hex });
-    memCheckpoints.set(tenantIdHex, nextPin);
-    try { win.localStorage?.setItem(storageKey, nextPin); } catch {}
-    return verified;
-  }
-
-  async function readBoundedResponseBytes(resp, maxBytes) {
-    const errMsg = "encrypted download exceeds 33 MiB browser limit", cl = resp.headers?.get?.("content-length") ?? null;
-    if (cl !== null && cl !== "") {
-      const dec = Number.parseInt(cl, 10);
-      if (!Number.isFinite(dec) || dec < 0 || dec > maxBytes) { await resp.body?.cancel?.().catch(() => {}); throw new Error(errMsg); }
-    }
-    if (typeof resp.body?.getReader === "function") {
-      const reader = resp.body.getReader(), chunks = [];
-      let total = 0;
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
-          total += chunk.byteLength;
-          if (total > maxBytes) { await reader.cancel().catch(() => {}); throw new Error(errMsg); }
-          chunks.push(chunk);
-        }
-      } finally { reader.releaseLock(); }
-      const out = new Uint8Array(total);
-      let off = 0;
-      for (const c of chunks) { out.set(c, off); off += c.byteLength; }
-      return out;
-    }
-    const buf = await resp.arrayBuffer();
-    if (buf.byteLength > maxBytes) throw new Error(errMsg);
-    return new Uint8Array(buf);
-  }
-
-  const FIELD_LABELS = { street: "Street Address", state_region: "State / Region", state: "State / Region", destination_country: "Country" };
-  const humanizeKey = (key) => tp("field." + key, own(FIELD_LABELS, key) ? FIELD_LABELS[key] : String(key || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()));
-
-  function renderDecryptedOrderDetails(outEl, rawText) {
-    outEl.replaceChildren();
-    let parsed = null;
-    try { parsed = JSON.parse(rawText); } catch {}
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const dl = mkEl("dl", { class: "sv-kv-list" });
-      for (const [k, v] of Object.entries(parsed)) {
-        if (v === null || v === undefined || String(v).trim() === "") continue;
-        const row = mkEl("div", { class: "sv-kv-row" });
-        row.append(mkEl("dt", null, humanizeKey(k)), mkEl("dd", null, typeof v === "object" ? JSON.stringify(v) : v));
-        dl.appendChild(row);
-      }
-      outEl.appendChild(dl.children.length ? dl : pMuted(tp("no_recipient_details", "No recipient details stored in this envelope.")));
-    } else outEl.appendChild(mkEl("pre", { class: "sovret-portal-json" }, rawText));
-    outEl.hidden = false;
-  }
-
-  async function decryptStrictRcencText(envHex, accountIdRaw, resIdHex, kind, tierName, schemaVer, keyVer) {
-    const tierByte = parsePrivacyTier(tierName), wasm = await loadCryptoWasm();
-    const pt = wasm.decrypt_rcenc_strict_customer(hexToBytes(envHex), wasm.validate_strict_account_id(accountIdRaw), tenantIdHex, resIdHex, kind, tierByte, schemaVer, keyVer);
-    try { return new TextDecoder("utf-8", { fatal: true }).decode(pt); } finally { wasm.wipe_bytes(pt); }
-  }
-
-  async function decryptStrictOrderPanel(panel, accountIdRaw) {
-    const statusEl = panel.querySelector("[data-sovret-portal-status]"), outEl = panel.querySelector("[data-sovret-portal-decrypted]");
-    const envelopeHex = panel.dataset.envelopeHex || "", orderIdHex = (panel.dataset.orderIdHex || "").trim().toLowerCase();
-    const keyVersion = Number.parseInt(panel.dataset.keyVersion || "1", 10) || 1;
-    if (!envelopeHex || !orderIdHex || !outEl) return;
-    if (statusEl) statusEl.textContent = tp("decrypting_order", "Decrypting order in WebAssembly...");
-    try {
-      renderDecryptedOrderDetails(outEl, await decryptStrictRcencText(envelopeHex, accountIdRaw, orderIdHex, 1, panel.dataset.privacyTier || privacyTierName, 1, keyVersion));
-      if (statusEl) statusEl.textContent = tp("order_decrypted", "Order decrypted locally (keys never left your browser).");
-    } catch (err) {
-      if (statusEl) statusEl.textContent = tp("decryption_failed", "Decryption failed: {error}", { error: String(err.message || err) });
-    }
-  }
-
-  async function copyToClipboard(text, statusEl, msg) {
-    if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); if (statusEl) statusEl.textContent = msg; }
-  }
-
-  const licCopiedMsg = () => tp("license_copied", "License key copied to clipboard.");
-
-  async function decryptLicenseKeyCard(card, accountIdRaw) {
-    const statusEl = card.querySelector("[data-sovret-license-status]"), revealEl = card.querySelector("[data-sovret-license-plaintext]");
-    const copyBtn = card.querySelector("[data-sovret-copy-license]"), saveBtn = card.querySelector("[data-sovret-save-license]");
-    const envelopeHex = card.dataset.licenseEnvelopeHex || "", resourceIdHex = (card.dataset.orderIdHex || card.dataset.resourceIdHex || "").trim().toLowerCase();
-    const envelopeKind = Number.parseInt(card.dataset.envelopeKind || "1", 10) || 1;
-    const schemaVersion = Number.parseInt(card.dataset.schemaVersion || "2", 10) || 2;
-    const customerKeyVersion = Number.parseInt(card.dataset.customerKeyVersion || "1", 10) || 1;
-    if (!envelopeHex || !resourceIdHex || !revealEl) return;
-    if (statusEl) statusEl.textContent = tp("decrypting_license", "Decrypting license key locally...");
-    try {
-      const keyText = await decryptStrictRcencText(envelopeHex, accountIdRaw, resourceIdHex, envelopeKind, card.dataset.privacyTier || privacyTierName, schemaVersion, customerKeyVersion);
-      revealEl.textContent = keyText; revealEl.hidden = false;
-      if (copyBtn) { copyBtn.hidden = false; copyBtn.onclick = () => copyToClipboard(keyText, statusEl, licCopiedMsg()); }
-      if (saveBtn) {
-        saveBtn.hidden = false;
-        const safeBase = sanitizeDownloadFilename(card.dataset.filename || "license-key", "license-key");
-        saveBtn.onclick = () => {
-          const url = URL.createObjectURL(new Blob([keyText, "\n"], { type: "text/plain;charset=utf-8" })), a = mkEl("a", { href: url });
-          a.download = safeBase.endsWith(".txt") ? safeBase : safeBase + ".txt";
-          a.click();
-          win.setTimeout(() => URL.revokeObjectURL(url), 1000);
-        };
-      }
-      if (statusEl) statusEl.textContent = tp("decrypted_wasm", "Decrypted locally in WebAssembly.");
-    } catch (err) {
-      if (statusEl) statusEl.textContent = tp("license_decrypt_failed", "Could not decrypt license key: {error}", { error: String(err.message || err) });
-    }
-  }
-
-  async function decryptE2eePortalMessage(msgEl, accountIdRaw) {
-    const envelopeHex = msgEl.dataset.envelopeHex || "", orderIdHex = (msgEl.dataset.orderIdHex || "").trim().toLowerCase();
-    const keyVersion = Number.parseInt(msgEl.dataset.keyVersion || "1", 10) || 1;
-    if (!envelopeHex || !orderIdHex) return;
-    try {
-      msgEl.textContent = await decryptStrictRcencText(envelopeHex, accountIdRaw, orderIdHex, 3, msgEl.dataset.privacyTier || privacyTierName, 1, keyVersion);
-      msgEl.className = "sv-message-body";
-    } catch {}
-  }
-
-  function unwrapFileDekGrant(wasm, grantHex, canonicalId, orderIdHex, tierByte, grantSchemaVer, custKeyVer) {
-    const pt = wasm.decrypt_rcenc_strict_customer(hexToBytes(grantHex), canonicalId, tenantIdHex, orderIdHex, 1, tierByte, grantSchemaVer, custKeyVer);
-    try {
-      if (pt.byteLength === 32) return { fileDek: pt.slice(), fileIdHex: "", filename: "" };
-      const p = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(pt).trim());
-      const dekHex = p && typeof p === "object" ? String(p.file_dek_hex || "").trim() : "";
-      if (!/^[0-9a-fA-F]{64}$/.test(dekHex)) throw new Error("invalid FileDEK grant");
-      const fId = String(p.file_id_hex || p.digital_asset_id_hex || "").replace(/-/g, "").trim().toLowerCase();
-      return { fileDek: hexToBytes(dekHex), fileIdHex: /^[0-9a-f]{32}$/.test(fId) ? fId : "", filename: typeof p.filename === "string" ? p.filename.trim() : "" };
-    } finally { wasm.wipe_bytes(pt); }
-  }
-
-  const fetchClassifiedDownload = (dlInfo) =>
-    dlInfo.kind === "same-origin"
-      ? fetch(dlInfo.href, { credentials: "same-origin", redirect: "error", headers: activePortalToken ? { "X-Sovret-Portal-Token": activePortalToken } : {} })
-      : fetch(dlInfo.href, { credentials: "omit", redirect: "error" });
-
-  async function decryptDigitalFileButton(btn, accountIdRaw) {
-    const statusEl = byId(btn.dataset.statusId || ""), rawUrl = (btn.dataset.downloadUrl || "").trim();
-    let grantHex = (btn.dataset.fileDekGrantHex || "").trim(), fileIdHex = (btn.dataset.fileIdHex || "").trim().toLowerCase();
-    const orderIdHex = (btn.dataset.orderIdHex || fileIdHex || "").trim().toLowerCase();
-    let safeName = sanitizeDownloadFilename(btn.dataset.filename || "download.bin", "download.bin");
-    const custVer = Number.parseInt(btn.dataset.customerKeyVersion || btn.dataset.keyVersion || "1", 10) || 1;
-    const grantSchemaVer = Number.parseInt(btn.dataset.grantSchemaVersion || "3", 10) || 3;
-    const streamKind = Number.parseInt(btn.dataset.envelopeKind || "3", 10) || 3, streamSchemaVer = Number.parseInt(btn.dataset.schemaVersion || "1", 10) || 1;
-    if (!rawUrl && !grantHex) return;
-
-    let dlInfo = null;
-    if (rawUrl) {
-      try { dlInfo = classifyDownloadUrl(rawUrl); }
-      catch { if (statusEl) statusEl.textContent = tp("download_blocked", "Blocked unsafe or cross-origin encrypted download."); return; }
-    }
-    btn.disabled = true;
-    if (statusEl) statusEl.textContent = dlInfo ? tp("downloading_rcstr", "Downloading and decrypting RCSTR file...") : tp("decrypting_dek", "Decrypting E2EE FileDEK grant...");
-    let grant = null;
-    try {
-      const tierByte = parsePrivacyTier(btn.dataset.privacyTier || privacyTierName), wasm = await loadCryptoWasm(), canonicalId = wasm.validate_strict_account_id(accountIdRaw);
-      let encBytes = null;
-      if (dlInfo) {
-        let resp = await fetchClassifiedDownload(dlInfo);
-        if (!resp.ok) throw new Error("download failed (" + resp.status + ")");
-        const ct = resp.headers && resp.headers.get ? String(resp.headers.get("content-type") || "").toLowerCase() : "";
-        if (dlInfo.kind === "same-origin" && ct.includes("application/json")) {
-          const tk = await resp.json().catch(() => ({}));
-          if (tk.encrypted_delivery_rcenc_hex && !grantHex) grantHex = String(tk.encrypted_delivery_rcenc_hex).trim();
-          if (tk.display_filename) safeName = sanitizeDownloadFilename(tk.display_filename, safeName);
-          if (tk.digital_asset_id && !fileIdHex) fileIdHex = String(tk.digital_asset_id).replace(/-/g, "").toLowerCase();
-          resp = tk.download_url ? await fetchClassifiedDownload(classifyDownloadUrl(tk.download_url)) : null;
-          if (resp && !resp.ok) throw new Error("presigned download failed (" + resp.status + ")");
-        }
-        if (resp) encBytes = await readBoundedResponseBytes(resp, MAX_RCSTR_DOWNLOAD_BYTES);
-      }
-      if (grantHex) {
-        grant = unwrapFileDekGrant(wasm, grantHex, canonicalId, orderIdHex, tierByte, grantSchemaVer, custVer);
-        if (grant.fileIdHex) fileIdHex = grant.fileIdHex;
-        if (grant.filename) safeName = sanitizeDownloadFilename(grant.filename, safeName);
-      }
-      if (!encBytes) {
-        if (grant) { if (statusEl) statusEl.textContent = tp("dek_verified", "E2EE FileDEK grant decrypted and verified locally."); return; }
-        throw new Error("no encrypted file payload");
-      }
-      if (!fileIdHex) throw new Error("missing file ID");
-
-      const ptBytes = grant && typeof wasm.decrypt_rcstr_with_file_dek === "function"
-        ? wasm.decrypt_rcstr_with_file_dek(encBytes, grant.fileDek, tenantIdHex, fileIdHex)
-        : wasm.decrypt_rcstr_strict_customer(encBytes, canonicalId, tenantIdHex, fileIdHex, streamKind, tierByte, streamSchemaVer, custVer);
-      let blob;
-      try { blob = new Blob([ptBytes], { type: "application/octet-stream" }); } finally { wasm.wipe_bytes(ptBytes); }
-      const url = URL.createObjectURL(blob), a = mkEl("a", { href: url });
-      a.download = safeName; a.click();
-      win.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      if (statusEl) statusEl.textContent = tp("decrypted_saved", "Decrypted and saved locally.");
-    } catch (err) {
-      if (statusEl) statusEl.textContent = tp("decrypt_failed", "Decrypt failed: {error}", { error: String(err.message || err) });
-    } finally {
-      if (grant && grant.fileDek) {
-        try { const w = await wasmPromise; if (w && w.wipe_bytes) w.wipe_bytes(grant.fileDek); else grant.fileDek.fill(0); } catch { grant.fileDek.fill(0); }
-      }
-      btn.disabled = false;
-    }
-  }
-
-  function wireUnlockForm(formEl) {
-    if (!formEl || formEl.dataset.sovretWired === "true") return;
-    formEl.dataset.sovretWired = "true";
-    formEl.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const input = findStrictIdInput(formEl), accountId = (input ? input.value.trim() : "") || activeStrictAccountId;
-      if (!accountId) return;
-      activeStrictAccountId = accountId;
-      if (input) input.value = "";
-      const orderPanel = byId("sovret-portal-order-panel");
-      if (orderPanel) await decryptStrictOrderPanel(orderPanel, accountId);
-      for (const card of doc.querySelectorAll("[data-sovret-license-card]")) await decryptLicenseKeyCard(card, accountId);
-      for (const msgEl of doc.querySelectorAll("[data-sovret-e2ee-msg]")) await decryptE2eePortalMessage(msgEl, accountId);
-      for (const btn of doc.querySelectorAll("[data-sovret-e2ee-file-btn]")) { btn.disabled = false; btn.dataset.unlockedAccountReady = "true"; }
-    });
-    const submitBtn = formEl.querySelector("button[type='submit']");
-    if (submitBtn) submitBtn.disabled = false;
-  }
-
-  function computeMilestoneStage(statusRaw) {
-    const s = String(statusRaw || "").toLowerCase();
-    if (/^(?:cancelled|canceled|refunded)$/.test(s)) return -1;
-    if (/^(?:delivered|fulfilled|completed)$/.test(s)) return 3;
-    if (/^(?:shipped|partially_fulfilled|ready|in_transit)$/.test(s)) return 2;
-    return /^(?:paid|processing|partially_refunded)$/.test(s) ? 1 : 0;
-  }
-
-  function humanizeStatus(statusRaw) {
-    const raw = String(statusRaw || "pending_payment").trim().toLowerCase(), norm = raw === "canceled" ? "cancelled" : raw;
-    return tp("status." + norm, norm.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()));
-  }
-
-  function appendMessageItem(listEl, msg, orderIdHex, orderTier, keyVersion, isLocalEcho) {
-    const emptyEl = listEl.querySelector("[data-sovret-messages-empty]");
-    if (emptyEl) emptyEl.remove();
-    const isStrict = orderTier === "strict" || privacyTierName === "strict";
-    const senderRaw = String(msg.sender || "buyer").toLowerCase(), senderType = String(msg.sender_type || "").trim().toLowerCase();
-    const plainRaw = msg.plaintext_body || msg.body, hasAiPrefix = typeof plainRaw === "string" && plainRaw.startsWith("[AI Assistant] ");
-    const isAi = !isStrict && (msg.is_ai === true || senderType === "ai" || senderType === "ai_assistant" || senderRaw === "ai" || (senderRaw === "system" && hasAiPrefix));
-    const item = mkEl("article", { class: "sv-message-item", "data-sender": isAi ? "ai" : undefined });
-    const meta = mkEl("div", { class: "sv-message-meta" });
-    meta.appendChild(mkEl("strong", null, isAi ? tp("sender_ai", "AI Assistant") : senderRaw === "buyer" || senderRaw === "customer" ? tp("sender_you", "You") : senderRaw === "system" ? tp("sender_system", "System") : tp("sender_store", "Store")));
-    if (msg.created_at) meta.appendChild(mkEl("span", { class: "sv-muted" }, " \u00b7 " + formatDateShort(msg.created_at)));
-
-    const plain = isAi && hasAiPrefix ? plainRaw.slice(15) : plainRaw, encHex = msg.encrypted_body_rcenc_hex || msg.encrypted_body_hex;
-    const e2eeAttrs = { class: "sv-muted", "data-sovret-e2ee-msg": "", "data-envelope-hex": encHex, "data-order-id-hex": orderIdHex, "data-key-version": keyVersion, "data-privacy-tier": orderTier };
-    const msgRemoved = () => pMuted(tp("msg_removed", "[Message removed]"));
-    let bodyEl;
-    if (isStrict) {
-      if (isLocalEcho === true && (senderRaw === "buyer" || senderRaw === "customer") && plain) bodyEl = mkEl("p", { class: "sv-message-body" }, plain);
-      else if (encHex) bodyEl = mkEl("p", e2eeAttrs, tp("msg_encrypted_strict", "Encrypted message \u2014 unlock with your Strict Account ID above to read."));
-      else if (plain) bodyEl = pMuted(tp("msg_strict_blocked", "Blocked unencrypted message in Strict privacy mode."), { role: "alert", "data-sovret-strict-plaintext-blocked": "true" });
-      else bodyEl = msgRemoved();
-    } else if (plain) bodyEl = mkEl("p", { class: "sv-message-body" }, plain);
-    else if (encHex) bodyEl = mkEl("p", e2eeAttrs, tp("msg_e2ee_sent", "End-to-end encrypted message sent to store."));
-    else bodyEl = msgRemoved();
-    item.append(meta, bodyEl);
-    listEl.appendChild(item);
-  }
-
-  function renderLivePortalOrder(liveRoot, order) {
-    liveRoot.replaceChildren();
-    const cur = String(order.currency || "EUR").toUpperCase(), pageRank = tierRank(privacyTierName);
-    const rTier = order?.privacy_tier != null ? String(order.privacy_tier).trim().toLowerCase() : "", rRank = rTier ? tierRank(rTier) : 0;
-    const mkCard = (title, id, tag = "section", cls = "sv-card sv-portal-card") => {
-      const card = mkEl(tag, { id, class: cls }), body = mkEl("div", { class: "sv-card-body" });
-      if (title) body.appendChild(mkEl("h3", null, title));
-      card.appendChild(body);
-      return [card, body];
-    };
-    const mkField = (id, label, ctrl) => {
-      const w = mkEl("div", { class: "sv-field" });
-      w.append(mkEl("label", id ? { for: id } : null, label), ctrl);
-      return w;
-    };
-    const secCls = "sv-btn sv-btn-secondary sv-hit", priCls = "sv-btn sv-hit";
-    if (pageRank === 0 || (rTier && rRank === 0) || (rRank > 0 && rRank < pageRank)) {
-      const [errCard, errBody] = mkCard(tp("security_failed", "Security Verification Failed"));
-      errBody.appendChild(pMuted(tp("tier_downgrade_refused", "Refusing to render order: server reported a lower or invalid privacy tier than this store requires."), { role: "alert", "data-sovret-tier-downgrade-error": "true" }));
-      liveRoot.appendChild(errCard); liveRoot.hidden = false; return;
-    }
-    const eRank = Math.max(pageRank, rRank), orderTier = eRank === 3 ? "strict" : eRank === 2 ? "enhanced" : "legacy";
-    const isStrict = orderTier === "strict" || privacyTierName === "strict", isLegacy = orderTier === "legacy" && privacyTierName === "legacy";
-    const orderIdHex = String(order.order_id_hex || String(order.order_id || "").replace(/-/g, "")).trim().toLowerCase(), keyVersion = Number(order.key_version) || 1;
-    const waitAppr = tp("awaiting_staff_approval", "Awaiting Staff E2EE Approval");
-    const needId = tp("unlock_strict_first", "Unlock your Strict Account ID above first.");
-    const humanReq = tp("human_requested", "Human Support Requested");
-
-    const [hCard, hBody] = mkCard(), topRow = mkEl("div", { class: "sv-header-row" });
-    topRow.append(mkEl("h2", null, tp("order_heading", "Order {order}", { order: String(order.order_number || order.order_id || "") })), mkEl("span", { class: "sv-badge" }, humanizeStatus(order.status)));
-    hBody.appendChild(topRow);
-    if (order.created_at) hBody.appendChild(pMuted(tp("placed_at", "Placed {date}", { date: formatDateShort(order.created_at) })));
-    const stage = computeMilestoneStage(order.status);
-    if (stage >= 0) {
-      const ol = mkEl("ol", { class: "sv-stepper", "aria-label": tp("milestones_aria", "Order milestones") });
-      [tp("step_placed", "Order Placed"), tp("step_paid", "Paid"), tp("step_shipped", "Shipped / Ready"), tp("step_delivered", "Delivered")].forEach((lbl, idx) => {
-        const state = idx < stage ? "done" : idx === stage ? "active" : "pending";
-        ol.appendChild(mkEl("li", { class: "sv-step", "data-state": state, "aria-current": state === "active" ? "step" : undefined }, (state === "done" ? "\u2713 " : "") + lbl));
-      });
-      hBody.appendChild(ol);
-    }
-    if (order.invoice_pdf_url) {
-      try { const p = mkEl("p"); p.appendChild(mkEl("a", { class: secCls, href: resolveSameOriginHref(order.invoice_pdf_url, false) }, tp("download_invoice", "Download VAT Invoice (PDF)"))); hBody.appendChild(p); } catch {}
-    }
-    liveRoot.appendChild(hCard);
-
-    const pmObj = (order.payment && typeof order.payment === "object" ? order.payment : null) || (order.payment_method && typeof order.payment_method === "object" ? order.payment_method : null);
-    const pmName = pmObj?.display_name || pmObj?.name || pmObj?.label || order.payment_method_label || order.payment_method_name || "";
-    const pmInst = pmObj?.instructions || order.payment_instructions || "", pmRef = pmObj?.reference || order.payment_reference || "";
-    const pmUrl = safeExternalOrSameOriginHref(pmObj?.checkout_url || pmObj?.payment_url || order.checkout_redirect_url || order.payment_url || "");
-    if (pmName || pmInst || pmRef || pmUrl) {
-      const [payCard, payBody] = mkCard(tp("payment_details", "Payment Details"));
-      if (pmName) { const p = mkEl("p"); p.appendChild(mkEl("strong", null, pmName)); payBody.appendChild(p); }
-      if (pmRef) payBody.appendChild(mkEl("p", null, tp("payment_reference", "Reference: {ref}", { ref: String(pmRef) })));
-      if (pmInst) payBody.appendChild(mkEl("p", { class: "sv-muted sv-pre-wrap" }, pmInst));
-      if (pmUrl) { const p = mkEl("p"); p.appendChild(mkEl("a", { class: priCls, href: pmUrl, rel: "noopener noreferrer" }, tp("open_payment_link", "Open Payment Link"))); payBody.appendChild(p); }
-      liveRoot.appendChild(payCard);
-    }
-
-    const ships = Array.isArray(order.shipments) ? order.shipments
-      : order.shipment && typeof order.shipment === "object" ? [order.shipment]
-      : order.tracking_number || order.tracking_url ? [{ carrier_code: order.carrier_code || order.carrier || "", tracking_number: order.tracking_number || "", tracking_url: order.tracking_url || "", status: order.shipment_status || order.status || "", shipped_at: order.shipped_at || null }] : [];
-    if (ships.length) {
-      const [sCard, sBody] = mkCard(tp("shipment_tracking", "Shipment Tracking"));
-      for (const sh of ships) {
-        const row = mkEl("div", { class: "sv-shipment-row" }), parts = [];
-        if (sh.carrier_code || sh.carrier) parts.push(String(sh.carrier_code || sh.carrier).toUpperCase());
-        if (sh.tracking_number) parts.push(tp("tracking_number", "Tracking #{number}", { number: String(sh.tracking_number) }));
-        if (sh.status) parts.push("(" + humanizeStatus(sh.status) + ")");
-        row.appendChild(mkEl("p", null, parts.join(" \u00b7 ") || tp("shipment_prepared", "Shipment prepared")));
-        if (sh.shipped_at) row.appendChild(pMuted(tp("shipped_at", "Shipped {date}", { date: formatDateShort(sh.shipped_at) })));
-        const safeTrack = safeExternalOrSameOriginHref(sh.tracking_url);
-        if (safeTrack) row.appendChild(mkEl("a", { class: secCls, href: safeTrack, rel: "noopener noreferrer" }, tp("track_shipment", "Track Shipment")));
-        sBody.appendChild(row);
-      }
-      liveRoot.appendChild(sCard);
-    }
-
-    const [iCard, iBody] = mkCard(tp("order_summary", "Order Summary"));
-    const lineItems = Array.isArray(order.items) ? order.items : Array.isArray(order.lines) ? order.lines : [], itemFb = tp("col_item", "Item");
-    if (lineItems.length) {
-      const wrap = mkEl("div", { class: "sv-table-wrap" }), table = mkEl("table", { class: "sv-table" }), thead = mkEl("thead"), htr = mkEl("tr"), tbody = mkEl("tbody");
-      for (const col of [itemFb, tp("col_qty", "Qty"), tp("col_unit", "Unit"), tp("col_total", "Total")]) htr.appendChild(mkEl("th", null, col));
-      thead.appendChild(htr);
-      for (const li of lineItems) {
-        const tr = mkEl("tr"), title = String(li.title || li.title_snapshot || li.sku || itemFb), qty = Number(li.quantity) || 1;
-        const uMin = Number(li.unit_price_minor ?? 0) || 0, lMin = li.line_total_minor !== undefined ? Number(li.line_total_minor) : uMin * qty;
-        tr.append(mkEl("td", null, li.sku && li.sku !== title ? title + " (" + li.sku + ")" : title), mkEl("td", null, qty), mkEl("td", null, formatMoney(uMin, cur)), mkEl("td", null, formatMoney(lMin, cur)));
-        tbody.appendChild(tr);
-      }
-      table.append(thead, tbody); wrap.appendChild(table); iBody.appendChild(wrap);
-    }
-    const totals = mkEl("dl", { class: "sv-totals" });
-    const addTot = (label, val, strong) => { const row = mkEl("div", { class: strong ? "sv-totals-row sv-totals-grand" : "sv-totals-row" }); row.append(mkEl("dt", null, label), mkEl("dd", null, val)); totals.appendChild(row); };
-    addTot(tp("subtotal", "Subtotal"), formatMoney(order.subtotal_minor ?? 0, cur));
-    const discM = Number(order.discount_minor ?? order.order_discount_minor ?? 0) || 0;
-    if (discM > 0) addTot(tp("discount", "Discount"), formatMoney(-discM, cur));
-    const shipM = Number(order.shipping_minor ?? 0) || 0;
-    addTot(tp("shipping", "Shipping"), shipM === 0 ? tp("free", "Free") : formatMoney(shipM, cur));
-    const taxM = Number(order.tax_minor ?? 0) || 0;
-    if (taxM > 0) addTot(tp("tax", "Tax"), formatMoney(taxM, cur));
-    addTot(tp("total", "Total"), formatMoney(order.total_minor ?? 0, cur), true);
-    iBody.appendChild(totals);
-    liveRoot.appendChild(iCard);
-
-    if (orderTier === "strict" && order.encrypted_fulfillment_hex) {
-      const [panel, pBody] = mkCard(tp("unlock_heading", "Unlock Encrypted Order & Digital Keys Locally"), "sovret-portal-order-panel", "article");
-      Object.assign(panel.dataset, { envelopeHex: order.encrypted_fulfillment_hex, orderIdHex, keyVersion, privacyTier: orderTier });
-      const form = mkEl("form", { id: "sovret-portal-unlock-form", method: "dialog" });
-      form.append(
-        mkField("portal-strict-id", tp("strict_id_label", "Strict Account ID"), mkEl("input", { id: "portal-strict-id", class: "sv-input", type: "text", "data-sovret-field": "strict_account_id", required: "", autocomplete: "off", placeholder: "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" })),
-        mkEl("button", { type: "submit", class: priCls }, tp("decrypt_locally", "Decrypt Locally")),
-        pMuted("", { "data-sovret-portal-status": "", role: "status", "aria-live": "polite" }),
-      );
-      const outDiv = mkEl("div", { "data-sovret-portal-decrypted": "" }); outDiv.hidden = true;
-      pBody.append(pMuted(tp("unlock_desc", "Enter your 28-char Crockford Strict Account ID. Decryption runs 100% locally in WebAssembly.")), form, outDiv);
-      liveRoot.appendChild(panel); wireUnlockForm(form);
-    }
-
-    const lics = Array.isArray(order.license_deliveries) ? order.license_deliveries : [];
-    if (lics.length) {
-      const licSec = mkEl("section", { class: "sv-portal-card", "aria-label": tp("licenses_aria", "License keys") }), copyLbl = tp("copy_key", "Copy Key");
-      licSec.appendChild(mkEl("h3", null, tp("licenses_heading", "License Keys")));
-      lics.forEach((lic, idx) => {
-        const [card, body] = mkCard(null, undefined, "article", "sv-card");
-        body.appendChild(mkEl("strong", null, lic.title || tp("license_fallback", "License Key #{index}", { index: idx + 1 })));
-        const envHex = lic.encrypted_key_rcenc_hex || lic.envelope_hex || "", plainLic = lic.plaintext_license_key || lic.plaintext_key || "";
-        if (lic.awaiting_staff_approval) body.appendChild(mkEl("p", { class: "sv-badge" }, waitAppr));
-        else if (lic.requires_eu_withdrawal_waiver && !envHex && !plainLic) body.appendChild(pMuted(tp("waiver_required_license", "EU/UK 14-day digital withdrawal waiver required before release."), { "data-sovret-waiver-required": "true" }));
-        else if (envHex) {
-          card.setAttribute("data-sovret-license-card", "");
-          Object.assign(card.dataset, { licenseEnvelopeHex: String(envHex), orderIdHex, resourceIdHex: orderIdHex, envelopeKind: "1", schemaVersion: "2", customerKeyVersion: String(lic.buyer_key_version || lic.customer_key_version || 1), filename: String(lic.filename || "license-key-" + (idx + 1)), privacyTier: orderTier });
-          const pre = mkEl("pre", { "data-sovret-license-plaintext": "" }), nav = mkEl("div", { class: "sv-nav" });
-          const copyBtn = mkEl("button", { type: "button", class: priCls, "data-sovret-copy-license": "" }, copyLbl);
-          const saveBtn = mkEl("button", { type: "button", class: secCls, "data-sovret-save-license": "" }, tp("save_txt", "Save .txt"));
-          pre.hidden = copyBtn.hidden = saveBtn.hidden = true;
-          nav.append(copyBtn, saveBtn);
-          body.append(pMuted(tp("unlock_to_reveal_license", "Unlock above with your Strict Account ID to reveal your license key."), { "data-sovret-license-status": "" }), pre, nav);
-        } else if (plainLic && !isStrict) {
-          const keyText = String(plainLic), st = pMuted(""), copyBtn = mkEl("button", { type: "button", class: priCls }, copyLbl);
-          copyBtn.onclick = () => copyToClipboard(keyText, st, licCopiedMsg());
-          body.append(mkEl("pre", null, keyText), copyBtn, st);
-        } else if (plainLic) body.appendChild(pMuted(tp("license_strict_blocked", "Blocked unencrypted license key in Strict privacy mode."), { role: "alert", "data-sovret-strict-plaintext-blocked": "true" }));
-        else body.appendChild(pMuted(tp("available_after_payment", "Available once payment is confirmed.")));
-        licSec.appendChild(card);
-      });
-      liveRoot.appendChild(licSec);
-    }
-
-    const dFiles = Array.isArray(order.digital_files) ? order.digital_files : Array.isArray(order.digital_entitlements) ? order.digital_entitlements : [];
-    if (dFiles.length) {
-      const dfSec = mkEl("section", { class: "sv-portal-card", "aria-label": tp("downloads_aria", "Digital downloads") });
-      dfSec.appendChild(mkEl("h3", null, tp("downloads_heading", "Digital Downloads")));
-      dFiles.forEach((df, idx) => {
-        const [card, body] = mkCard(null, undefined, "article", "sv-card");
-        const fname = String(df.filename || df.display_filename || df.title || df.delivery_mode || tp("download_fallback", "Digital Download #{index}", { index: idx + 1 }));
-        body.appendChild(mkEl("strong", null, fname));
-        if (df.download_count !== undefined && df.max_downloads != null) body.appendChild(pMuted(tp("downloads_used", "Downloads used: {used} / {max}", { used: df.download_count, max: df.max_downloads })));
-        const dMode = String(df.delivery_mode || "").trim().toLowerCase(), grantHex = String(df.encrypted_delivery_rcenc_hex || "").trim();
-        const isE2ee = df.is_e2ee_rcstr === true || df.client_encrypted === true || dMode === "e2ee_staff_approved" || Boolean(grantHex) || isStrict;
-        const dlUrl = String(df.download_url || "").trim();
-        if (df.awaiting_staff_approval) body.appendChild(mkEl("p", { class: "sv-badge" }, waitAppr));
-        else if (df.revoked) body.appendChild(mkEl("p", { class: "sv-badge" }, tp("download_revoked", "Download Revoked")));
-        else if (df.requires_eu_withdrawal_waiver && !df.eu_withdrawal_waived_at) body.appendChild(pMuted(tp("waiver_required_download", "EU/UK 14-day digital withdrawal waiver required before download."), { "data-sovret-waiver-required": "true" }));
-        else if (isE2ee && (dlUrl || grantHex)) {
-          const statusId = "sovret-df-status-" + idx;
-          const btn = mkEl("button", {
-            type: "button", class: priCls, "data-sovret-e2ee-file-btn": "",
-            "data-download-url": dlUrl || undefined, "data-file-dek-grant-hex": grantHex || undefined,
-            "data-grant-schema-version": grantHex ? df.grant_schema_version || 3 : undefined, "data-order-id-hex": orderIdHex,
-            "data-file-id-hex": String(df.file_id_hex || String(df.digital_asset_id || df.id || "").replace(/-/g, "") || orderIdHex).toLowerCase(),
-            "data-filename": fname, "data-customer-key-version": df.buyer_key_version || df.customer_key_version || 1,
-            "data-key-version": df.key_version || keyVersion, "data-envelope-kind": df.envelope_kind || undefined,
-            "data-schema-version": df.schema_version || undefined, "data-privacy-tier": orderTier, "data-is-e2ee-rcstr": "true", "data-status-id": statusId,
-          }, dlUrl ? tp("decrypt_download", "Decrypt & Download File") : tp("unlock_file_key", "Unlock E2EE File Key"));
-          btn.disabled = !activeStrictAccountId;
-          body.append(btn, pMuted("", { id: statusId, role: "status" }));
-        } else if (dlUrl && !isE2ee && !isStrict) {
-          try { const a = mkEl("a", { class: priCls, href: classifyDownloadUrl(dlUrl).href, rel: "noopener noreferrer" }, tp("download_file", "Download File")); a.download = sanitizeDownloadFilename(fname, "download"); body.appendChild(a); } catch {}
-        } else body.appendChild(pMuted(tp("status_line", "Status: {status}", { status: humanizeStatus(df.status || "pending") })));
-        dfSec.appendChild(card);
-      });
-      liveRoot.appendChild(dfSec);
-    }
-
-    const [msgCard, msgBody] = mkCard(tp("messages_heading", "Order Messages"), "sovret-portal-messages-section");
-    const msgList = mkEl("div", { id: "sovret-portal-messages-list", class: "sv-messages" });
-    const rawMsgs = Array.isArray(order.messages) ? order.messages : Array.isArray(order.portal_messages) ? order.portal_messages : [];
-    if (!rawMsgs.length) msgList.appendChild(pMuted(tp("messages_empty", "No messages yet. Need help with your order? Send a message below."), { "data-sovret-messages-empty": "" }));
-    else for (const m of rawMsgs) appendMessageItem(msgList, m, orderIdHex, orderTier, keyVersion);
-    msgBody.appendChild(msgList);
-
-    const msgForm = mkEl("form", { id: "sovret-portal-message-form", class: "sv-message-form", method: "dialog" });
-    const msgArea = mkEl("textarea", { id: "sovret-portal-message-input", class: "sv-input", "data-sovret-field": "body", rows: 3, maxlength: 4000, required: "", placeholder: tp("message_placeholder", "Write a message to the merchant...") });
-    const msgActions = mkEl("div", { class: "sv-actions" }), msgBtn = mkEl("button", { type: "submit", class: priCls }, tp("send_message", "Send Message"));
-    const escBtn = mkEl("button", { id: "sovret-portal-escape-btn", type: "button", class: "sv-btn sv-btn-secondary sv-btn-sm", "data-sovret-strict-direct-human": isStrict ? "true" : undefined }, isStrict ? tp("strict_direct_human", "Direct Human Support (Strict E2EE)") : tp("speak_to_human", "Speak to a Human"));
-    msgActions.append(msgBtn, escBtn);
-    const msgSt = pMuted("", { id: "sovret-portal-message-status", role: "status", "aria-live": "polite" });
-    const postPortal = (path, body) => fetchSameOriginJson(path.includes("?") ? path : path + storeQuery(), { method: "POST", headers: { "content-type": "application/json", "X-Sovret-Portal-Token": activePortalToken }, body: typeof body === "string" ? body : JSON.stringify(body) });
-
-    escBtn.addEventListener("click", async () => {
-      if (isStrict) { msgSt.textContent = tp("strict_human_info", "Strict Zero-Knowledge orders communicate directly with human store staff \u2014 AI and triage are disabled."); return; }
-      if (!activePortalToken) return;
-      escBtn.disabled = true;
-      msgSt.textContent = tp("connecting_human", "Connecting you to human support...");
-      try {
-        const { resp, data } = await postPortal("/api/v1/store/portal/messages/escape", "{}");
-        if (!resp.ok) throw new Error(extractApiError(data, tp("human_connect_error", "Could not connect to human support.")));
-        escBtn.textContent = humanReq;
-        msgSt.textContent = tp("human_connected", "Connected to human support \u2014 automated AI replies are paused.");
-      } catch (err) { escBtn.disabled = false; msgSt.textContent = String(err.message || err); }
-    });
-
-    async function encPortalHex(plainText) {
-      const wasm = await loadCryptoWasm(), skl = await fetchVerifiedStoreKeys(wasm), orgKey = skl.fulfillment || skl.org_master;
-      if (!orgKey) throw new Error("store SKL missing active encryption key");
-      const recs = [{ recipient_type: 1, key_id_hex: orgKey.key_id_hex, key_version: orgKey.key_version, xwing_public_key_hex: orgKey.xwing_pk_hex }];
-      if (isStrict) {
-        const raw = activeStrictAccountId || findStrictIdInput(byId("sovret-portal-unlock-form") || doc)?.value.trim() || "";
-        if (!raw) throw new Error(needId);
-        const sess = JSON.parse(wasm.derive_strict_session_json(wasm.validate_strict_account_id(raw), tenantIdHex));
-        recs.push({ recipient_type: 2, key_id_hex: sess.xwing_key_id_hex, key_version: 1, xwing_public_key_hex: sess.xwing_public_key_hex });
-      }
-      const pt = new TextEncoder().encode(plainText);
-      try { return bytesToHex(wasm.encrypt_rcenc_xwing(pt, tenantIdHex, orderIdHex, 3, parsePrivacyTier(orderTier), 1, JSON.stringify(recs))); }
-      finally { wasm.wipe_bytes(pt); }
-    }
-
-    async function attachPow(payloadObj) {
-      if (typeof win.SovretLive?.fetchAndSolvePow === "function") {
-        try { const pow = await win.SovretLive.fetchAndSolvePow("support_message"); payloadObj.pow_session_nonce = pow.sessionNonce; payloadObj.pow_payload_b64 = pow.powPayloadB64; } catch {}
-      }
-    }
-
-    msgForm.append(mkField("sovret-portal-message-input", isLegacy ? tp("message_label", "Message to Store") : tp("message_label_e2ee", "Encrypted Message to Store"), msgArea), msgActions, msgSt);
-    msgForm.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const text = msgArea.value.trim();
-      if (!text || !activePortalToken) return;
-      msgBtn.disabled = true;
-      msgSt.textContent = tp("sending_message", "Sending message...");
-      try {
-        const payload = isLegacy ? { plaintext_body: text } : { encrypted_body_rcenc_hex: await encPortalHex(text) };
-        await attachPow(payload);
-        const { resp, data } = await postPortal("/api/v1/store/portal/messages", payload);
-        if (!resp.ok) throw new Error(extractApiError(data, tp("message_send_error", "Could not send message.")));
-        msgArea.value = "";
-        appendMessageItem(msgList, { sender: "buyer", plaintext_body: text, created_at: data?.created_at || new Date().toISOString() }, orderIdHex, orderTier, keyVersion, true);
-        const ai = !isStrict && data ? extractAiReply(data.ai_reply) : null;
-        if (ai) {
-          appendMessageItem(msgList, { sender: "system", sender_type: "ai", is_ai: true, plaintext_body: ai.text, created_at: ai.createdAt || new Date().toISOString() }, orderIdHex, orderTier, keyVersion, false);
-          msgSt.textContent = tp("ai_replied", "AI Assistant replied. Use Speak to a Human anytime.");
-        } else if (data?.handed_off_to_human) {
-          if (!isStrict) { escBtn.disabled = true; escBtn.textContent = humanReq; }
-          msgSt.textContent = tp("routed_to_human", "Message routed to human store staff.");
-        } else msgSt.textContent = tp("message_sent", "Message sent.");
-      } catch (err) { msgSt.textContent = String(err.message || err); }
-      finally { msgBtn.disabled = false; }
-    });
-    msgBody.appendChild(msgForm); liveRoot.appendChild(msgCard);
-
-    const canRma = /^(?:paid|fulfilled|partially_fulfilled|delivered|completed|partially_refunded)$/.test(String(order.status || "").trim().toLowerCase());
-    const exRet = Array.isArray(order.returns) ? order.returns : [], rmaItems = lineItems.filter((li) => Boolean(li && (li.id || li.order_item_id)));
-    if (exRet.length || (canRma && rmaItems.length)) {
-      const [rmaCard, rmaBody] = mkCard(tp("rma_heading", "Returns & Refunds (RMA)"), "sovret-portal-rma-section");
-      const rmaList = mkEl("div", { id: "sovret-portal-returns-list" });
-      const addRetRow = (r) => rmaList.appendChild(pMuted(String(r.rma_number || r.id || tp("rma_return_fallback", "Return")) + " \u2014 " + humanizeStatus(r.status || "requested") + (r.reason_code ? " \u00b7 " + tp("rma_reason." + r.reason_code, r.reason_code) : "")));
-      exRet.forEach(addRetRow);
-      rmaBody.appendChild(rmaList);
-      if (canRma && rmaItems.length) {
-        const rmaForm = mkEl("form", { id: "sovret-portal-return-form", method: "dialog" }), itemsBox = mkEl("div", { class: "sv-field" }), rmaRows = [];
-        itemsBox.appendChild(mkEl("label", null, tp("rma_select_items", "Select Items to Return")));
-        rmaItems.forEach((li, idx) => {
-          const itemId = String(li.id || li.order_item_id || "").trim(), maxQ = Math.max(1, Number.parseInt(String(li.quantity || 1), 10) || 1);
-          const unitM = Number(li.unit_price_minor ?? 0) || 0, lineM = li.line_total_minor !== undefined ? Number(li.line_total_minor) : unitM * maxQ;
-          const cb = mkEl("input", { type: "checkbox", "data-sovret-rma-line": itemId, "data-order-item-id": itemId }); cb.checked = idx === 0;
-          const qtyEl = mkEl("input", { type: "number", min: 1, max: maxQ, "data-sovret-rma-qty": itemId, value: maxQ });
-          rmaRows.push({ cb, qtyEl, itemId, maxQ, unitM, lineM });
-          const row = mkEl("div", { class: "sv-rma-line-row" });
-          row.append(cb, mkEl("span", null, " " + String(li.title || li.title_snapshot || li.sku || itemFb) + " "), qtyEl);
-          itemsBox.appendChild(row);
-        });
-        const mkSel = (id, label, field, opts) => {
-          const s = mkEl("select", { id, class: "sv-input", "data-sovret-field": field });
-          for (const [v, lbl] of opts) s.appendChild(mkEl("option", { value: v }, lbl));
-          s.value = opts[0][0]; return [mkField(id, label, s), s];
-        };
-        const [rField, rSel] = mkSel("sovret-rma-reason", tp("rma_reason_label", "Return Reason"), "reason_code", [
-          ["damaged", tp("rma_reason.damaged", "Damaged")], ["defective", tp("rma_reason.defective", "Defective")],
-          ["wrong_item", tp("rma_reason.wrong_item", "Wrong item")], ["not_as_described", tp("rma_reason.not_as_described", "Not as described")],
-          ["changed_mind", tp("rma_reason.changed_mind", "Changed mind")], ["other", tp("rma_reason.other", "Other")],
-        ]);
-        const [mField, mSel] = mkSel("sovret-rma-refund-method", tp("rma_method_label", "Refund Method"), "refund_method", [
-          ["original_payment", tp("rma_method.original_payment", "Original payment")], ["store_credit", tp("rma_method.store_credit", "Store credit")],
-        ]);
-        const noteArea = mkEl("textarea", { id: "sovret-rma-note", class: "sv-input", "data-sovret-field": "buyer_note", rows: 2, maxlength: 2000, placeholder: tp("rma_note_placeholder", "Return details...") });
-        const rmaSub = mkEl("button", { id: "sovret-rma-submit", type: "submit", class: secCls }, tp("rma_submit", "Request Return (RMA)"));
-        const rmaSt = pMuted("", { id: "sovret-rma-status", role: "status", "aria-live": "polite" });
-        rmaForm.append(itemsBox, rField, mField, mkField("sovret-rma-note", isLegacy ? tp("rma_note_label", "Return Note (Optional)") : tp("rma_note_label_e2ee", "Encrypted Return Note (Optional)"), noteArea), rmaSub, rmaSt);
-        rmaForm.addEventListener("submit", async (ev) => {
-          ev.preventDefault();
-          if (!activePortalToken) return;
-          const lines = [];
-          for (const { cb, qtyEl, itemId, maxQ, unitM, lineM } of rmaRows) {
-            if (!cb.checked) continue;
-            const qty = Math.min(maxQ, Math.max(1, Number.parseInt(qtyEl.value || String(maxQ), 10) || 1));
-            lines.push({ order_item_id: itemId, quantity: qty, refund_line_minor: Math.max(0, lineM > 0 ? Math.round((lineM * qty) / maxQ) : unitM * qty) });
-          }
-          if (!lines.length) { rmaSt.textContent = tp("rma_select_one", "Select at least one item to return."); return; }
-          const rCode = String(rSel.value || "other").trim().slice(0, 64), noteText = noteArea.value.trim();
-          rmaSub.disabled = true;
-          rmaSt.textContent = tp("rma_submitting", "Submitting return request...");
-          try {
-            const payload = { reason_code: rCode, refund_method: String(mSel.value || "original_payment").trim(), lines };
-            if (noteText) { if (isLegacy) payload.buyer_note = noteText; else payload.encrypted_note_rcenc_hex = await encPortalHex(noteText); }
-            await attachPow(payload);
-            const ep = typeof order.return_request_url === "string" && order.return_request_url.trim() ? order.return_request_url.trim() : "/api/v1/store/portal/returns";
-            const { resp, data } = await postPortal(ep, payload);
-            if (!resp.ok) throw new Error(extractApiError(data, tp("rma_error", "Could not submit return request.")));
-            noteArea.value = "";
-            addRetRow({ rma_number: data.rma_number || data.id || "RMA", status: data.status || "requested", reason_code: rCode });
-            rmaSt.textContent = data?.rma_number ? tp("rma_submitted_num", "Return request submitted ({number}).", { number: data.rma_number }) : tp("rma_submitted", "Return request submitted.");
-          } catch (err) { rmaSt.textContent = String(err.message || err); }
-          finally { rmaSub.disabled = false; }
-        });
-        rmaBody.appendChild(rmaForm);
-      }
-      liveRoot.appendChild(rmaCard);
-    }
-    liveRoot.hidden = false;
-  }
-
-  async function loadLivePortalOrder(token) {
-    const cleanToken = String(token || "").trim(), liveRoot = byId("sovret-portal-live-root"), emptyEl = byId("sovret-portal-empty"), lookupStatus = byId("sovret-portal-lookup-status");
-    if (!cleanToken || !liveRoot) return;
-    if (lookupStatus) lookupStatus.textContent = tp("loading_order", "Loading your order...");
-    try {
-      const { resp, data } = await fetchSameOriginJson("/api/v1/store/portal/order" + storeQuery(), { method: "GET", headers: { "X-Sovret-Portal-Token": cleanToken } });
-      if (!resp.ok) {
-        const msg = extractApiError(data, tp("order_not_found", "Order not found or access token is invalid."));
-        if (resp.status === 401 || resp.status === 403) tokenStorage("del");
-        if (lookupStatus) lookupStatus.textContent = msg;
-        else { liveRoot.replaceChildren(pMuted(msg)); liveRoot.hidden = false; }
-        if (emptyEl) emptyEl.hidden = false;
-        return;
-      }
-      activePortalToken = cleanToken; activeOrder = data; tokenStorage("set", cleanToken);
-      if (lookupStatus) lookupStatus.textContent = "";
-      if (emptyEl) emptyEl.hidden = true;
-      renderLivePortalOrder(liveRoot, activeOrder);
-    } catch (err) { if (lookupStatus) lookupStatus.textContent = tp("load_order_error", "Could not load order: {error}", { error: String(err.message || err) }); }
-  }
-
-  const existingUnlockForm = byId("sovret-portal-unlock-form");
-  if (existingUnlockForm) wireUnlockForm(existingUnlockForm);
-  const lookupForm = byId("sovret-portal-lookup-form");
-  if (lookupForm) {
-    lookupForm.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const tokenVal = lookupForm.querySelector("input[data-sovret-field='portal_token'], #sovret-portal-token-input, input[name='portal_token']")?.value.trim() || "";
-      const st = byId("sovret-portal-lookup-status");
-      if (!tokenVal) { if (st) st.textContent = tp("enter_token", "Enter your order access token."); return; }
-      await loadLivePortalOrder(tokenVal);
-    });
-    const lookupSubmit = lookupForm.querySelector("button[type='submit']");
-    if (lookupSubmit) lookupSubmit.disabled = false;
-  }
-
-  let initialToken = "";
-  const hashMatch = (win.location.hash || "").match(/(?:^#|&)token=([^&]+)/);
-  if (hashMatch && hashMatch[1]) {
-    try { initialToken = decodeURIComponent(hashMatch[1]).trim(); } catch { initialToken = hashMatch[1].trim(); }
-    win.history?.replaceState?.(null, "", win.location.pathname + win.location.search);
-    if (initialToken) tokenStorage("set", initialToken);
-  } else initialToken = tokenStorage("get");
-  if (initialToken && byId("sovret-portal-live-root")) void loadLivePortalOrder(initialToken);
-
-  doc.addEventListener("click", (ev) => {
-    const fileBtn = ev.target?.closest?.("[data-sovret-e2ee-file-btn]");
-    if (!fileBtn) return;
-    ev.preventDefault();
-    const accountId = activeStrictAccountId || findStrictIdInput(byId("sovret-portal-unlock-form") || doc)?.value.trim() || "";
-    if (accountId) void decryptDigitalFileButton(fileBtn, accountId);
-  });
+"use strict";
+const MAX_RCSTR = 33 * 1024 * 1024, LEG_TOK = "sovret_portal_token", API = "/api/v1/store/", jS = JSON.stringify, jP = JSON.parse, eU = encodeURIComponent;
+const doc = document, win = window, root = doc.documentElement, ds = root.dataset;
+const byId = (id) => doc.getElementById(id), qs = (n, s) => n?.querySelector?.(s) || null, qsa = (n, s) => n.querySelectorAll(s);
+const ga = (n, a) => n.getAttribute(a), sa = (n, a, v) => n.setAttribute(a, v), ra = (n, a) => n.removeAttribute(a);
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k), on = (n, e, f) => n?.addEventListener?.(e, f), setTxt = (e, v) => { if (e) e.textContent = String(v ?? ""); };
+const tr = (s) => String(s || "").trim(), lo = (s) => tr(s).toLowerCase(), arr = (x) => (Array.isArray(x) ? x : []), err = (m) => { throw new Error(m); };
+const h32 = (s) => lo(s).replace(/-/g, ""), pInt = (v, d = 1) => Number.parseInt(String(v ?? ""), 10) || d;
+const encU8 = (s) => new TextEncoder().encode(s), decU8 = (b) => new TextDecoder("utf-8", { fatal: true }).decode(b);
+const tidHex = lo(ds.tenantIdHex), tierName = lo(ds.privacyTier);
+const wJsP = ds.wasmJsPath || "", wBinP = ds.wasmBinPath || "", wJsI = tr(ds.wasmJsIntegrity), wBinI = tr(ds.wasmBinIntegrity);
+const isLo = (h) => /^(?:127\.0\.0\.1|localhost|\[::1\])$/.test(h || "");
+const devMode = win.location?.protocol === "http:" && isLo(win.location?.hostname) && ds.sovretDevMode === "true";
+let wasmP = null, pTok = "", actOrd = null, actStrict = "", I18N = null;
+const memCp = new Map();
+const getSlug = () => { if (ds.storeSlug) return ds.storeSlug; try { return new URLSearchParams(win.location.search || "").get("store") || ""; } catch { return ""; } };
+const tokKey = () => {
+if (/^[0-9a-f]{32}$/.test(tidHex)) return "sovret_portal_token:" + tidHex;
+const s = lo(getSlug()); if (s) return "sovret_portal_token:slug:" + s;
+const h = lo(win.location?.host);
+return "sovret_portal_token:" + (h ? "host:" + h : "default");
+};
+function tokStore(op, tok) {
+try {
+const s = win.sessionStorage; if (!s) return "";
+const k = tokKey(), v = op === "get" ? tr(s.getItem(k)) : "";
+if (op === "set") s.setItem(k, String(tok)); else if (op === "del") s.removeItem?.(k);
+s.removeItem?.(LEG_TOK); return v;
+} catch { return ""; }
+}
+function storeQ(ex) {
+const p = new URLSearchParams(), s = getSlug(); if (s) p.set("store", s);
+if (ex) for (const [k, v] of Object.entries(ex)) if (v != null && v !== "") p.set(k, String(v));
+const q = p.toString(); return q ? "?" + q : "";
+}
+const tierRank = (n) => ({ legacy: 1, enhanced: 2, strict: 3 }[lo(n)] || 0);
+const parseTier = (n) => tierRank(n) || err("bad tier");
+const findSId = (sc) => qs(sc || doc, "input[data-sovret-field='strict_account_id'], #portal-strict-id, input[name='strict_account_id']");
+const toHex = (bs) => Array.from(bs, (b) => b.toString(16).padStart(2, "0")).join("");
+function unhex(h) {
+const c = tr(h); if (c.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(c)) err("bad hex");
+const o = new Uint8Array(c.length / 2); for (let i = 0; i < o.length; i += 1) o[i] = Number.parseInt(c.slice(i * 2, i * 2 + 2), 16); return o;
+}
+const getLang = () => tr(root.lang || root.getAttribute?.("lang"));
+const getLoc = () => getLang() || (typeof navigator !== "undefined" && navigator.language) || "en";
+function readI18n() {
+if (I18N !== null) return I18N;
+const el = byId("sovret-i18n");
+if (el) { try { const p = jP(el.textContent || ""); I18N = p && typeof p === "object" && !Array.isArray(p) ? p : {}; } catch { I18N = {}; } return I18N; }
+return doc.readyState !== "loading" ? (I18N = {}) : {};
+}
+function t(k, fb, vs) {
+const d = readI18n(), s = own(d, k) && typeof d[k] === "string" && d[k] ? d[k] : fb;
+return vs ? String(s).replace(/\{\$?(\w+)\}/g, (m, x) => (own(vs, x) ? String(vs[x]) : m)) : s;
+}
+const tp = (k, fb, v) => t("portal." + k, fb, v), tw = (k, fb, v) => t("withdraw." + k, fb, v), ta = (k, fb, v) => t("account." + k, fb, v);
+function mkEl(tg, a, tx) { const n = doc.createElement(tg); if (a) for (const [k, v] of Object.entries(a)) if (v != null) sa(n, k, String(v)); if (tx !== undefined) n.textContent = String(tx); return n; }
+const mkP = (tx, ex) => mkEl("p", ex, tx), pMuted = (tx, ex) => mkP(tx, ex ? { class: "sv-muted", ...ex } : { class: "sv-muted" }), liveA = { role: "status", "aria-live": "polite" };
+const wipe = async (b) => { if (b) { try { const w = await wasmP; if (w?.wipe_bytes) w.wipe_bytes(b); else b.fill(0); } catch { b.fill(0); } } };
+const fetchSame = (u, o) => fetch(u, { ...(o || {}), credentials: "same-origin", redirect: "error" });
+const readCsrf = () => {
+const ext = win.SovretDatastar?.readCustomerCsrfCookie?.(); if (ext) return ext;
+let fb = "";
+for (const p of String(doc.cookie || "").split(";")) {
+const i = p.indexOf("="); if (i <= 0) continue;
+const k = p.slice(0, i).trim(); if (k !== "__Host-rc_cust_csrf" && k !== "rc_cust_csrf") continue;
+try { const v = decodeURIComponent(p.slice(i + 1).trim()); if (v) { if (k === "__Host-rc_cust_csrf") return v; if (!fb) fb = v; } } catch {}
+}
+return fb;
+};
+const dlUrl = (b, n) => { const u = URL.createObjectURL(b), a = mkEl("a", { href: u }); a.download = n; a.click(); win.setTimeout(() => URL.revokeObjectURL(u), 1000); };
+const dlBlob = (d, n, tp0) => dlUrl(new Blob(Array.isArray(d) ? d : [d], { type: tp0 || "text/plain;charset=utf-8" }), n);
+const hexUuid = (h) => { const s = lo(h); return /^[0-9a-f]{32}$/.test(s) ? s.slice(0, 8) + "-" + s.slice(8, 12) + "-" + s.slice(12, 16) + "-" + s.slice(16, 20) + "-" + s.slice(20) : ""; };
+const genUuidHex = () => { const b = new Uint8Array(16); win.crypto.getRandomValues(b); b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80; return toHex(b); };
+const b64Url = (u8) => { let s = ""; for (const b of u8) s += String.fromCharCode(b); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
+const mkCard = (ti, id, tg = "section", cl = "sv-card sv-portal-card") => { const c = mkEl(tg, { id, class: cl }), b = mkEl("div", { class: "sv-card-body" }); if (ti) b.appendChild(mkEl("h3", null, ti)); c.appendChild(b); return [c, b]; };
+const mkField = (id, lb, ct) => { const w = mkEl("div", { class: "sv-field" }); w.append(mkEl("label", id ? { for: id } : null, lb), ct); return w; };
+const mkBtn = (cl, tx, ex) => mkEl("button", { type: "button", class: cl, ...(ex || {}) }, tx), mkSub = (cl, tx, ex) => mkEl("button", { type: "submit", class: cl, ...(ex || {}) }, tx), mkActs = () => mkEl("div", { class: "sv-actions" }), mkBdg = (tx, tg = "span") => mkEl(tg, { class: "sv-badge" }, tx);
+const mkA = (cl, hr, tx, ex) => mkEl("a", { class: cl, href: hr, ...(ex || {}) }, tx);
+const safeLocPfx = (r) => (/^\/[a-z]{2,3}(?:-[a-zA-Z0-9]{2,4})*$/.test(String(r || "")) ? String(r) : "");
+function fmtMoney(mn, ccy) {
+const n = Number(mn); if (!Number.isFinite(n)) return "";
+const cur = String(ccy || "EUR").trim().toUpperCase(), loc = getLoc();
+if (typeof Intl !== "undefined" && Intl.NumberFormat) {
+try {
+const nf = new Intl.NumberFormat(loc, { style: "currency", currency: cur }), defD = nf.resolvedOptions().maximumFractionDigits;
+const d = cur === "HUF" ? 2 : cur === "IQD" ? 3 : defD;
+return (d === defD ? nf : new Intl.NumberFormat(loc, { style: "currency", currency: cur, minimumFractionDigits: d, maximumFractionDigits: d })).format(d ? n / 10 ** d : Math.round(n));
+} catch {}
+}
+return (n < 0 ? "-" : "") + (Math.abs(n) / 100).toFixed(2) + (cur ? " " + cur : "");
+}
+function fmtDate(raw) {
+if (!raw) return ""; const ms = Date.parse(String(raw)); if (!Number.isFinite(ms)) return String(raw);
+const d = new Date(ms);
+if (typeof Intl !== "undefined" && Intl.DateTimeFormat) try { return new Intl.DateTimeFormat(getLoc(), { dateStyle: "medium", timeStyle: "short" }).format(d); } catch {}
+return d.toISOString().replace("T", " ").slice(0, 16) + " UTC";
+}
+function safeFn(raw, fb) {
+const c = String(raw || "").replace(/[\u0000-\u001f\u007f\\/]+/g, "_").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/\.{2,}/g, "_").replace(/^[._]+|[._]+$/g, "").slice(0, 128);
+return c && c !== "." && c !== ".." ? c : fb;
+}
+function sameHref(rawU, ext) {
+const o = win.location.origin, raw = tr(rawU);
+if (!o || o === "null" || !raw || raw.includes("\\") || (ext && /[?#]|\.\./.test(raw))) err("bad path");
+const r = new URL(raw, o);
+if (r.origin !== o || !/^https?:$/.test(r.protocol) || !r.pathname.startsWith("/") || r.pathname.startsWith("//")) err("cross-origin");
+if (ext) {
+const ex = typeof ext === "string" ? ext : "";
+if (r.search || r.hash || (ex && !r.pathname.endsWith(ex)) || !/^\/assets\/v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\/[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(r.pathname)) err("WASM path");
+}
+return r.href;
+}
+function parseSri(rawI) {
+const raw = tr(rawI); if (!raw) return null;
+const m = raw.match(/^(sha384|sha256)-([A-Za-z0-9+/]+=*)$/); if (!m) err("WASM SRI");
+let bin; try { bin = atob(m[2]); } catch { err("WASM SRI"); }
+if (bin.length !== (m[1] === "sha384" ? 48 : 32)) err("WASM SRI");
+return { raw, alg: m[1] === "sha384" ? "SHA-384" : "SHA-256", exp: Uint8Array.from(bin, (c) => c.charCodeAt(0)) };
+}
+async function verifySri(buf, sri) {
+if (typeof win.crypto?.subtle?.digest !== "function") err("WASM SRI");
+const act = new Uint8Array(await win.crypto.subtle.digest(sri.alg, buf));
+let d = act.length ^ sri.exp.length; for (let i = 0; i < act.length; i += 1) d |= act[i] ^ sri.exp[i];
+if (d !== 0) err("WASM SRI mismatch");
+}
+function classifyDl(rawU) {
+const o = win.location.origin, raw = tr(rawU);
+if (!o || o === "null" || !raw || raw.length > 4096 || raw.includes("\\") || raw.startsWith("//") || /[\u0000-\u001f\u007f]/.test(raw)) err("Blocked");
+const r = new URL(raw, o); if (r.username || r.password) err("Blocked");
+if (r.origin === o) { if (!/^https?:$/.test(r.protocol) || !r.pathname.startsWith("/") || r.pathname.startsWith("//")) err("Blocked"); return { kind: "same-origin", href: r.href }; }
+if (r.protocol === "https:" || (devMode && r.protocol === "http:" && isLo(r.hostname))) return { kind: "presigned-https", href: r.href };
+err("Blocked");
+}
+const safeExtHref = (u) => { try { return classifyDl(u).href; } catch { return null; } };
+function pickAi(ai) {
+if (!ai) return null;
+if (typeof ai === "string") { const s = ai.trim(); return s ? { text: s, createdAt: null } : null; }
+if (typeof ai === "object" && !Array.isArray(ai)) { const r = ai.plaintext_body ?? ai.reply_text ?? ai.reply ?? ai.text ?? ai.body ?? "", s = typeof r === "string" ? r.trim() : ""; return s ? { text: s, createdAt: typeof ai.created_at === "string" ? ai.created_at : null } : null; }
+return null;
+}
+function apiErr(j, fb) { if (j && typeof j === "object") for (const k of ["detail", "title"]) if (typeof j[k] === "string" && j[k].trim()) return j[k].trim(); return fb; }
+async function fetchJson(pq, opts) {
+const o = { ...(opts || {}) };
+if (!/^(?:GET|HEAD|OPTIONS)$/i.test(o.method || "GET")) {
+const c = readCsrf(), h = { ...(o.headers || {}) };
+if (c && !Object.keys(h).some((k) => k.toLowerCase() === "x-sovret-csrf")) h["X-Sovret-Csrf"] = c;
+o.headers = h;
+}
+const r = await fetchSame(sameHref(pq, false), o);
+return { resp: r, data: await r.json().catch(() => ({})) };
+}
+const apiJson = (p, m, b, ex) => fetchJson((p.startsWith("/") ? p : API + p) + (p.includes("?") ? "" : storeQ()), { method: m || "GET", headers: { ...(b !== undefined ? { "content-type": "application/json" } : {}), ...(ex || {}) }, ...(b !== undefined ? { body: typeof b === "string" ? b : jS(b) } : {}) });
+const apiOk = async (p, m, b, fb, ex) => { const { resp, data } = await apiJson(p, m, b, ex); if (!resp.ok) err(apiErr(data, fb)); return data; };
+async function attachPow(pl, sc) { if (win.SovretLive?.fetchAndSolvePow) try { const p = await win.SovretLive.fetchAndSolvePow(sc || "support_message"); pl.pow_session_nonce = p.sessionNonce; pl.pow_payload_b64 = p.powPayloadB64; } catch {} }
+const loadMod = (h, sri) => new Promise((res, rej) => {
+const m = doc.head || root, el = m && mkEl("script", { type: "module", integrity: sri.raw, crossorigin: "anonymous" });
+if (!el || !("integrity" in el)) return rej(new Error("WASM SRI"));
+on(el, "load", () => res()); on(el, "error", () => { try { el.remove(); } catch {} rej(new Error("WASM SRI")); });
+sa(el, "src", h); m.appendChild(el);
+});
+async function loadWasm() {
+if (!wasmP) {
+wasmP = (async () => {
+const jH = sameHref(wJsP, ".js"), bH = sameHref(wBinP, ".wasm");
+if (new URL(jH).pathname.replace(/\/[^/]+$/, "") !== new URL(bH).pathname.replace(/\/[^/]+$/, "")) err("WASM dir");
+const jS = parseSri(wJsI), bS = parseSri(wBinI);
+if ((!jS || !bS) && (!devMode || jS || bS)) err("WASM SRI");
+if (jS) await loadMod(jH, jS);
+const mod = await import(jH), r = await fetchSame(bH, bS ? { integrity: bS.raw } : undefined);
+if (!r.ok) err("WASM " + r.status);
+const b = await r.arrayBuffer(); if (bS) await verifySri(b, bS);
+await mod.default({ module_or_path: b }); return mod;
+})().catch((e) => { wasmP = null; throw e; });
+}
+return wasmP;
+}
+async function fetchSkl(w) {
+if (!/^[0-9a-f]{32}$/.test(tidHex)) err("SKL tenant");
+const sk = "sovret_skl_checkpoint:" + tidHex;
+let pin = memCp.get(tidHex) || null; try { const v = win.localStorage?.getItem(sk); if (v) pin = v; } catch {}
+const dPin = tr(ds.sklCheckpointJson) || null, r = await fetchSame(sameHref("/.well-known/sovret-skl.json" + storeQ(), false));
+if (!r.ok) err("SKL fetch");
+const tx = await r.text();
+if (pin && dPin && pin !== dPin) w.verify_skl_json(tidHex, tx, dPin);
+const ver = jP(w.verify_skl_json(tidHex, tx, pin || dPin));
+if (!ver || !Number.isInteger(ver.latest_seq) || ver.latest_seq < 0 || !/^[0-9a-f]{64}$/i.test(ver.latest_entry_hash_hex || "") || !/^[0-9a-f]{64}$/i.test(ver.current_identity_pk_hex || "")) err("SKL fields");
+const nx = jS({ seq: ver.latest_seq, entry_hash_hex: ver.latest_entry_hash_hex, identity_ed25519_pk_hex: ver.current_identity_pk_hex });
+memCp.set(tidHex, nx); try { win.localStorage?.setItem(sk, nx); } catch {}
+return ver;
+}
+async function encOrg(ptTxt, rHex, knd, tName, sIdRaw) {
+const w = await loadWasm(), skl = await fetchSkl(w), ok = skl.fulfillment || skl.org_master;
+if (!ok) err("SKL key");
+const recs = [{ recipient_type: 1, key_id_hex: ok.key_id_hex, key_version: ok.key_version, xwing_public_key_hex: ok.xwing_pk_hex }];
+if (tName === "strict") {
+const raw = sIdRaw || actStrict || findSId(byId("sovret-portal-unlock-form") || doc)?.value.trim() || "";
+if (!raw) err(tp("unlock_strict_first", "Unlock Strict ID"));
+const sess = jP(w.derive_strict_session_json(w.validate_strict_account_id(raw), tidHex));
+recs.push({ recipient_type: 2, key_id_hex: sess.xwing_key_id_hex, key_version: 1, xwing_public_key_hex: sess.xwing_public_key_hex });
+}
+const pt = encU8(ptTxt);
+try { return toHex(w.encrypt_rcenc_xwing(pt, tidHex, rHex, knd, parseTier(tName), 1, jS(recs))); } finally { w.wipe_bytes(pt); }
+}
+async function readBounded(r, maxB) {
+const msg = "exceeds 33 MiB limit", cl = r.headers?.get?.("content-length") ?? null;
+if (cl !== null && cl !== "") { const d = Number.parseInt(cl, 10); if (!Number.isFinite(d) || d < 0 || d > maxB) { await r.body?.cancel?.().catch(() => {}); err(msg); } }
+if (typeof r.body?.getReader === "function") {
+const rd = r.body.getReader(), cs = []; let tot = 0;
+try { while (true) { const { done, value } = await rd.read(); if (done) break; const c = value instanceof Uint8Array ? value : new Uint8Array(value); tot += c.byteLength; if (tot > maxB) { await rd.cancel().catch(() => {}); err(msg); } cs.push(c); } } finally { rd.releaseLock(); }
+const o = new Uint8Array(tot); let off = 0; for (const c of cs) { o.set(c, off); off += c.byteLength; } return o;
+}
+const buf = await r.arrayBuffer(); if (buf.byteLength > maxB) err(msg); return new Uint8Array(buf);
+}
+const FLAB = { street: "Street Address", state_region: "State / Region", state: "State / Region", destination_country: "Country" };
+const humKey = (k) => tp("field." + k, own(FLAB, k) ? FLAB[k] : String(k || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()));
+function showOrdDet(out, raw) {
+out.replaceChildren(); let p = null; try { p = jP(raw); } catch {}
+if (p && typeof p === "object" && !Array.isArray(p)) {
+const dl = mkEl("dl", { class: "sv-kv-list" });
+for (const [k, v] of Object.entries(p)) { if (v == null || String(v).trim() === "") continue; const r = mkEl("div", { class: "sv-kv-row" }); r.append(mkEl("dt", null, humKey(k)), mkEl("dd", null, typeof v === "object" ? jS(v) : v)); dl.appendChild(r); }
+out.appendChild(dl.children.length ? dl : pMuted(tp("no_recipient_details", "No details.")));
+} else out.appendChild(mkEl("pre", { class: "sovret-portal-json" }, raw));
+out.hidden = false;
+}
+async function decStrictTxt(eHex, sId, rHex, knd, tName, sv, kv) {
+const tb = parseTier(tName), w = await loadWasm(), pt = w.decrypt_rcenc_strict_customer(unhex(eHex), w.validate_strict_account_id(sId), tidHex, rHex, knd, tb, sv, kv);
+try { return decU8(pt); } finally { w.wipe_bytes(pt); }
+}
+async function decOrderPanel(pnl, sId) {
+const st = qs(pnl, "[data-sovret-portal-status]"), out = qs(pnl, "[data-sovret-portal-decrypted]");
+const eH = pnl.dataset.envelopeHex || "", oH = h32(pnl.dataset.orderIdHex), kv = pInt(pnl.dataset.keyVersion);
+if (!eH || !oH || !out) return;
+setTxt(st, tp("decrypting_order", "Decrypting..."));
+try { showOrdDet(out, await decStrictTxt(eH, sId, oH, 1, pnl.dataset.privacyTier || tierName, 1, kv)); setTxt(st, tp("order_decrypted", "Decrypted.")); }
+catch (e) { setTxt(st, tp("decryption_failed", "Decryption failed: {error}", { error: String(e.message || e) })); }
+}
+async function copyClip(tx, st, msg) { if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(tx); setTxt(st, msg); } }
+const licCopied = () => tp("license_copied", "Copied.");
+async function decLicCard(card, sId) {
+const st = qs(card, "[data-sovret-license-status]"), rev = qs(card, "[data-sovret-license-plaintext]"), cpB = qs(card, "[data-sovret-copy-license]"), svB = qs(card, "[data-sovret-save-license]");
+const eH = card.dataset.licenseEnvelopeHex || "", rH = h32(card.dataset.orderIdHex || card.dataset.resourceIdHex);
+const kd = pInt(card.dataset.envelopeKind), sv = pInt(card.dataset.schemaVersion, 2), kv = pInt(card.dataset.customerKeyVersion);
+if (!eH || !rH || !rev) return;
+setTxt(st, tp("decrypting_license", "Decrypting..."));
+try {
+const kt = await decStrictTxt(eH, sId, rH, kd, card.dataset.privacyTier || tierName, sv, kv);
+rev.textContent = kt; rev.hidden = false;
+if (cpB) { cpB.hidden = false; cpB.onclick = () => copyClip(kt, st, licCopied()); }
+if (svB) { svB.hidden = false; const sb = safeFn(card.dataset.filename || "license-key", "license-key"); svB.onclick = () => dlBlob([kt, "\n"], sb.endsWith(".txt") ? sb : sb + ".txt"); }
+setTxt(st, tp("decrypted_wasm", "Decrypted."));
+} catch (e) { setTxt(st, tp("license_decrypt_failed", "Failed: {error}", { error: String(e.message || e) })); }
+}
+async function decMsg(el, sId) {
+const eH = el.dataset.envelopeHex || "", oH = h32(el.dataset.orderIdHex), kv = pInt(el.dataset.keyVersion);
+if (!eH || !oH) return;
+try { el.textContent = await decStrictTxt(eH, sId, oH, 3, el.dataset.privacyTier || tierName, 1, kv); el.className = "sv-message-body"; } catch {}
+}
+function unwrapDek(w, gHex, cId, oHex, tb, gSv, cKv) {
+const pt = w.decrypt_rcenc_strict_customer(unhex(gHex), cId, tidHex, oHex, 1, tb, gSv, cKv);
+try {
+if (pt.byteLength === 32) return { fileDek: pt.slice(), fileIdHex: "", filename: "" };
+const p = jP(decU8(pt).trim()), dh = p && typeof p === "object" ? String(p.file_dek_hex || "").trim() : "";
+if (!/^[0-9a-fA-F]{64}$/.test(dh)) err("bad DEK");
+const fi = h32(p.file_id_hex || p.digital_asset_id_hex);
+return { fileDek: unhex(dh), fileIdHex: /^[0-9a-f]{32}$/.test(fi) ? fi : "", filename: typeof p.filename === "string" ? p.filename.trim() : "" };
+} finally { w.wipe_bytes(pt); }
+}
+const fetchDl = (di) => di.kind === "same-origin" ? fetch(di.href, { credentials: "same-origin", redirect: "error", headers: pTok ? { "X-Sovret-Portal-Token": pTok } : {} }) : fetch(di.href, { credentials: "omit", redirect: "error" });
+async function decFileBtn(btn, sId) {
+const st = byId(btn.dataset.statusId || ""), rawU = tr(btn.dataset.downloadUrl);
+let gH = tr(btn.dataset.fileDekGrantHex), fH = h32(btn.dataset.fileIdHex), sn = safeFn(btn.dataset.filename || "download.bin", "download.bin");
+const oH = h32(btn.dataset.orderIdHex || fH), cV = pInt(btn.dataset.customerKeyVersion || btn.dataset.keyVersion);
+const gSv = pInt(btn.dataset.grantSchemaVersion, 3), sK = pInt(btn.dataset.envelopeKind, 3), sSv = pInt(btn.dataset.schemaVersion);
+if (!rawU && !gH) return;
+let di = null;
+if (rawU) { try { di = classifyDl(rawU); } catch { return setTxt(st, tp("download_blocked", "Blocked")); } }
+btn.disabled = true; setTxt(st, di ? tp("downloading_rcstr", "Downloading...") : tp("decrypting_dek", "Decrypting..."));
+let gr = null;
+try {
+const tb = parseTier(btn.dataset.privacyTier || tierName), w = await loadWasm(), cId = w.validate_strict_account_id(sId);
+let enc = null;
+if (di) {
+let r = await fetchDl(di); if (!r.ok) err("dl " + r.status);
+const ct = lo(r.headers?.get?.("content-type"));
+if (di.kind === "same-origin" && ct.includes("application/json")) {
+const tk = await r.json().catch(() => ({}));
+if (tk.encrypted_delivery_rcenc_hex && !gH) gH = tr(tk.encrypted_delivery_rcenc_hex);
+if (tk.display_filename) sn = safeFn(tk.display_filename, sn);
+if (tk.digital_asset_id && !fH) fH = h32(tk.digital_asset_id);
+r = tk.download_url ? await fetchDl(classifyDl(tk.download_url)) : null;
+if (r && !r.ok) err("dl " + r.status);
+}
+if (r) enc = await readBounded(r, MAX_RCSTR);
+}
+if (gH) { gr = unwrapDek(w, gH, cId, oH, tb, gSv, cV); if (gr.fileIdHex) fH = gr.fileIdHex; if (gr.filename) sn = safeFn(gr.filename, sn); }
+if (!enc) { if (gr) return setTxt(st, tp("dek_verified", "Verified.")); err("no file"); }
+if (!fH) err("no file ID");
+const pt = gr && typeof w.decrypt_rcstr_with_file_dek === "function" ? w.decrypt_rcstr_with_file_dek(enc, gr.fileDek, tidHex, fH) : w.decrypt_rcstr_strict_customer(enc, cId, tidHex, fH, sK, tb, sSv, cV);
+let blob; try { blob = new Blob([pt], { type: "application/octet-stream" }); } finally { w.wipe_bytes(pt); }
+dlUrl(blob, sn);
+setTxt(st, tp("decrypted_saved", "Saved."));
+} catch (e) { setTxt(st, tp("decrypt_failed", "Failed: {error}", { error: String(e.message || e) })); }
+finally { await wipe(gr?.fileDek); btn.disabled = false; }
+}
+function wireUnlock(f) {
+if (!f || f.dataset.sovretWired === "true") return;
+f.dataset.sovretWired = "true";
+on(f, "submit", async (ev) => {
+ev.preventDefault(); const inp = findSId(f), sId = (inp ? inp.value.trim() : "") || actStrict; if (!sId) return;
+actStrict = sId; if (inp) inp.value = "";
+const op = byId("sovret-portal-order-panel"); if (op) await decOrderPanel(op, sId);
+for (const c of qsa(doc, "[data-sovret-license-card]")) await decLicCard(c, sId);
+for (const m of qsa(doc, "[data-sovret-e2ee-msg]")) await decMsg(m, sId);
+for (const b of qsa(doc, "[data-sovret-e2ee-file-btn]")) { b.disabled = false; b.dataset.unlockedAccountReady = "true"; }
+});
+const sb = qs(f, "button[type='submit']"); if (sb) sb.disabled = false;
+}
+const stageOf = (s) => { const x = lo(s); return /^(?:cancelled|canceled|refunded)$/.test(x) ? -1 : /^(?:delivered|fulfilled|completed)$/.test(x) ? 3 : /^(?:shipped|partially_fulfilled|ready|in_transit)$/.test(x) ? 2 : /^(?:paid|processing|partially_refunded)$/.test(x) ? 1 : 0; };
+const humSt = (s) => { const r = lo(s || "pending_payment"), n = r === "canceled" ? "cancelled" : r; return tp("status." + n, n.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())); };
+const liTi = (li, fb) => String(li.title || li.title_snapshot || li.sku || fb);
+function addMsg(list, m, oHex, oTier, kv, localEcho) {
+qs(list, "[data-sovret-messages-empty]")?.remove();
+const st = oTier === "strict" || tierName === "strict", sr = lo(m.sender || "buyer"), sT = lo(m.sender_type);
+const pr = m.plaintext_body || m.body, aiP = typeof pr === "string" && pr.startsWith("[AI Assistant] "), isAi = !st && (m.is_ai === true || sT === "ai" || sT === "ai_assistant" || sr === "ai" || (sr === "system" && aiP));
+const it = mkEl("article", { class: "sv-message-item", "data-sender": isAi ? "ai" : undefined }), mt = mkEl("div", { class: "sv-message-meta" });
+mt.appendChild(mkEl("strong", null, isAi ? tp("sender_ai", "AI Assistant") : sr === "buyer" || sr === "customer" ? tp("sender_you", "You") : sr === "system" ? tp("sender_system", "System") : tp("sender_store", "Store")));
+if (m.created_at) mt.appendChild(mkEl("span", { class: "sv-muted" }, " \u00b7 " + fmtDate(m.created_at)));
+const pl = isAi && aiP ? pr.slice(15) : pr, eH = m.encrypted_body_rcenc_hex || m.encrypted_body_hex;
+const ea = { class: "sv-muted", "data-sovret-e2ee-msg": "", "data-envelope-hex": eH, "data-order-id-hex": oHex, "data-key-version": kv, "data-privacy-tier": oTier };
+const rm = () => pMuted(tp("msg_removed", "[Message removed]"));
+const bd = st ? (localEcho === true && (sr === "buyer" || sr === "customer") && pl ? mkEl("p", { class: "sv-message-body" }, pl) : eH ? mkEl("p", ea, tp("msg_encrypted_strict", "Encrypted.")) : pl ? pMuted(tp("msg_strict_blocked", "Blocked plaintext."), { role: "alert", "data-sovret-strict-plaintext-blocked": "true" }) : rm()) : pl ? mkEl("p", { class: "sv-message-body" }, pl) : eH ? mkEl("p", ea, tp("msg_e2ee_sent", "Encrypted.")) : rm();
+it.append(mt, bd); list.appendChild(it);
+}
+function renderPortal(lr, ord) {
+lr.replaceChildren();
+const cur = tr(ord.currency || "EUR").toUpperCase(), pR = tierRank(tierName), rT = ord?.privacy_tier != null ? lo(ord.privacy_tier) : "", rR = rT ? tierRank(rT) : 0;
+const secC = "sv-btn sv-btn-secondary sv-hit", priC = "sv-btn sv-hit";
+if (pR === 0 || (rT && rR === 0) || (rR > 0 && rR < pR)) {
+const [ec, eb] = mkCard(tp("security_failed", "Security Error"));
+eb.appendChild(pMuted(tp("tier_downgrade_refused", "Privacy tier mismatch."), { role: "alert", "data-sovret-tier-downgrade-error": "true" }));
+lr.appendChild(ec); lr.hidden = false; return;
+}
+const eR = Math.max(pR, rR), oTier = eR === 3 ? "strict" : eR === 2 ? "enhanced" : "legacy", isS = oTier === "strict" || tierName === "strict", isL = oTier === "legacy" && tierName === "legacy";
+const oHex = h32(ord.order_id_hex || ord.order_id), kv = Number(ord.key_version) || 1;
+const waitA = tp("awaiting_staff_approval", "Awaiting Staff E2EE Approval"), humReq = tp("human_requested", "Human Support Requested");
+const [hc, hb] = mkCard(), top = mkEl("div", { class: "sv-header-row" });
+top.append(mkEl("h2", null, tp("order_heading", "Order {order}", { order: String(ord.order_number || ord.order_id || "") })), mkBdg(humSt(ord.status)));
+hb.appendChild(top);
+if (ord.created_at) hb.appendChild(pMuted(tp("placed_at", "Placed {date}", { date: fmtDate(ord.created_at) })));
+const stg = stageOf(ord.status);
+if (stg >= 0) {
+const ol = mkEl("ol", { class: "sv-stepper", "aria-label": tp("milestones_aria", "Milestones") });
+["placed", "paid", "shipped", "delivered"].forEach((k, i) => {
+const s = i < stg ? "done" : i === stg ? "active" : "pending";
+ol.appendChild(mkEl("li", { class: "sv-step", "data-state": s, "aria-current": s === "active" ? "step" : undefined }, (s === "done" ? "\u2713 " : "") + tp("step_" + k, k)));
+});
+hb.appendChild(ol);
+}
+if (ord.invoice_pdf_url) try { const p = mkP(); p.appendChild(mkA(secC, sameHref(ord.invoice_pdf_url, false), tp("download_invoice", "Invoice"))); hb.appendChild(p); } catch {}
+lr.appendChild(hc);
+const pmO = (ord.payment && typeof ord.payment === "object" ? ord.payment : null) || (ord.payment_method && typeof ord.payment_method === "object" ? ord.payment_method : null);
+const pmN = pmO?.display_name || pmO?.name || pmO?.label || ord.payment_method_label || ord.payment_method_name || "", pmI = pmO?.instructions || ord.payment_instructions || "", pmR = pmO?.reference || ord.payment_reference || "";
+const pmU = safeExtHref(pmO?.checkout_url || pmO?.payment_url || ord.checkout_redirect_url || ord.payment_url || "");
+if (pmN || pmI || pmR || pmU) {
+const [pc, pb] = mkCard(tp("payment_details", "Payment"));
+if (pmN) { const p = mkP(); p.appendChild(mkEl("strong", null, pmN)); pb.appendChild(p); }
+if (pmR) pb.appendChild(mkP(tp("payment_reference", "{ref}", { ref: String(pmR) })));
+if (pmI) pb.appendChild(mkP(pmI, { class: "sv-muted sv-pre-wrap" }));
+if (pmU) { const p = mkP(); p.appendChild(mkA(priC, pmU, tp("open_payment_link", "Pay"), { rel: "noopener noreferrer" })); pb.appendChild(p); }
+lr.appendChild(pc);
+}
+const ships = Array.isArray(ord.shipments) ? ord.shipments : ord.shipment && typeof ord.shipment === "object" ? [ord.shipment] : ord.tracking_number || ord.tracking_url ? [{ carrier_code: ord.carrier_code || ord.carrier || "", tracking_number: ord.tracking_number || "", tracking_url: ord.tracking_url || "", status: ord.shipment_status || ord.status || "", shipped_at: ord.shipped_at || null }] : [];
+if (ships.length) {
+const [sc, sb] = mkCard(tp("shipment_tracking", "Tracking"));
+for (const sh of ships) {
+const row = mkEl("div", { class: "sv-shipment-row" }), ps = [];
+if (sh.carrier_code || sh.carrier) ps.push(String(sh.carrier_code || sh.carrier).toUpperCase());
+if (sh.tracking_number) ps.push(tp("tracking_number", "#{number}", { number: String(sh.tracking_number) }));
+if (sh.status) ps.push("(" + humSt(sh.status) + ")");
+row.appendChild(mkP(ps.join(" \u00b7 ") || tp("shipment_prepared", "Prepared")));
+if (sh.shipped_at) row.appendChild(pMuted(tp("shipped_at", "{date}", { date: fmtDate(sh.shipped_at) })));
+const tu = safeExtHref(sh.tracking_url); if (tu) row.appendChild(mkA(secC, tu, tp("track_shipment", "Track"), { rel: "noopener noreferrer" }));
+sb.appendChild(row);
+}
+lr.appendChild(sc);
+}
+const [ic, ib] = mkCard(tp("order_summary", "Summary")), lis = arr(ord.items || ord.lines), itFb = tp("col_item", "Item");
+if (lis.length) {
+const w = mkEl("div", { class: "sv-table-wrap" }), tb = mkEl("table", { class: "sv-table" }), th = mkEl("thead"), hr = mkEl("tr"), td = mkEl("tbody");
+for (const c of [itFb, tp("col_qty", "Qty"), tp("col_unit", "Unit"), tp("col_total", "Total")]) hr.appendChild(mkEl("th", null, c));
+th.appendChild(hr);
+for (const li of lis) {
+const row = mkEl("tr"), ti = liTi(li, itFb), q = Number(li.quantity) || 1, uM = Number(li.unit_price_minor ?? 0) || 0, lM = li.line_total_minor !== undefined ? Number(li.line_total_minor) : uM * q;
+row.append(mkEl("td", null, li.sku && li.sku !== ti ? ti + " (" + li.sku + ")" : ti), mkEl("td", null, q), mkEl("td", null, fmtMoney(uM, cur)), mkEl("td", null, fmtMoney(lM, cur)));
+td.appendChild(row);
+}
+tb.append(th, td); w.appendChild(tb); ib.appendChild(w);
+}
+const tots = mkEl("dl", { class: "sv-totals" }), addT = (l, v, st) => { const r = mkEl("div", { class: st ? "sv-totals-row sv-totals-grand" : "sv-totals-row" }); r.append(mkEl("dt", null, l), mkEl("dd", null, v)); tots.appendChild(r); };
+addT(tp("subtotal", "Subtotal"), fmtMoney(ord.subtotal_minor ?? 0, cur));
+const dM = Number(ord.discount_minor ?? ord.order_discount_minor ?? 0) || 0; if (dM > 0) addT(tp("discount", "Discount"), fmtMoney(-dM, cur));
+const sM = Number(ord.shipping_minor ?? 0) || 0; addT(tp("shipping", "Shipping"), sM === 0 ? tp("free", "Free") : fmtMoney(sM, cur));
+const tM = Number(ord.tax_minor ?? 0) || 0; if (tM > 0) addT(tp("tax", "Tax"), fmtMoney(tM, cur));
+addT(tp("total", "Total"), fmtMoney(ord.total_minor ?? 0, cur), true);
+ib.appendChild(tots); lr.appendChild(ic);
+if (oTier === "strict" && ord.encrypted_fulfillment_hex) {
+const [pnl, pb] = mkCard(tp("unlock_heading", "Unlock"), "sovret-portal-order-panel", "article");
+Object.assign(pnl.dataset, { envelopeHex: ord.encrypted_fulfillment_hex, orderIdHex: oHex, keyVersion: kv, privacyTier: oTier });
+const f = mkEl("form", { id: "sovret-portal-unlock-form", method: "dialog" }), out = mkEl("div", { "data-sovret-portal-decrypted": "" }); out.hidden = true;
+f.append(mkField("portal-strict-id", tp("strict_id_label", "Strict ID"), mkEl("input", { id: "portal-strict-id", class: "sv-input", type: "text", "data-sovret-field": "strict_account_id", required: "", autocomplete: "off", placeholder: "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" })), mkSub(priC, tp("decrypt_locally", "Decrypt")), pMuted("", { "data-sovret-portal-status": "", ...liveA }));
+pb.append(pMuted(tp("unlock_desc", "Strict ID")), f, out);
+lr.appendChild(pnl); wireUnlock(f);
+}
+const lics = arr(ord.license_deliveries);
+if (lics.length) {
+const ls = mkEl("section", { class: "sv-portal-card", "aria-label": tp("licenses_aria", "Licenses") }), cpL = tp("copy_key", "Copy Key");
+ls.appendChild(mkEl("h3", null, tp("licenses_heading", "Licenses")));
+lics.forEach((lic, i) => {
+const [c, b] = mkCard(null, undefined, "article", "sv-card");
+b.appendChild(mkEl("strong", null, lic.title || tp("license_fallback", "#{index}", { index: i + 1 })));
+const eH = lic.encrypted_key_rcenc_hex || lic.envelope_hex || "", pL = lic.plaintext_license_key || lic.plaintext_key || "";
+if (lic.awaiting_staff_approval) b.appendChild(mkBdg(waitA, "p"));
+else if (lic.requires_eu_withdrawal_waiver && !eH && !pL) b.appendChild(pMuted(tp("waiver_required_license", "Waiver"), { "data-sovret-waiver-required": "true" }));
+else if (eH) {
+sa(c, "data-sovret-license-card", "");
+Object.assign(c.dataset, { licenseEnvelopeHex: String(eH), orderIdHex: oHex, resourceIdHex: oHex, envelopeKind: "1", schemaVersion: "2", customerKeyVersion: String(lic.buyer_key_version || lic.customer_key_version || 1), filename: String(lic.filename || "license-key-" + (i + 1)), privacyTier: oTier });
+const pre = mkEl("pre", { "data-sovret-license-plaintext": "" }), nv = mkEl("div", { class: "sv-nav" }), cb = mkBtn(priC, cpL, { "data-sovret-copy-license": "" }), sb = mkBtn(secC, tp("save_txt", "Save"), { "data-sovret-save-license": "" });
+pre.hidden = cb.hidden = sb.hidden = true; nv.append(cb, sb);
+b.append(pMuted(tp("unlock_to_reveal_license", "Unlock"), { "data-sovret-license-status": "" }), pre, nv);
+} else if (pL && !isS) { const kt = String(pL), st = pMuted(""), cb = mkBtn(priC, cpL); cb.onclick = () => copyClip(kt, st, licCopied()); b.append(mkEl("pre", null, kt), cb, st); }
+else if (pL) b.appendChild(pMuted(tp("license_strict_blocked", "Blocked"), { role: "alert", "data-sovret-strict-plaintext-blocked": "true" }));
+else b.appendChild(pMuted(tp("available_after_payment", "Pending")));
+ls.appendChild(c);
+});
+lr.appendChild(ls);
+}
+const dfs = arr(ord.digital_files || ord.digital_entitlements);
+if (dfs.length) {
+const ds0 = mkEl("section", { class: "sv-portal-card", "aria-label": tp("downloads_aria", "Downloads") });
+ds0.appendChild(mkEl("h3", null, tp("downloads_heading", "Downloads")));
+dfs.forEach((df, i) => {
+const [c, b] = mkCard(null, undefined, "article", "sv-card"), fn = String(df.filename || df.display_filename || df.title || df.delivery_mode || tp("download_fallback", "#{index}", { index: i + 1 }));
+b.appendChild(mkEl("strong", null, fn));
+if (df.download_count !== undefined && df.max_downloads != null) b.appendChild(pMuted(tp("downloads_used", "Downloads used: {used} / {max}", { used: df.download_count, max: df.max_downloads })));
+const dm = lo(df.delivery_mode), gH = tr(df.encrypted_delivery_rcenc_hex), isE = df.is_e2ee_rcstr === true || df.client_encrypted === true || dm === "e2ee_staff_approved" || Boolean(gH) || isS, du = tr(df.download_url);
+if (df.awaiting_staff_approval) b.appendChild(mkBdg(waitA, "p"));
+else if (df.revoked) b.appendChild(mkBdg(tp("download_revoked", "Download Revoked"), "p"));
+else if (df.requires_eu_withdrawal_waiver && !df.eu_withdrawal_waived_at) b.appendChild(pMuted(tp("waiver_required_download", "Waiver"), { "data-sovret-waiver-required": "true" }));
+else if (isE && (du || gH)) {
+const sid = "sovret-df-status-" + i, bt = mkBtn(priC, du ? tp("decrypt_download", "Download") : tp("unlock_file_key", "Unlock"), { "data-sovret-e2ee-file-btn": "", "data-download-url": du || undefined, "data-file-dek-grant-hex": gH || undefined, "data-grant-schema-version": gH ? df.grant_schema_version || 3 : undefined, "data-order-id-hex": oHex, "data-file-id-hex": h32(df.file_id_hex || df.digital_asset_id || df.id) || oHex, "data-filename": fn, "data-customer-key-version": df.buyer_key_version || df.customer_key_version || 1, "data-key-version": df.key_version || kv, "data-envelope-kind": df.envelope_kind || undefined, "data-schema-version": df.schema_version || undefined, "data-privacy-tier": oTier, "data-is-e2ee-rcstr": "true", "data-status-id": sid });
+bt.disabled = !actStrict; b.append(bt, pMuted("", { id: sid, role: "status" }));
+} else if (du && !isE && !isS) { try { const a = mkA(priC, classifyDl(du).href, tp("download_file", "Download"), { rel: "noopener noreferrer" }); a.download = safeFn(fn, "download"); b.appendChild(a); } catch {} }
+else b.appendChild(pMuted(tp("status_line", "{status}", { status: humSt(df.status || "pending") })));
+ds0.appendChild(c);
+});
+lr.appendChild(ds0);
+}
+const [mc, mb] = mkCard(tp("messages_heading", "Messages"), "sovret-portal-messages-section"), ml = mkEl("div", { id: "sovret-portal-messages-list", class: "sv-messages" });
+const rMs = arr(ord.messages || ord.portal_messages);
+if (!rMs.length) ml.appendChild(pMuted(tp("messages_empty", "None"), { "data-sovret-messages-empty": "" }));
+else for (const m of rMs) addMsg(ml, m, oHex, oTier, kv);
+mb.appendChild(ml);
+const mf = mkEl("form", { id: "sovret-portal-message-form", class: "sv-message-form", method: "dialog" }), ma = mkEl("textarea", { id: "sovret-portal-message-input", class: "sv-input", "data-sovret-field": "body", rows: 3, maxlength: 4000, required: "", placeholder: tp("message_placeholder", "Message") });
+const mActs = mkActs(), mBtn = mkSub(priC, tp("send_message", "Send")), eBtn = mkBtn("sv-btn sv-btn-secondary sv-btn-sm", isS ? tp("strict_direct_human", "Human") : tp("speak_to_human", "Human"), { id: "sovret-portal-escape-btn", "data-sovret-strict-direct-human": isS ? "true" : undefined });
+mActs.append(mBtn, eBtn);
+const mSt = pMuted("", { id: "sovret-portal-message-status", ...liveA });
+const postP = (p, b, fb) => apiOk(p, "POST", b, fb, { "X-Sovret-Portal-Token": pTok });
+on(eBtn, "click", async () => {
+if (isS) return setTxt(mSt, tp("strict_human_info", "Human"));
+if (!pTok) return; eBtn.disabled = true; setTxt(mSt, tp("connecting_human", "..."));
+try { await postP("portal/messages/escape", "{}", tp("human_connect_error", "Error")); eBtn.textContent = humReq; setTxt(mSt, tp("human_connected", "OK")); }
+catch (e) { eBtn.disabled = false; setTxt(mSt, e.message || e); }
+});
+mf.append(mkField("sovret-portal-message-input", isL ? tp("message_label", "Message") : tp("message_label_e2ee", "Message"), ma), mActs, mSt);
+on(mf, "submit", async (ev) => {
+ev.preventDefault(); const tx = ma.value.trim(); if (!tx || !pTok) return;
+mBtn.disabled = true; setTxt(mSt, tp("sending_message", "..."));
+try {
+const pl = isL ? { plaintext_body: tx } : { encrypted_body_rcenc_hex: await encOrg(tx, oHex, 3, oTier) };
+await attachPow(pl);
+const data = await postP("portal/messages", pl, tp("message_send_error", "Error"));
+const nowIso = () => new Date().toISOString();
+ma.value = ""; addMsg(ml, { sender: "buyer", plaintext_body: tx, created_at: data?.created_at || nowIso() }, oHex, oTier, kv, true);
+const ai = !isS && data ? pickAi(data.ai_reply) : null;
+if (ai) { addMsg(ml, { sender: "system", sender_type: "ai", is_ai: true, plaintext_body: ai.text, created_at: ai.createdAt || nowIso() }, oHex, oTier, kv, false); setTxt(mSt, tp("ai_replied", "Replied")); }
+else if (data?.handed_off_to_human) { if (!isS) { eBtn.disabled = true; eBtn.textContent = humReq; } setTxt(mSt, tp("routed_to_human", "Routed")); }
+else setTxt(mSt, tp("message_sent", "Sent"));
+} catch (e) { setTxt(mSt, e.message || e); } finally { mBtn.disabled = false; }
+});
+mb.appendChild(mf); lr.appendChild(mc);
+const canR = /^(?:paid|fulfilled|partially_fulfilled|delivered|completed|partially_refunded)$/.test(lo(ord.status)), exR = arr(ord.returns), rIs = lis.filter((li) => Boolean(li && (li.id || li.order_item_id)));
+if (exR.length || (canR && rIs.length)) {
+const [rc, rb] = mkCard(tp("rma_heading", "Returns"), "sovret-portal-rma-section"), rl = mkEl("div", { id: "sovret-portal-returns-list" });
+const addR = (r) => rl.appendChild(pMuted(String(r.rma_number || r.id || tp("rma_return_fallback", "Return")) + " \u2014 " + humSt(r.status || "requested") + (r.reason_code ? " \u00b7 " + tp("rma_reason." + r.reason_code, r.reason_code) : "")));
+exR.forEach(addR); rb.appendChild(rl);
+if (canR && rIs.length) {
+const rf = mkEl("form", { id: "sovret-portal-return-form", method: "dialog" }), ibx = mkEl("div", { class: "sv-field" }), rRows = [];
+ibx.appendChild(mkEl("label", null, tp("rma_select_items", "Items")));
+rIs.forEach((li, i) => {
+const id = tr(li.id || li.order_item_id), mx = Math.max(1, pInt(li.quantity)), uM = Number(li.unit_price_minor ?? 0) || 0, lM = li.line_total_minor !== undefined ? Number(li.line_total_minor) : uM * mx;
+const cb = mkEl("input", { type: "checkbox", "data-sovret-rma-line": id, "data-order-item-id": id }), qe = mkEl("input", { type: "number", min: 1, max: mx, "data-sovret-rma-qty": id, value: mx }), row = mkEl("div", { class: "sv-rma-line-row" });
+cb.checked = i === 0; rRows.push({ cb, qe, id, mx, uM, lM });
+row.append(cb, mkEl("span", null, " " + liTi(li, itFb) + " "), qe); ibx.appendChild(row);
+});
+const mkSel = (id, lb, fl, px, ks) => { const s = mkEl("select", { id, class: "sv-input", "data-sovret-field": fl }); for (const k of ks) s.appendChild(mkEl("option", { value: k }, tp(px + k, k))); s.value = ks[0]; return [mkField(id, lb, s), s]; };
+const [rF, rS] = mkSel("sovret-rma-reason", tp("rma_reason_label", "Reason"), "reason_code", "rma_reason.", ["damaged", "defective", "wrong_item", "not_as_described", "changed_mind", "other"]);
+const [mF, mS] = mkSel("sovret-rma-refund-method", tp("rma_method_label", "Refund"), "refund_method", "rma_method.", ["original_payment", "store_credit"]);
+const na = mkEl("textarea", { id: "sovret-rma-note", class: "sv-input", "data-sovret-field": "buyer_note", rows: 2, maxlength: 2000, placeholder: tp("rma_note_placeholder", "Note") }), rSub = mkSub(secC, tp("rma_submit", "Return"), { id: "sovret-rma-submit" }), rSt = pMuted("", { id: "sovret-rma-status", ...liveA });
+rf.append(ibx, rF, mF, mkField("sovret-rma-note", isL ? tp("rma_note_label", "Note") : tp("rma_note_label_e2ee", "Note"), na), rSub, rSt);
+on(rf, "submit", async (ev) => {
+ev.preventDefault(); if (!pTok) return;
+const ls = [];
+for (const { cb, qe, id, mx, uM, lM } of rRows) { if (!cb.checked) continue; const q = Math.min(mx, Math.max(1, pInt(qe.value || mx))); ls.push({ order_item_id: id, quantity: q, refund_line_minor: Math.max(0, lM > 0 ? Math.round((lM * q) / mx) : uM * q) }); }
+if (!ls.length) return setTxt(rSt, tp("rma_select_one", "Select item"));
+const rc0 = tr(rS.value || "other").slice(0, 64), nt = na.value.trim(); rSub.disabled = true; setTxt(rSt, tp("rma_submitting", "..."));
+try {
+const pl = { reason_code: rc0, refund_method: tr(mS.value || "original_payment"), lines: ls };
+if (nt) { if (isL) pl.buyer_note = nt; else pl.encrypted_note_rcenc_hex = await encOrg(nt, oHex, 3, oTier); }
+await attachPow(pl);
+const data = await postP(tr(ord.return_request_url) || "/api/v1/store/portal/returns", pl, tp("rma_error", "Error"));
+na.value = ""; addR({ rma_number: data.rma_number || data.id || "RMA", status: data.status || "requested", reason_code: rc0 });
+setTxt(rSt, data?.rma_number ? tp("rma_submitted_num", "{number}", { number: data.rma_number }) : tp("rma_submitted", "Submitted"));
+} catch (e) { setTxt(rSt, e.message || e); } finally { rSub.disabled = false; }
+});
+rb.appendChild(rf);
+}
+lr.appendChild(rc);
+}
+lr.hidden = false;
+}
+async function loadPortal(tok) {
+const ct = tr(tok), lr = byId("sovret-portal-live-root"), emp = byId("sovret-portal-empty"), st = byId("sovret-portal-lookup-status");
+if (!ct || !lr) return;
+setTxt(st, tp("loading_order", "..."));
+try {
+const { resp, data } = await apiJson("/api/v1/store/portal/order", "GET", undefined, { "X-Sovret-Portal-Token": ct });
+if (!resp.ok) {
+const msg = apiErr(data, tp("order_not_found", "Not found"));
+if (resp.status === 401 || resp.status === 403) tokStore("del");
+if (st) st.textContent = msg; else { lr.replaceChildren(pMuted(msg)); lr.hidden = false; }
+if (emp) emp.hidden = false; return;
+}
+pTok = ct; actOrd = data; tokStore("set", ct); setTxt(st, ""); if (emp) emp.hidden = true;
+renderPortal(lr, actOrd);
+} catch (e) { setTxt(st, tp("load_order_error", "{error}", { error: String(e.message || e) })); }
+}
+const exUnl = byId("sovret-portal-unlock-form"); if (exUnl) wireUnlock(exUnl);
+const lkF = byId("sovret-portal-lookup-form");
+if (lkF) {
+on(lkF, "submit", async (ev) => {
+ev.preventDefault(); const v = qs(lkF, "input[data-sovret-field='portal_token'], #sovret-portal-token-input, input[name='portal_token']")?.value.trim() || "";
+if (!v) return setTxt(byId("sovret-portal-lookup-status"), tp("enter_token", "Enter token"));
+await loadPortal(v);
+});
+const sb = qs(lkF, "button[type='submit']"); if (sb) sb.disabled = false;
+}
+let initTok = "";
+const hm = (win.location.hash || "").match(/(?:^#|&)token=([^&]+)/);
+if (hm?.[1]) { try { initTok = decodeURIComponent(hm[1]).trim(); } catch { initTok = hm[1].trim(); } win.history?.replaceState?.(null, "", win.location.pathname + win.location.search); if (initTok) tokStore("set", initTok); }
+else initTok = tokStore("get");
+if (initTok && byId("sovret-portal-live-root")) void loadPortal(initTok);
+on(doc, "click", (ev) => {
+const fb = ev.target?.closest?.("[data-sovret-e2ee-file-btn]"); if (!fb) return;
+ev.preventDefault(); const sId = actStrict || findSId(byId("sovret-portal-unlock-form") || doc)?.value.trim() || ""; if (sId) void decFileBtn(fb, sId);
+});
+const wdR = byId("sovret-withdraw-root");
+if (wdR) {
+const wT = lo(wdR.dataset.privacyTier || tierName || "enhanced"), wI = (s) => byId("sovret-wd-" + s);
+const tkI = wI("token"), ldB = wI("load-btn"), ctB = wI("continue-btn"), oS = wI("order-select"), oI = wI("order-id");
+const lSt = wI("load-status"), iW = wI("items-wrap"), iL = wI("items-list"), s1 = wI("step1-status"), s2 = wI("step2-status"), cfB = wI("confirm-btn");
+const curSc = () => qs(wdR, 'input[name="withdraw_scope"]:checked')?.value || "full_order";
+let pend = null, sOrds = [];
+if (tkI && initTok) tkI.value = initTok; if (ldB) ldB.disabled = false; if (ctB) ctB.disabled = false;
+const setStp = (n) => {
+for (const li of qsa(wdR, "[data-wd-step]")) { const k = Number(li.dataset.wdStep || 0), st = k < n ? "done" : k === n ? "active" : "pending"; sa(li, "data-state", st); if (st === "active") sa(li, "aria-current", "step"); else ra(li, "aria-current"); }
+for (const k of [1, 2, 3]) { const s = byId("sovret-withdraw-step" + k); if (s) s.hidden = k !== n; }
+};
+const renIts = (its) => {
+if (!iL) return; iL.replaceChildren();
+for (const li of arr(its)) {
+const id = tr(li.order_item_id || li.id); if (!id) continue;
+const row = mkEl("label", { class: "sv-rma-line-row" }), cb = mkEl("input", { type: "checkbox", "data-wd-item-id": id }); cb.checked = true;
+row.append(cb, mkEl("span", null, " " + liTi(li, id) + " \u00d7 " + (Number(li.quantity) || 1))); iL.appendChild(row);
+}
+};
+for (const r of qsa(wdR, 'input[name="withdraw_scope"]')) on(r, "change", () => { if (iW) iW.hidden = curSc() !== "partial_items"; });
+on(ldB, "click", async () => {
+const tk = tr(tkI?.value); if (!tk) return setTxt(lSt, tp("enter_token", "Enter token"));
+ldB.disabled = true; setTxt(lSt, tp("loading_order", "..."));
+try {
+const data = await apiOk("portal/order", "GET", undefined, tp("order_not_found", "Not found"), { "X-Sovret-Portal-Token": tk });
+if (oI && data.order_id) oI.value = String(data.order_id); renIts(data.items || data.lines);
+setTxt(lSt, tp("order_heading", "Order {order}", { order: String(data.order_number || data.order_id || "") }));
+} catch (e) { setTxt(lSt, e.message || e); } finally { ldB.disabled = false; }
+});
+if (oS) {
+on(oS, "change", () => { const m = sOrds.find((o) => String(o.id) === oS.value); if (oI && oS.value) oI.value = oS.value; if (m) renIts(m.items); });
+void apiJson("account/orders").then(({ resp, data }) => {
+if (!resp.ok || !Array.isArray(data.orders) || !data.orders.length) return;
+sOrds = data.orders; oS.replaceChildren(mkEl("option", { value: "" }, "\u2014"));
+const pre = tr(wdR.dataset.prefillOrderId);
+for (const o of sOrds) oS.appendChild(mkEl("option", { value: o.id }, String(o.order_number || o.id) + " \u2014 " + fmtMoney(o.total_minor, o.currency)));
+const m = pre && sOrds.find((o) => String(o.id) === pre); if (m) { oS.value = pre; renIts(m.items); }
+const sw = wI("session-wrap"); if (sw) sw.hidden = false;
+}).catch(() => {});
+}
+on(byId("sovret-withdraw-form"), "submit", (ev) => {
+ev.preventDefault(); const tk = tr(tkI?.value), oid = tr(oI?.value), sc = curSc(), sm = tr(wI("statement")?.value);
+if (!tk && !oid) return setTxt(s1, tw("enter_token_or_order", "Enter order"));
+const ids = sc === "partial_items" ? Array.from(qsa(wdR, "[data-wd-item-id]:checked"), (c) => c.dataset.wdItemId).filter(Boolean) : [];
+if (sc === "partial_items" && !ids.length) return setTxt(s1, tw("select_item", "Select item"));
+setTxt(s1, ""); pend = { tk, oid, sc, ids, sm };
+const box = wI("summary");
+if (box) {
+box.replaceChildren(mkP(tw("summary_order", "{order}", { order: oid || tp("order_summary", "Order") })), mkP(sc === "partial_items" ? tw("summary_scope_partial", "{count}", { count: ids.length }) : tw("summary_scope_full", "Full")));
+if (sm) box.appendChild(pMuted(wT === "legacy" ? sm : tp("msg_e2ee_sent", "Encrypted")));
+}
+setStp(2);
+});
+on(wI("back-btn"), "click", () => { setTxt(s2, ""); setStp(1); });
+on(cfB, "click", async () => {
+if (!pend) return; cfB.disabled = true; setTxt(s2, tw("submitting", "..."));
+try {
+const { tk, oid, sc, ids, sm } = pend, b = { confirm_withdrawal: true, scope: sc, item_ids: ids };
+if (oid) b.order_id = oid;
+if (sm) {
+if (wT === "legacy") b.buyer_statement = sm;
+else { const oh = h32(oid); if (!/^[0-9a-f]{32}$/.test(oh)) err(tw("enter_token_or_order", "Order ID")); b.encrypted_statement_rcenc = await encOrg(sm, oh, 3, wT, tr(wI("strict-id")?.value)); }
+}
+const data = await apiOk("withdrawals", "POST", b, tw("failed", "Failed"), tk ? { "X-Sovret-Portal-Token": tk } : undefined);
+const rec = String(data.durable_ack_receipt_text || "");
+setTxt(wI("ack-note"), data.ack_email_enqueued ? tw("email_sent", "Sent") : tw("strict_save", "Save"));
+setTxt(wI("ref"), data.withdrawal_reference); setTxt(wI("confirmed-at"), fmtDate(data.confirmed_at)); setTxt(wI("channel"), data.durable_ack_channel); setTxt(wI("sha256"), data.ack_receipt_sha256); setTxt(wI("receipt-text"), rec);
+const db = wI("download-btn"); if (db) db.onclick = () => dlBlob(rec + "\n", "withdrawal-" + safeFn(data.withdrawal_reference || "receipt", "receipt") + ".txt");
+setTxt(s2, tw("confirmed", "Confirmed")); setStp(3);
+} catch (e) { setTxt(s2, e.message || e); } finally { cfB.disabled = false; }
+});
+}
+const acR = byId("sovret-account-root");
+if (acR) {
+const aT = lo(acR.dataset.privacyTier || tierName || "enhanced"), lp = safeLocPfx(acR.dataset.localePrefix), isL = aT === "legacy", isS = aT === "strict", aI = (s) => byId("sovret-acct-" + s);
+const gEl = byId("sovret-account-guest"), hEl = byId("sovret-account-hub"), aF = aI("addr-form"), oL = aI("orders-list"), oSt = aI("orders-status"), aL = aI("addr-list"), aSt = aI("addr-status"), fL = aI("fav-list"), fSt = aI("fav-status");
+const sSm = "sv-btn sv-btn-secondary sv-btn-sm", pSm = "sv-btn sv-btn-sm", rC = { class: "sv-header-row", style: "min-height:auto;flex-wrap:wrap" };
+const AF = [["recipient_name", "recipient"], ["street_line1", "street1"], ["street_line2", "street2"], ["postal_code", "postal"], ["city", "city"], ["state_region", "state"], ["country_code", "country"], ["phone", "phone"]];
+let cAd = [], dAd = new Map();
+for (const b of qsa(acR, "form button[type='submit'][disabled]")) b.disabled = false;
+const wTabs = (at, px) => { const bs = Array.from(qsa(acR, "[" + at + "]")); for (const b of bs) on(b, "click", () => { const v = ga(b, at); for (const x of bs) { const k = ga(x, at), ok = k === v, p = byId(px + k); sa(x, "aria-selected", String(ok)); if (p) p.hidden = !ok; } }); };
+wTabs("data-sovret-acct-auth-tab", "sovret-acct-panel-"); wTabs("data-sovret-acct-tab", "sovret-acct-tab-");
+on(byId("sv-acct-gen-strict-btn"), "click", async () => {
+const inp = byId("sv-acct-reg-strict-id");
+try { const w = await loadWasm(), rb = w.generate_strict_account_id_bytes?.(); let f = ""; if (rb) { try { f = decU8(rb); } finally { w.wipe_bytes(rb); } } else f = w.generate_strict_account_id(); if (inp) inp.value = f; }
+catch (e) { setTxt(aI("register-status"), e.message || e); }
+});
+on(byId("sv-acct-save-strict-btn"), "click", () => { const v = byId("sv-acct-reg-strict-id")?.value.trim(); if (v) dlBlob([t("checkout.strict_id_backup_header", "Strict ID") + "\n", v + "\n", t("checkout.strict_id_backup_note", "Backup") + "\n"], "sovret-strict-account-id.txt"); });
+async function opqReg(w, id, sc) {
+if (!w.opaque_register_start || !w.opaque_register_finish) err(ta("opaque_unavailable", "WASM"));
+const s1 = jP(w.opaque_register_start(sc)), data = await apiOk("auth/opaque/register/start", "POST", { ...id, registration_request_hex: s1.registration_request_hex }, ta("auth_error", "Error"));
+const h = tr(w.opaque_register_finish(s1.client_state_hex, data.registration_response_hex));
+return { h, b64: b64Url(unhex(h)) };
+}
+async function runAuth(md, fm, st) {
+const bt = qs(fm, "button[type='submit']"); if (bt) bt.disabled = true; setTxt(st, ta("loading", "..."));
+let sc = null;
+try {
+const w = await loadWasm(), id = {}, ex = {}, ae = ta("auth_error", "Error");
+if (isS) {
+const cn = w.validate_strict_account_id(findSId(fm)?.value.trim() || ""), ss = jP(w.derive_strict_session_json(cn, tidHex));
+id.auth_lookup_id_hex = ss.auth_lookup_id_hex; ex.customer_vault_xwing_pk_hex = ss.xwing_public_key_hex; ex.customer_vault_ed25519_pk_hex = ss.ed25519_public_key_hex;
+sc = w.derive_strict_auth_secret(cn, tidHex); actStrict = cn;
+} else {
+const fd = new FormData(fm), pw = String(fd.get("password") || "");
+if (md === "register" && pw !== String(fd.get("password_confirm") || "")) err(ta("pw_mismatch", "Mismatch"));
+id.email = tr(fd.get("email")); sc = encU8(pw);
+}
+if (md === "register") {
+const b = { ...id, ...ex, registration_upload_hex: (await opqReg(w, id, sc)).h }; await attachPow(b, "strict_auth");
+await apiOk("auth/register", "POST", b, ae);
+} else {
+if (!w.opaque_login_start || !w.opaque_login_finish) err(ta("opaque_unavailable", "WASM"));
+const s1 = jP(w.opaque_login_start(sc)), d1 = await apiOk("auth/opaque/login/start", "POST", { ...id, credential_request_hex: s1.credential_request_hex }, ae);
+const b = { challenge_id: d1.challenge_id, credential_finalization_hex: tr(w.opaque_login_finish(s1.client_state_hex, d1.credential_response_hex)) };
+await attachPow(b, "strict_auth");
+await apiOk("auth/opaque/login/finish", "POST", b, ae);
+}
+fm.reset(); setTxt(st, ""); await hydrate();
+} catch (e) { setTxt(st, e.message || e); } finally { await wipe(sc); if (bt) bt.disabled = false; }
+}
+for (const [m, f, s] of [["signin", "signin-form", "signin-status"], ["register", "register-form", "register-status"]]) { const fm = aI(f); on(fm, "submit", (ev) => { ev.preventDefault(); void runAuth(m, fm, aI(s)); }); }
+const rRF = aI("reset-req-form"), rCF = aI("reset-confirm-form");
+on(rRF, "submit", async (ev) => {
+ev.preventDefault(); const em = tr(new FormData(rRF).get("email")), st = aI("reset-req-status"); if (!em) return;
+try { const pw = await win.SovretLive?.fetchAndSolvePow?.("strict_auth"); await apiOk("auth/password-reset/request", "POST", { email: em, ...(pw ? { pow_session_nonce: pw.sessionNonce, pow_payload_b64: pw.powPayloadB64 } : {}) }, ta("reset_error", "Error")); setTxt(st, ta("reset_sent", "Sent")); } catch (e) { setTxt(st, e.message || e); }
+});
+on(rCF, "submit", async (ev) => {
+ev.preventDefault(); const st = aI("reset-confirm-status"), fd = new FormData(rCF); let pw = null;
+try {
+const w = await loadWasm(); pw = encU8(String(fd.get("new_password") || ""));
+const { b64 } = await opqReg(w, { email: tr(fd.get("email")) }, pw);
+await apiOk("auth/password-reset/confirm", "POST", { reset_token: tr(fd.get("reset_token")), opaque_registration_upload_b64: b64 }, ta("reset_error", "Error"));
+rCF.reset(); setTxt(st, ta("reset_done", "Updated"));
+} catch (e) { setTxt(st, e.message || e); } finally { await wipe(pw); }
+});
+async function loadOrds() {
+if (!oL) return; const { resp, data } = await apiJson("account/orders"); if (!resp.ok) return;
+const os = arr(data.orders); oL.replaceChildren();
+if (!os.length) return void oL.appendChild(pMuted(ta("orders_empty", "None")));
+for (const o of os) {
+const [c, b] = mkCard(), row = mkEl("div", rC), ac = mkActs();
+row.append(mkEl("strong", null, String(o.order_number || o.id)), mkBdg(humSt(o.status)));
+b.append(row, pMuted(fmtDate(o.created_at) + " \u00b7 " + fmtMoney(o.total_minor, o.currency)));
+const is = arr(o.items); if (is.length) b.appendChild(pMuted(is.map((i) => (Number(i.quantity) || 1) + "\u00d7 " + String(i.title || i.sku || "")).join(", ")));
+if (o.can_reorder) {
+const rb = mkBtn(pSm, ta("reorder", "Reorder"));
+on(rb, "click", async () => {
+rb.disabled = true; setTxt(oSt, ta("reordering", "..."));
+try {
+const d = await apiOk("account/orders/" + eU(o.id) + "/reorder", "POST", {}, ta("reorder_error", "Error"));
+setTxt(oSt, ta("reordered", "{count}", { count: Number(d.added_count) || 0 }));
+await win.SovretLive?.refreshCartDrawer?.(true, d);
+} catch (e) { setTxt(oSt, e.message || e); } finally { rb.disabled = false; }
+});
+ac.appendChild(rb);
+}
+const tu = safeExtHref(o.latest_tracking_url); if (tu) ac.appendChild(mkA(sSm, tu, tp("track_shipment", "Track"), { rel: "noopener noreferrer" }));
+ac.append(mkA(sSm + " no-prerender", lp + "/portal" + storeQ(), ta("open_portal", "Portal"), { "data-sovret-hard-nav": "" }), mkA(sSm + " no-prerender", lp + "/withdraw" + storeQ({ order_id: o.id }), ta("withdraw_order", "Withdraw"), { "data-sovret-hard-nav": "" }));
+b.appendChild(ac); oL.appendChild(c);
+}
+}
+function openAF(ed, f) {
+if (!aF) return; const sv = (id, v) => { const e = byId("sv-addr-" + id); if (e) e.value = v || ""; };
+sv("edit-id", ed?.id); sv("label", ed?.label);
+for (const [k, id] of AF) sv(id, f?.[k] || (k === "country_code" ? ed?.country_code_hint : ""));
+for (const [id, v] of [["def-ship", ed?.is_default_shipping], ["def-bill", ed?.is_default_billing]]) { const e = byId("sv-addr-" + id); if (e) e.checked = Boolean(v); }
+aF.hidden = false;
+}
+function renAds() {
+if (!aL) return; aL.replaceChildren();
+if (!cAd.length) return void aL.appendChild(pMuted(ta("addresses_empty", "None")));
+for (const a of cAd) {
+const [c, b] = mkCard(), hr = mkEl("div", rC), bg = mkActs(), ac = mkActs();
+if (a.is_default_shipping) bg.appendChild(mkBdg(ta("addr_default_ship", "Shipping")));
+if (a.is_default_billing) bg.appendChild(mkBdg(ta("addr_default_bill", "Billing")));
+hr.append(mkEl("strong", null, String(a.label || "") + (a.country_code_hint ? " (" + a.country_code_hint + ")" : "")), bg); b.appendChild(hr);
+const pt = isL ? a : dAd.get(a.id) || null;
+if (pt) { b.appendChild(pMuted([pt.recipient_name, pt.street_line1, pt.street_line2, [pt.postal_code, pt.city, pt.state_region].filter(Boolean).join(" "), pt.country_code, pt.phone].filter(Boolean).join(" \u00b7 "))); const eb = mkBtn(sSm, ta("addr_edit", "Edit")); eb.onclick = () => openAF(a, pt); ac.appendChild(eb); }
+else b.appendChild(pMuted(ta("addr_e2ee_locked", "Encrypted")));
+const db = mkBtn(sSm, ta("addr_delete", "Delete"));
+db.onclick = async () => { db.disabled = true; try { await apiOk("account/addresses/" + eU(a.id), "DELETE", undefined, ta("addr_error", "Error")); dAd.delete(a.id); setTxt(aSt, ta("addr_deleted", "Removed")); await loadAds(); } catch (e) { db.disabled = false; setTxt(aSt, e.message || e); } };
+ac.appendChild(db); b.appendChild(ac); aL.appendChild(c);
+}
+}
+async function loadAds() { const { resp, data } = await apiJson("account/addresses"); if (resp.ok) { cAd = arr(data.addresses); renAds(); } }
+on(aI("addr-new-btn"), "click", () => openAF(null, null));
+on(aI("addr-cancel-btn"), "click", () => { if (aF) aF.hidden = true; });
+const uF = aI("addr-unlock-form");
+on(uF, "submit", async (ev) => {
+ev.preventDefault(); const inp = findSId(uF), rId = inp?.value.trim() || actStrict; if (!rId) return;
+actStrict = rId; if (inp) inp.value = "";
+for (const a of cAd) if (a.encrypted_address_rcenc_hex) try { dAd.set(a.id, jP(await decStrictTxt(a.encrypted_address_rcenc_hex, rId, h32(a.id), 1, a.privacy_tier || aT, 1, 1))); } catch {}
+renAds();
+});
+on(aF, "submit", async (ev) => {
+ev.preventDefault(); const fd = new FormData(aF), g = (k) => tr(fd.get(k)), eid = g("address_id"), fls = {};
+for (const [k] of AF) fls[k] = k === "country_code" ? g(k).toUpperCase() : g(k) || null;
+const bs = { label: g("label"), is_default_shipping: Boolean(byId("sv-addr-def-ship")?.checked), is_default_billing: Boolean(byId("sv-addr-def-bill")?.checked) };
+try {
+let b;
+if (isL) b = { ...bs, ...fls };
+else {
+const rId = actStrict || byId("sv-acct-addr-strict-id")?.value.trim() || ""; if (!rId) err(tp("unlock_strict_first", "Unlock"));
+const aH = eid ? h32(eid) : genUuidHex(), w = await loadWasm(), cn = w.validate_strict_account_id(rId), ss = jP(w.derive_strict_session_json(cn, tidHex));
+actStrict = cn; const pt = encU8(jS(fls)); let eH;
+try { eH = toHex(w.encrypt_rcenc_xwing(pt, tidHex, aH, 1, parseTier(aT), 1, jS([{ recipient_type: 2, key_id_hex: ss.xwing_key_id_hex, key_version: 1, xwing_public_key_hex: ss.xwing_public_key_hex }]))); } finally { w.wipe_bytes(pt); }
+b = { ...bs, id: hexUuid(aH), country_code_hint: fls.country_code || null, encrypted_address_rcenc: eH }; dAd.set(b.id, fls);
+}
+await apiOk(eid ? "account/addresses/" + eU(eid) : "account/addresses", eid ? "PATCH" : "POST", b, ta("addr_error", "Error"));
+aF.hidden = true; setTxt(aSt, ta("addr_saved", "Saved")); await loadAds();
+} catch (e) { setTxt(aSt, e.message || e); }
+});
+async function loadFavs() {
+if (!fL) return; const { resp, data } = await apiJson("favorites"); if (!resp.ok) return;
+const is = arr(data.items); fL.replaceChildren();
+if (!is.length) return void fL.appendChild(pMuted(ta("favorites_empty", "None")));
+for (const f of is) {
+const [c, b] = mkCard(), row = mkEl("div", rC), rm = mkBtn(sSm, ta("fav_remove", "Remove"));
+row.append(mkEl("strong", null, String(f.title || f.product_id || f.id)), mkEl("span", { class: "sv-muted" }, fmtMoney(f.price_when_favorited_minor, f.currency)));
+rm.onclick = async () => { rm.disabled = true; try { await apiOk("favorites/" + eU(f.id), "DELETE", undefined, ta("fav_error", "Error")); setTxt(fSt, ta("fav_removed", "Removed")); await loadFavs(); } catch (e) { rm.disabled = false; setTxt(fSt, e.message || e); } };
+b.append(row, rm); fL.appendChild(c);
+}
+}
+const exB = aI("export-btn"), outB = aI("signout-btn"), abIn = aI("abandoned-optin"), abSt = aI("prefs-status");
+if (abIn && !isS) on(abIn, "change", async () => {
+const v = Boolean(abIn.checked); abIn.disabled = true;
+try { await apiOk("account/preferences", "PATCH", { abandoned_cart_opt_in: v }, ta("prefs_error", "Error")); setTxt(abSt, ta("prefs_saved", "Saved")); }
+catch (e) { abIn.checked = !v; setTxt(abSt, e.message || e); } finally { abIn.disabled = false; }
+});
+on(exB, "click", async () => {
+const st = aI("export-status"); exB.disabled = true; setTxt(st, ta("export_downloading", "..."));
+try { const r = await fetchSame(sameHref(API + "account/export" + storeQ(), false)); if (!r.ok) err(ta("export_error", "Error")); dlBlob(await r.text(), "sovret-dsar-export.json", "application/json;charset=utf-8"); setTxt(st, ""); }
+catch (e) { setTxt(st, e.message || e); } finally { exB.disabled = false; }
+});
+on(outB, "click", async () => {
+outB.disabled = true;
+try { await apiJson("auth/logout", "POST", {}); actStrict = ""; cAd = []; dAd.clear(); if (hEl) hEl.hidden = true; if (gEl) gEl.hidden = false; setTxt(aI("global-status"), ta("signout_ok", "Signed out")); } finally { outB.disabled = false; }
+});
+async function hydrate() {
+try {
+const { resp, data } = await apiJson("auth/me");
+if (!resp.ok) { if (gEl) gEl.hidden = false; if (hEl) hEl.hidden = true; return; }
+setTxt(aI("identity"), data.email || data.customer_id || ""); const b2 = aI("b2b-block"); if (b2) b2.hidden = !data.b2b_company_id;
+if (abIn && !isS) abIn.checked = Boolean(data.abandoned_cart_opt_in);
+if (gEl) gEl.hidden = true; if (hEl) hEl.hidden = false;
+await Promise.all([loadOrds(), loadAds(), loadFavs()]);
+} catch {}
+}
+void hydrate();
+}
 })();
