@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source": "sovret-backend/crates/sovret-contracts/fixtures/contracts_golden.json",
+  "source": "sovret-storefront-contracts-v1",
   "problem_details": {
     "type": "https://sovret.app/errors/rate-limited",
     "title": "Too Many Requests",

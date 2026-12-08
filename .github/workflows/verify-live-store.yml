@@ -1,6 +1,6 @@
 name: Verify Live Storefront JS-Proof (Rekor v2)
 
-# Public live-store verification workflow (ADR-032).
+# Public live-store verification workflow.
 # Complementary to running `sovret-verify site` locally from a buyer's own network/IP
 # (a remote GitHub Actions check verifies public responses against Sigstore Public Good
 # Rekor v2 and pinned release tags, while local verification defeats targeted split-view attacks).

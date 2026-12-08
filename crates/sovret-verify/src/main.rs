@@ -649,7 +649,7 @@ mod tests {
     use sovret_verify::VerifyError;
 
     #[test]
-    fn m3_invalid_utf8_secret_fails_cleanly_and_out_file_uses_mode_0600()
+    fn invalid_utf8_secret_fails_cleanly_and_out_file_uses_mode_0600()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
 

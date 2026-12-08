@@ -10,8 +10,12 @@
 .DS_Store
 Thumbs.db
 
-# Temporary agent handoff files (e.g. security findings)
+# Local temporary files and developer notes
 .tmp/
+AGENTS.md
+opencode.jsonc
+.dev-notes/
+LOCAL_NOTES.md
 
 # Local dev wasm-bindgen outputs (built deterministically in CI into /dist/)
 /storefront-js/sovret_crypto_wasm.js

@@ -1051,7 +1051,7 @@ fn bip39_official_trezor_256bit_vectors_validation_and_recovery_bundle()
         Some(CryptoError::DecryptionFailed)
     );
 
-    // SEC-H5: All-zero Ed25519 identity seed MUST be rejected on both wrap and unwrap.
+    // All-zero Ed25519 identity seed MUST be rejected on both wrap and unwrap.
     let (zero_id_sk, _) = Ed25519SigningKey::from_seed_slice(&[0_u8; 32])?;
     assert_eq!(
         wrap_recovery_backup(
@@ -1730,7 +1730,7 @@ proptest! {
     }
 
     #[test]
-    fn proptest_arbitrary_inputs_never_panic_s1_3_parsers(
+    fn proptest_arbitrary_inputs_never_panic_staff_skl_recovery_parsers(
         bytes in proptest::collection::vec(any::<u8>(), 0..2048),
         text in ".*",
     ) {

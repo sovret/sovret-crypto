@@ -1229,7 +1229,7 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
     )?;
     assert_eq!(att_v1.tlog_base_url, "https://rekor.sigstore.dev");
 
-    // Attack 1 (Critical #1 regression): Unsigned `integratedTime` with NO TSA and NO SET MUST FAIL!
+    // Attack 1: Unsigned `integratedTime` with NO TSA and NO SET MUST FAIL.
     let mut unsigned_ts_bundle: serde_json::Value = serde_json::from_slice(&bundle_bytes)?;
     unsigned_ts_bundle["verificationMaterial"]["timestampVerificationData"] = serde_json::json!({});
     unsigned_ts_bundle["verificationMaterial"]["tlogEntries"][0]["integratedTime"] =
@@ -1244,7 +1244,7 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         .is_err()
     );
 
-    // Attack 2 (Critical #1 regression): Rewriting Rekor v1 `integratedTime` breaks SET verification!
+    // Attack 2: Rewriting Rekor v1 `integratedTime` breaks SET verification.
     let mut forged_set_ts = v1_bundle.clone();
     forged_set_ts["verificationMaterial"]["tlogEntries"][0]["integratedTime"] =
         serde_json::json!(signing_ts + 1);
@@ -1258,7 +1258,7 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         .is_err()
     );
 
-    // Attack 3 (Critical #1 regression): Valid TSA timestamp outside Fulcio leaf cert validity fails!
+    // Attack 3: Valid TSA timestamp outside Fulcio leaf cert validity fails.
     let expired_tsa = build_real_rfc3161_token(
         &tsa_leaf_sk,
         &tsa_leaf_cert,
@@ -1278,7 +1278,7 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         .is_err()
     );
 
-    // Attack 4 (High #5 regression): Unknown critical X.509 extension on leaf cert rejected.
+    // Attack 4: Unknown critical X.509 extension on leaf cert rejected.
     let crit_ext_leaf = build_test_fulcio_leaf(
         &ca_sk,
         &ca_cert,
@@ -1375,8 +1375,8 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         .into_bytes()
     };
 
-    // Attack 4b (Sec 14 CT/SCT regression): Missing SCT, tampered SCT sig, untrusted CT log,
-    // and out-of-window SCT timestamp MUST ALL FAIL CLOSED!
+    // Attack 4b (CT/SCT checks): Missing SCT, tampered SCT sig, untrusted CT log,
+    // and out-of-window SCT timestamp MUST ALL FAIL CLOSED.
     let no_sct_leaf = build_test_fulcio_leaf(
         &ca_sk,
         &ca_cert,
@@ -1479,7 +1479,7 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         "Fulcio leaf with SCT outside ctlog validFor window must fail closed"
     );
 
-    // MEDIUM-1 regression 1: Retired 2022 CT log signing a backdated 2022 SCT inside a 2026 leaf MUST FAIL!
+    // Retired 2022 CT log signing a backdated 2022 SCT inside a 2026 leaf MUST FAIL.
     let retired_backdated_sct_leaf = build_test_fulcio_leaf(
         &ca_sk,
         &ca_cert,
@@ -1502,10 +1502,10 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
             &policy
         )
         .is_err(),
-        "MEDIUM-1: backdated SCT from retired CT log must fail closed"
+        "backdated SCT from retired CT log must fail closed"
     );
 
-    // MEDIUM-1 regression 2: SCT inside both leaf & CT log window, but verified_timestamp exceeds ctlog.valid_end MUST FAIL!
+    // SCT inside both leaf & CT log window, but verified_timestamp exceeds ctlog.valid_end MUST FAIL.
     let retired_at_signing_sct_leaf = build_test_fulcio_leaf(
         &ca_sk,
         &ca_cert,
@@ -1528,10 +1528,10 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
             &policy
         )
         .is_err(),
-        "MEDIUM-1: SCT from CT log retired before verified_timestamp must fail closed"
+        "SCT from CT log retired before verified_timestamp must fail closed"
     );
 
-    // MEDIUM-1 regression 3: Active CT log SCT outside Fulcio leaf validity window (-120s before notBefore, +10s after notAfter) MUST FAIL!
+    // Active CT log SCT outside Fulcio leaf validity window (-120s before notBefore, +10s after notAfter) MUST FAIL.
     for (label, bad_sct_secs) in [
         ("120s before leaf notBefore", 1_795_400_000_u64 - 120),
         ("10s after leaf notAfter", 1_795_400_600_u64 + 10),
@@ -1558,11 +1558,11 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
                 &policy
             )
             .is_err(),
-            "MEDIUM-1: SCT {label} must fail closed"
+            "SCT {label} must fail closed"
         );
     }
 
-    // MEDIUM-1 positive boundary: SCT 30s before leaf notBefore (within 60s precert clock skew) MUST PASS!
+    // Positive clock-skew boundary: SCT 30s before leaf notBefore (within 60s precert clock skew) MUST PASS.
     let skew_ok_leaf = build_test_fulcio_leaf(
         &ca_sk,
         &ca_cert,
@@ -1584,7 +1584,7 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         &policy,
     )?;
 
-    // Sec 14 RFC 3161 CMS ECDSA `id-ecPublicKey` dispatch on `si.digest_alg`:
+    // RFC 3161 CMS ECDSA `id-ecPublicKey` dispatch on `si.digest_alg`:
     // P-384 TSA signing with `sig_alg = id-ecPublicKey` + `digest_alg = SHA-256` MUST PASS!
     let p384_sha256_tsa = build_real_rfc3161_token_p384_with_algs(
         &tsa_p384_sk,
@@ -1640,8 +1640,8 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         "CMS SignerInfo with ecdsa-with-SHA256 and SHA-384 digestAlgorithm must fail closed"
     );
 
-    // Attack 5 (High #6 + Finding #11 regression): Wrong git commit OR wrong SAN tag fails
-    // manifest policy, and SigstorePolicy::new_exact rejects loose/invalid prefixes or issuers.
+    // Attack 5: Wrong git commit OR wrong SAN tag fails manifest policy,
+    // and SigstorePolicy::new_exact rejects loose/invalid prefixes or issuers.
     let bad_commit_policy = SigstorePolicy::new_exact(
         DEFAULT_GITHUB_OIDC_ISSUER.to_owned(),
         DEFAULT_SOVRET_SAN_PREFIX.to_owned(),
@@ -1686,7 +1686,7 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         .is_err()
     );
 
-    // Duplicate JSON key smuggling in Sigstore bundle rejected (Finding #14).
+    // Duplicate JSON key smuggling in Sigstore bundle rejected.
     let bundle_str = String::from_utf8(bundle_bytes.clone())?;
     let dup_bundle = format!(
         r#"{{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json",{}"#,
@@ -1697,7 +1697,7 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
             .is_err()
     );
 
-    // Attack 6 (Medium #9 regression): Wrong C2SP checkpoint origin or wrong 4-byte key hint fails.
+    // Attack 6: Wrong C2SP checkpoint origin or wrong 4-byte key hint fails.
     let wrong_origin_note = format!(
         "evil.rekor.example\n7\n{}",
         Base64::encode_string(&root_hash)
@@ -1763,9 +1763,9 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'none'; frame-ancestors 'self'",
     ])?;
 
-    // CSP attacks (Critical #2 + H-6 + M-8 regressions): comma-splitting, script-src-elem/attr overrides,
+    // CSP attacks: comma-splitting, script-src-elem/attr overrides,
     // external HTTPS hosts, nonces, hashes, missing worker-src fallback, missing/external form-action & frame-ancestors,
-    // and permissive frame-src / style-src / img-src / font-src / media-src directives!
+    // and permissive frame-src / style-src / img-src / font-src / media-src directives.
     for bad_csp in [
         "",
         "default-src 'none'; script-src 'self' https://evil.example; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
@@ -1775,12 +1775,12 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
         "default-src 'none'; script-src 'self'; script-src-attr 'unsafe-inline'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
         // Missing worker-src falls back to script-src 'self' -> MUST FAIL!
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-        // H-6: Missing form-action, external form-action, missing frame-ancestors, external frame-ancestors -> MUST FAIL!
+        // Missing form-action, external form-action, missing frame-ancestors, external frame-ancestors -> MUST FAIL!
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; frame-ancestors 'none'",
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action https://evil.example; frame-ancestors 'none'",
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'",
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors https://evil.example",
-        // M-8: Permissive frame-src, style-src, img-src, font-src, media-src (external/wildcard/missing default-src) -> MUST FAIL!
+        // Permissive frame-src, style-src, img-src, font-src, media-src (external/wildcard/missing default-src) -> MUST FAIL!
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; frame-src 'self'",
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; frame-src https://evil.example",
         "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'self' https://evil.example",
@@ -1794,7 +1794,7 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
         "script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
         // Comma-smuggled multi-policy with permissive second policy and weak first policy -> MUST FAIL!
         "x foo, script-src 'unsafe-inline' https://evil.example; default-src 'none'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'",
-        // HIGH-1: blob: MUST remain forbidden in script-src and script-src-elem!
+        // blob: MUST remain forbidden in script-src and script-src-elem!
         "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' blob:; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
         "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; script-src-elem 'self' blob:; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
         // Duplicate directive -> MUST FAIL!
@@ -1826,7 +1826,7 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
     assert_eq!(scripts.len(), 1);
     assert_eq!(scripts[0].src_path, "/assets/v0.1.0/sovret_crypto_wasm.js");
 
-    // SEC-C1: `checkout.js` / `portal.js` require verified `data-wasm-*-path` + `data-wasm-*-integrity` on `<html>`.
+    // `checkout.js` / `portal.js` require verified `data-wasm-*-path` + `data-wasm-*-integrity` on `<html>`.
     let checkout_js_bytes = b"/* checkout */\n".to_vec();
     let checkout_sri = compute_sri_sha384(&checkout_js_bytes);
     let mut checkout_artifacts = manifest.artifacts.clone();
@@ -1848,7 +1848,7 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
     );
     assert!(audit_html_scripts(&valid_checkout_page, &checkout_manifest).is_ok());
     for bad_wasm_html in [
-        // HIGH-1 defense-in-depth: unverified/mismatched/unlisted modulepreload or script preload (Module Map pre-poisoning)
+        // Defense-in-depth: unverified/mismatched/unlisted modulepreload or script preload (Module Map pre-poisoning)
         format!(
             r#"<!doctype html><html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><head><link rel="modulepreload" href="/assets/v0.1.0/sovret_crypto_wasm.js"><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}"></script></head><body></body></html>"#
         ),
@@ -1897,13 +1897,13 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
     ] {
         assert!(
             audit_html_scripts(&bad_wasm_html, &checkout_manifest).is_err(),
-            "SEC-C1 expected WASM dataset reject: {bad_wasm_html}"
+            "expected WASM dataset reject: {bad_wasm_html}"
         );
     }
 
-    // ALL Critical #3 + SEC-C2 HTML5 smuggling & parser-differential vectors MUST FAIL:
+    // HTML5 smuggling & parser-differential vectors MUST FAIL:
     let bad_htmls = [
-        // SEC-C2 exact regression payloads: singular <noframe> RAWTEXT differential & <select><title> RCDATA differential!
+        // Singular <noframe> RAWTEXT differential & <select><title> RCDATA differential payloads:
         "<noframe><script src=\"/evil.js\"></script></noframe>".to_owned(),
         "<select><title></select><script src=\"/evil.js\"></script></title>".to_owned(),
         "<select><style></select><script src=\"/evil.js\"></script></style>".to_owned(),
@@ -1982,7 +1982,7 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
         );
     }
 
-    // Duplicate JSON key smuggling (literal and Unicode-escaped) rejected in manifests (Finding #14).
+    // Duplicate JSON key smuggling (literal and Unicode-escaped) rejected in manifests.
     let canonical_manifest = manifest.to_canonical_json()?;
     assert!(ReleaseManifestV1::parse_and_validate(canonical_manifest.as_bytes()).is_ok());
     let dup_literal = canonical_manifest.replacen(
@@ -2010,7 +2010,7 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
         true,
     )?;
 
-    // Manifest path & semver hardening checks (Medium #13).
+    // Manifest path & semver validation checks.
     assert!(
         ReleaseManifestV1::build_from_artifacts(
             "0.1.0-..".to_owned(),
@@ -2118,7 +2118,7 @@ fn live_http_no_redirects_skl_and_hardened_rebuild_checks() -> Result<(), Box<dy
     assert_eq!(report.artifacts_verified, 2);
     let _ = server.join();
 
-    // 2. High #4 regression: 302 redirect MUST be rejected (max_redirects = 0)!
+    // 2. HTTP 302 redirect MUST be rejected (max_redirects = 0).
     let redir_listener = TcpListener::bind("127.0.0.1:0")?;
     let redir_addr = redir_listener.local_addr()?;
     let redir_server = thread::spawn(move || {
@@ -2141,7 +2141,7 @@ fn live_http_no_redirects_skl_and_hardened_rebuild_checks() -> Result<(), Box<dy
     );
     let _ = redir_server.join();
 
-    // 2b. H-6 regression: non-ASCII security headers (Content-Type / Content-Security-Policy) MUST fail fetch_bounded!
+    // 2b. Non-ASCII security headers (Content-Type / Content-Security-Policy) MUST fail fetch_bounded.
     for raw_bad_hdr in [
         &b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Type: text/plain\xff\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"[..],
         &b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'\xfe\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"[..],
@@ -2201,7 +2201,7 @@ fn live_http_no_redirects_skl_and_hardened_rebuild_checks() -> Result<(), Box<dy
         verify_skl_document(&tenant_hex, &skl_bytes, Some(&cp))?.latest_seq(),
         0
     );
-    // Duplicate JSON keys rejected in SKL and checkpoint parsers (Finding #14).
+    // Duplicate JSON keys rejected in SKL and checkpoint parsers.
     let dup_skl = format!(
         r#"{{"entries":[],"\u0065ntries":{}}}"#,
         &String::from_utf8(skl_bytes)?[11..]
@@ -2211,7 +2211,7 @@ fn live_http_no_redirects_skl_and_hardened_rebuild_checks() -> Result<(), Box<dy
     let dup_cp = cp_str.replacen(r#""seq":0,"#, r#""seq":0,"\u0073eq":0,"#, 1);
     assert!(parse_checkpoint_json(dup_cp.as_bytes()).is_err());
 
-    // 4. Hardened Docker rebuild checks (High #7, Medium #13, Finding #10).
+    // 4. Hardened Docker rebuild checks.
     let tmp = tempfile::tempdir()?;
     std::fs::write(tmp.path().join("sovret_crypto_wasm.js"), &js_bytes)?;
     std::fs::write(tmp.path().join("sovret_crypto_wasm_bg.wasm"), &wasm_bytes)?;
@@ -2308,7 +2308,7 @@ fn live_http_no_redirects_skl_and_hardened_rebuild_checks() -> Result<(), Box<dy
 }
 
 #[test]
-fn s52_offline_decryptor_strict_rcenc_rcstr_recovery_private_and_connect_src_csp()
+fn offline_decryptor_strict_rcenc_rcstr_recovery_private_and_connect_src_csp()
 -> Result<(), Box<dyn std::error::Error>> {
     use sovret_crypto_core::{
         Argon2idParams, DEFAULT_CHUNK_SIZE, EnvelopeContext, EnvelopeFlags, EnvelopeKind,
@@ -2502,7 +2502,7 @@ fn s52_offline_decryptor_strict_rcenc_rcstr_recovery_private_and_connect_src_csp
         b"offline-vip-secret"
     );
 
-    // 4. M-2 regressions:
+    // 4. Stream capacity and input bound checks:
     //    a) Exact-chunk-multiple RCSTR streams (both without and with 0-byte final chunk)
     //       pre-allocate exact plaintext capacity (`capacity == len`).
     let min_chunk = sovret_crypto_core::MIN_CHUNK_SIZE;
@@ -2613,8 +2613,7 @@ fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 
 }
 
 #[test]
-fn s52_workflow_hardening_and_storefront_js_security_suite()
--> Result<(), Box<dyn std::error::Error>> {
+fn workflow_hardening_and_storefront_js_security_suite() -> Result<(), Box<dyn std::error::Error>> {
     use sovret_crypto_core::{
         DEFAULT_CHUNK_SIZE, EnvelopeContext, EnvelopeFlags, EnvelopeKind, PrivacyTier,
         RecipientSpec, RecipientType, StrictAccountId, VipInviteFragment, XWingPublicKey, decrypt,
@@ -2634,7 +2633,7 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
         .ok_or("failed to locate workspace root")?;
 
     // =========================================================================
-    // 1. M-4: GitHub Actions workflow security audit (`release-wasm.yml` & `verify-live-store.yml`)
+    // 1. GitHub Actions workflow security checks (`release-wasm.yml` & `verify-live-store.yml`)
     // =========================================================================
     let release_wf =
         std::fs::read_to_string(workspace_root.join(".github/workflows/release-wasm.yml"))?;
@@ -2784,12 +2783,12 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
     }
 
     // =========================================================================
-    // 2. C-1, C-2, H-1..H-5, M-1: End-to-end JS + Rust Cryptographic & DOM Regression Suite
+    // 2. End-to-end JS + Rust Cryptographic & DOM Security Test Suite
     // =========================================================================
     let node_bin = ["node", "node.exe"]
         .into_iter()
         .find(|bin| Command::new(bin).arg("--version").output().is_ok())
-        .ok_or("node or node.exe required for storefront-js security regression suite")?;
+        .ok_or("node or node.exe required for storefront-js security test suite")?;
 
     let tenant_id = [0x71_u8; 16];
     let tenant_hex = hex::encode(tenant_id);
@@ -2865,7 +2864,7 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
         "signature": challenge_sig,
     });
 
-    // Wave 1C golden vectors:
+    // E2EE storefront golden vectors:
     // (a) Real 74-byte `RCVIP` v1 frame + Rust `VipInviteFragment` (`#k=...` with BLAKE3 checksum)
     //     to verify `checkout.js`'s pure-JS `buildVipFragmentFromSeed` byte-for-byte.
     let vip_group_id = [0x73_u8; 16];
@@ -2907,7 +2906,7 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
         schema_version: 2,
     };
     let license_rcenc = encrypt(
-        b"SOVRET-LICENSE-WAVE1C-9999",
+        b"SOVRET-LICENSE-E2EE-9999",
         &license_ctx,
         EnvelopeFlags::default(),
         &dual_specs,
@@ -2934,7 +2933,7 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
         &dual_specs,
     )?;
 
-    // Wave 2 golden contract cryptographic vectors anchored to `storefront_contracts_golden.json`:
+    // Golden wire-contract cryptographic vectors anchored to `storefront_contracts_golden.json`:
     let golden_contracts_rel =
         "crates/sovret-verify/tests/fixtures/storefront_contracts_golden.json";
     let golden_contracts_raw = std::fs::read_to_string(workspace_root.join(golden_contracts_rel))?;
@@ -2951,65 +2950,65 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
     let mut golden_file_id = [0_u8; 16];
     hex::decode_to_slice(golden_file_hex, &mut golden_file_id)?;
 
-    let wave2_license_plaintext =
+    let golden_license_plaintext =
         golden_contracts["e2ee_payload_shapes"]["license_key_aad"]["plaintext_license_key"]
             .as_str()
             .ok_or("missing golden e2ee license plaintext")?;
-    let wave2_license_ctx = EnvelopeContext {
+    let golden_license_ctx = EnvelopeContext {
         envelope_kind: EnvelopeKind::OrderFulfillment,
         tenant_id,
         resource_id: golden_order_id,
         privacy_tier: PrivacyTier::Strict,
         schema_version: 2,
     };
-    let wave2_golden_license_rcenc = encrypt(
-        wave2_license_plaintext.as_bytes(),
-        &wave2_license_ctx,
+    let golden_license_rcenc = encrypt(
+        golden_license_plaintext.as_bytes(),
+        &golden_license_ctx,
         EnvelopeFlags::default(),
         &dual_specs,
     )?;
 
-    let wave2_file_dek_json_bytes = serde_json::to_vec(
+    let golden_file_dek_json_bytes = serde_json::to_vec(
         &golden_contracts["e2ee_payload_shapes"]["file_dek_grant_aad"]["json_payload"],
     )?;
-    let wave2_file_dek_grant_ctx = EnvelopeContext {
+    let golden_file_dek_grant_ctx = EnvelopeContext {
         envelope_kind: EnvelopeKind::OrderFulfillment,
         tenant_id,
         resource_id: golden_order_id,
         privacy_tier: PrivacyTier::Strict,
         schema_version: 3,
     };
-    let wave2_golden_file_dek_json_rcenc = encrypt(
-        &wave2_file_dek_json_bytes,
-        &wave2_file_dek_grant_ctx,
+    let golden_file_dek_json_rcenc = encrypt(
+        &golden_file_dek_json_bytes,
+        &golden_file_dek_grant_ctx,
         EnvelopeFlags::default(),
         &dual_specs,
     )?;
 
-    let wave2_file_dek_raw32_bytes = hex::decode(
+    let golden_file_dek_raw32_bytes = hex::decode(
         golden_contracts["e2ee_payload_shapes"]["file_dek_grant_aad"]["raw_32b_dek_hex"]
             .as_str()
             .ok_or("missing golden raw_32b_dek_hex")?,
     )?;
-    assert_eq!(wave2_file_dek_raw32_bytes.len(), 32);
-    let wave2_golden_file_dek_raw32_rcenc = encrypt(
-        &wave2_file_dek_raw32_bytes,
-        &wave2_file_dek_grant_ctx,
+    assert_eq!(golden_file_dek_raw32_bytes.len(), 32);
+    let golden_file_dek_raw32_rcenc = encrypt(
+        &golden_file_dek_raw32_bytes,
+        &golden_file_dek_grant_ctx,
         EnvelopeFlags::default(),
         &dual_specs,
     )?;
 
-    let wave2_rcstr_plaintext = b"%PDF-1.7\n% Sovret Wave 2 Golden RCSTR E2EE Asset\n%%EOF\n";
-    let wave2_rcstr_ctx = EnvelopeContext {
+    let golden_rcstr_plaintext = b"%PDF-1.7\n% Sovret Golden RCSTR E2EE Asset\n%%EOF\n";
+    let golden_rcstr_ctx = EnvelopeContext {
         envelope_kind: EnvelopeKind::PortalMessage,
         tenant_id,
         resource_id: golden_file_id,
         privacy_tier: PrivacyTier::Strict,
         schema_version: 1,
     };
-    let wave2_golden_rcstr_stream = encrypt_stream(
-        wave2_rcstr_plaintext,
-        &wave2_rcstr_ctx,
+    let golden_rcstr_stream = encrypt_stream(
+        golden_rcstr_plaintext,
+        &golden_rcstr_ctx,
         DEFAULT_CHUNK_SIZE,
         &dual_specs,
     )?;
@@ -3035,10 +3034,10 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
         "e2ee_file_dek_grant_rcenc_hex": hex::encode(&file_dek_grant_rcenc),
         "e2ee_file_dek_expected_hex": file_dek_hex,
         "e2ee_file_id_hex": file_id_hex,
-        "wave2_golden_license_rcenc_hex": hex::encode(&wave2_golden_license_rcenc),
-        "wave2_golden_file_dek_json_rcenc_hex": hex::encode(&wave2_golden_file_dek_json_rcenc),
-        "wave2_golden_file_dek_raw32_rcenc_hex": hex::encode(&wave2_golden_file_dek_raw32_rcenc),
-        "wave2_golden_rcstr_stream_hex": hex::encode(&wave2_golden_rcstr_stream),
+        "golden_license_rcenc_hex": hex::encode(&golden_license_rcenc),
+        "golden_file_dek_json_rcenc_hex": hex::encode(&golden_file_dek_json_rcenc),
+        "golden_file_dek_raw32_rcenc_hex": hex::encode(&golden_file_dek_raw32_rcenc),
+        "golden_rcstr_stream_hex": hex::encode(&golden_rcstr_stream),
     });
 
     let mut child = Command::new(node_bin)
@@ -3063,7 +3062,7 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
     let js_res: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(js_res["ok"], true);
 
-    // Verify C-2 in Rust: `solveAltchaChallenge` output passes `altcha 1.1.0` HMAC + PBKDF2/Uint32 check!
+    // Verify in Rust: `solveAltchaChallenge` output passes `altcha 1.1.0` HMAC + PBKDF2/Uint32 check.
     let solved_counter = u32::try_from(
         js_res["solved_altcha"]["solution"]["counter"]
             .as_u64()
@@ -3079,7 +3078,7 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
     assert_eq!(solved_derived_hex, hex::encode(expected_dk));
     assert!(solved_derived_hex.starts_with(altcha_prefix));
 
-    // Verify C-1 in Rust: `checkout.js` OrderFulfillment & OrderAccounting recipient specs + `order_id`
+    // Verify in Rust: `checkout.js` OrderFulfillment & OrderAccounting recipient specs + `order_id`
     // produce real `RCENC` envelopes decryptable by `decrypt_strict_offline` AND merchant key!
     let checkout_out = &js_res["strict_checkout"];
     assert_eq!(
@@ -3202,18 +3201,18 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
         .is_err()
     );
 
-    // Verify Wave 1C cryptographic contracts in Rust:
+    // Verify E2EE cryptographic contracts in Rust:
     // 1. `checkout.js` pure-JS BLAKE3 `buildVipFragmentFromSeed` matches Rust `VipInviteFragment` byte-for-byte.
-    let wave1c = &js_res["wave1c"];
-    let js_vip_frag = wave1c["rcvip_derived_fragment"]
+    let e2ee_contracts = &js_res["e2ee_contracts"];
+    let js_vip_frag = e2ee_contracts["rcvip_derived_fragment"]
         .as_str()
-        .ok_or("missing wave1c.rcvip_derived_fragment")?;
+        .ok_or("missing e2ee_contracts.rcvip_derived_fragment")?;
     assert_eq!(js_vip_frag, expected_vip_fragment.as_str());
     let parsed_vip = VipInviteFragment::parse_url_fragment(js_vip_frag)?;
     assert_eq!(parsed_vip.key_version(), vip_key_version);
 
     // 2. `portal.js` E2EE `.txt` license key AAD tuple decrypts real Rust-sealed `schema_version=2` envelope.
-    let lic_aad = &wave1c["license_aad_call"];
+    let lic_aad = &e2ee_contracts["license_aad_call"];
     let lic_pt = decrypt_strict_offline(
         &license_rcenc,
         &strict_id_str,
@@ -3244,10 +3243,10 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
                 .ok_or("missing license customer_key_version")?,
         )?,
     )?;
-    assert_eq!(lic_pt.as_slice(), b"SOVRET-LICENSE-WAVE1C-9999");
+    assert_eq!(lic_pt.as_slice(), b"SOVRET-LICENSE-E2EE-9999");
 
     // 3. `portal.js` E2EE FileDEK grant AAD tuple decrypts real Rust-sealed `schema_version=3` envelope.
-    let grant_aad = &wave1c["file_dek_grant_aad_call"];
+    let grant_aad = &e2ee_contracts["file_dek_grant_aad_call"];
     let grant_pt = decrypt_strict_offline(
         &file_dek_grant_rcenc,
         &strict_id_str,
@@ -3280,7 +3279,7 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
     )?;
     assert_eq!(grant_pt.as_slice(), file_dek_grant_json.as_bytes());
 
-    // Verify Wave 2 Brotli payload budgets & golden contract JS <-> Rust wire round-trips:
+    // Verify Brotli payload budgets & golden wire-contract JS <-> Rust round-trips:
     let browsing_brotli = js_res["browsing_brotli_bytes"]
         .as_u64()
         .ok_or("missing browsing_brotli_bytes")?;
@@ -3296,11 +3295,11 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
         "total Brotli budget exceeded 50 KB: {total_brotli} bytes"
     );
 
-    let wave2 = &js_res["wave2_contracts"];
-    assert_eq!(wave2["all_fixtures_verified"], true);
-    let fixtures_checked = wave2["fixtures_checked"]
+    let golden_res = &js_res["golden_contracts"];
+    assert_eq!(golden_res["all_fixtures_verified"], true);
+    let fixtures_checked = golden_res["fixtures_checked"]
         .as_array()
-        .ok_or("missing wave2_contracts.fixtures_checked")?;
+        .ok_or("missing golden_contracts.fixtures_checked")?;
     assert!(
         fixtures_checked.len() >= 10,
         "expected >= 10 golden fixture groups verified, got {}",
@@ -3316,81 +3315,83 @@ fn s52_workflow_hardening_and_storefront_js_security_suite()
             &strict_id_str,
             aad["tenant_id_hex"]
                 .as_str()
-                .ok_or("missing wave2 tenant_id_hex")?,
+                .ok_or("missing golden tenant_id_hex")?,
             aad[res_field]
                 .as_str()
-                .ok_or("missing wave2 resource/file id hex")?,
+                .ok_or("missing golden resource/file id hex")?,
             EnvelopeKind::from_u8(u8::try_from(
                 aad["envelope_kind"]
                     .as_u64()
-                    .ok_or("missing wave2 envelope_kind")?,
+                    .ok_or("missing golden envelope_kind")?,
             )?)?,
             PrivacyTier::from_u8(u8::try_from(
                 aad["privacy_tier"]
                     .as_u64()
-                    .ok_or("missing wave2 privacy_tier")?,
+                    .ok_or("missing golden privacy_tier")?,
             )?)?,
             u16::try_from(
                 aad["schema_version"]
                     .as_u64()
-                    .ok_or("missing wave2 schema_version")?,
+                    .ok_or("missing golden schema_version")?,
             )?,
             u32::try_from(
                 aad["customer_key_version"]
                     .as_u64()
-                    .ok_or("missing wave2 customer_key_version")?,
+                    .ok_or("missing golden customer_key_version")?,
             )?,
         )?;
         Ok(pt.to_vec())
     };
 
-    // Wave 2a: E2EE `PortalLicenseDto` AAD tuple decrypts real Rust-sealed license envelope.
-    let w2_lic_pt = decrypt_from_js_aad(
-        &wave2_golden_license_rcenc,
-        &wave2["license_aad_call"],
-        "resource_id_hex",
-    )?;
-    assert_eq!(w2_lic_pt.as_slice(), wave2_license_plaintext.as_bytes());
-
-    // Wave 2b: Canonical `PortalEntitlementDto` JSON FileDEK grant AAD tuple decrypts cleanly.
-    let w2_json_grant_pt = decrypt_from_js_aad(
-        &wave2_golden_file_dek_json_rcenc,
-        &wave2["file_dek_json_aad_call"],
+    // Golden E2EE `PortalLicenseDto` AAD tuple decrypts real Rust-sealed license envelope.
+    let golden_lic_pt = decrypt_from_js_aad(
+        &golden_license_rcenc,
+        &golden_res["license_aad_call"],
         "resource_id_hex",
     )?;
     assert_eq!(
-        w2_json_grant_pt.as_slice(),
-        wave2_file_dek_json_bytes.as_slice()
+        golden_lic_pt.as_slice(),
+        golden_license_plaintext.as_bytes()
     );
 
-    // Wave 2c: Ticket-flow raw 32-byte FileDEK grant AAD tuple decrypts cleanly.
-    let w2_raw_grant_pt = decrypt_from_js_aad(
-        &wave2_golden_file_dek_raw32_rcenc,
-        &wave2["file_dek_raw32_aad_call"],
+    // Canonical `PortalEntitlementDto` JSON FileDEK grant AAD tuple decrypts cleanly.
+    let golden_json_grant_pt = decrypt_from_js_aad(
+        &golden_file_dek_json_rcenc,
+        &golden_res["file_dek_json_aad_call"],
         "resource_id_hex",
     )?;
     assert_eq!(
-        w2_raw_grant_pt.as_slice(),
-        wave2_file_dek_raw32_bytes.as_slice()
+        golden_json_grant_pt.as_slice(),
+        golden_file_dek_json_bytes.as_slice()
     );
 
-    // Wave 2d: Direct buyer-recipient `RCSTR` fallback AAD tuple decrypts real Rust RCSTR stream.
-    let w2_rcstr_pt = decrypt_from_js_aad(
-        &wave2_golden_rcstr_stream,
-        &wave2["rcstr_direct_aad_call"],
+    // Ticket-flow raw 32-byte FileDEK grant AAD tuple decrypts cleanly.
+    let golden_raw_grant_pt = decrypt_from_js_aad(
+        &golden_file_dek_raw32_rcenc,
+        &golden_res["file_dek_raw32_aad_call"],
+        "resource_id_hex",
+    )?;
+    assert_eq!(
+        golden_raw_grant_pt.as_slice(),
+        golden_file_dek_raw32_bytes.as_slice()
+    );
+
+    // Direct buyer-recipient `RCSTR` fallback AAD tuple decrypts real Rust RCSTR stream.
+    let golden_rcstr_pt = decrypt_from_js_aad(
+        &golden_rcstr_stream,
+        &golden_res["rcstr_direct_aad_call"],
         "file_id_hex",
     )?;
-    assert_eq!(w2_rcstr_pt.as_slice(), wave2_rcstr_plaintext);
+    assert_eq!(golden_rcstr_pt.as_slice(), golden_rcstr_plaintext);
 
-    // Wave 3: Dynamic i18n dictionary, Intl currency/date formatting, pickI18n & structured flags.
-    assert_eq!(js_res["wave3_i18n"]["all_verified"], true);
+    // Dynamic i18n dictionary, Intl currency/date formatting, pickI18n & structured flags.
+    assert_eq!(js_res["i18n_checks"]["all_verified"], true);
 
     Ok(())
 }
 
 #[test]
-fn wave2_storefront_golden_fixtures_schema_and_invariants() -> Result<(), Box<dyn std::error::Error>>
-{
+fn storefront_golden_fixtures_schema_and_invariants() -> Result<(), Box<dyn std::error::Error>> {
     use std::path::Path;
 
     let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))

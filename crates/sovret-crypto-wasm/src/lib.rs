@@ -2587,7 +2587,7 @@ mod tests {
         )?;
         assert_eq!(stream_pt.as_slice(), b"e2ee-digital-pdf-payload");
 
-        // 7. M-2 + H-4 regressions:
+        // 7. SKL checkpoint anti-rollback and input validation checks:
         //    a) SKL checkpoint pinning rejects forged seq=0 chain signed by a different identity key.
         let (attacker_id_sk, _attacker_id_vk) =
             Ed25519SigningKey::generate().map_err(|e| e.to_string())?;
@@ -3391,7 +3391,7 @@ mod tests {
         assert_eq!(unwrapped["org_keys"][0]["vault_role"], 1);
         assert_eq!(unwrapped["org_keys"][0]["xwing_seed_hex"], org_seed_hex);
 
-        // SEC-H5: Reject all-zero Ed25519 identity seed, version 0, and invalid tier on wrap.
+        // Reject all-zero Ed25519 identity seed, version 0, and invalid tier on wrap.
         let zero_seed_req = serde_json::json!({
             "mnemonic": mnemonic.as_str(),
             "tenant_id_hex": tenant_hex,
@@ -3437,7 +3437,7 @@ mod tests {
         .to_string();
         assert!(api::wrap_recovery_backup_json(&invalid_tier_req).is_err());
 
-        // SEC-H5: Anti-rollback and privacy-tier binding on unwrap!
+        // Anti-rollback and privacy-tier binding on unwrap.
         // Replaying v1 blob when caller expects v2 MUST fail closed.
         assert!(
             api::unwrap_recovery_backup_json(

@@ -1,4 +1,4 @@
-// Zero-dependency Node.js security regression harness for `storefront-js/*` (S5-2).
+// Zero-dependency Node.js security test harness for `storefront-js/*`.
 // Invoked by `crates/sovret-verify/tests/verify_suite.rs` with `--experimental-vm-modules`.
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
@@ -11,8 +11,8 @@ const XHTML_NS = "http://www.w3.org/1999/xhtml";
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 // Minimal spec-accurate DOM implementation supporting:
-// - Element.prototype / Node.prototype / Attr.prototype descriptor getters (H-1)
-// - HTMLFormElement [LegacyOverrideBuiltIns] DOM clobbering via Proxy (H-1)
+// - Element.prototype / Node.prototype / Attr.prototype descriptor getters
+// - HTMLFormElement [LegacyOverrideBuiltIns] DOM clobbering via Proxy
 // - TreeWalker(NodeFilter.SHOW_ELEMENT), foreign namespaces, <template>, <style>, selectors, events
 function createDomEnvironment({
   url = "https://store.example/checkout",
@@ -1022,7 +1022,7 @@ async function main() {
   assert.ok(totalBrotli <= 50000, `total brotli ${totalBrotli} exceeded 50 KB`);
 
   // =========================================================================
-  // 1. H-1: DOM Clobbering, <template>/<style>/SVG, URI allowlist & morphElement
+  // 1. DOM Clobbering, <template>/<style>/SVG, URI allowlist & morphElement
   // =========================================================================
   {
     const env = createDomEnvironment({ url: "https://store.example/" });
@@ -1079,7 +1079,7 @@ async function main() {
   }
 
   // =========================================================================
-  // 2. H-2: Protocol-relative `//evil.example`, opaque origin & redirect override
+  // 2. Protocol-relative `//evil.example`, opaque origin & redirect override
   // =========================================================================
   {
     let fetchCount = 0;
@@ -1201,7 +1201,7 @@ async function main() {
   }
 
   // =========================================================================
-  // 3. C-2 + H-3: ALTCHA v2 PBKDF2/SHA-256 solver, fail-closed PoW & safeStorePath
+  // 3. ALTCHA v2 PBKDF2/SHA-256 solver, fail-closed PoW & safeStorePath
   // =========================================================================
   let solvedAltchaPayload = null;
   {
@@ -1314,7 +1314,7 @@ async function main() {
       .dispatchAsync({ type: "click", bubbles: true, preventDefault() {} });
     assert.equal(actionPosts, 1, "zero requests when crypto.subtle is unavailable");
 
-    // H-3: Instant search sanitizes custom_path
+    // Instant search sanitizes custom_path
     await env.document
       .getElementById("s-in")
       .dispatchAsync({ type: "input", bubbles: true, preventDefault() {} });
@@ -1330,7 +1330,7 @@ async function main() {
   }
 
   // =========================================================================
-  // 4. C-1 + H-4 + M-1: Checkout AAD order_id, 0x01-only Accounting, fail-closed
+  // 4. Checkout AAD order_id, 0x01-only Accounting, fail-closed
   //    privacyTier/orderIdHex, SKL TOFU checkpoint anti-rollback & wipe_bytes
   // =========================================================================
   let capturedStrictCheckout = null;
@@ -1399,7 +1399,7 @@ async function main() {
       default: async (initArg) => {
         assert.ok(
           initArg && initArg.module_or_path instanceof ArrayBuffer,
-          "SEC-C1: WASM init MUST receive pre-verified ArrayBuffer bytes, never an unverified URL",
+          "WASM init MUST receive pre-verified ArrayBuffer bytes, never an unverified URL",
         );
         assert.deepEqual(new Uint8Array(initArg.module_or_path), TEST_WASM_BIN_BYTES);
       },
@@ -1496,7 +1496,7 @@ async function main() {
     assert.equal(
       env.document.getElementById("sovret-checkout-submit").disabled,
       true,
-      "HIGH-6: checkout submit starts disabled before JS wires handler",
+      "checkout submit starts disabled before JS wires handler",
     );
     env.evalScript(jsFiles.datastar);
     env.evalScript(jsFiles.live);
@@ -1504,11 +1504,11 @@ async function main() {
     assert.equal(
       env.document.getElementById("sovret-checkout-submit").disabled,
       false,
-      "HIGH-6: checkout submit re-enabled once JS listener is attached",
+      "checkout submit re-enabled once JS listener is attached",
     );
     const form = env.document.getElementById("sovret-checkout-form");
 
-    // M-1: even if encrypt throws midway, ptBytes is wiped in finally!
+    // Even if encrypt throws midway, ptBytes is wiped in finally.
     failSecondEncrypt = true;
     await form.dispatchAsync({ type: "submit", preventDefault() {} });
     assert.equal(wipedBuffersCount, 1, "ptBytes wiped even when encrypt throws");
@@ -1522,7 +1522,7 @@ async function main() {
     assert.equal(encryptCalls.length, 2);
     assert.ok(
       encryptCalls[0].plaintext_utf8.includes("Ada Lovelace"),
-      "HIGH-6: data-sovret-field inputs encrypted into RCENC envelope",
+      "data-sovret-field inputs encrypted into RCENC envelope",
     );
     assert.equal(encryptCalls[0].kind, 1);
     assert.equal(encryptCalls[0].resource_id_hex, vectors.order_id_hex);
@@ -1544,14 +1544,14 @@ async function main() {
     assert.ok(
       typeof postedCheckoutBody.pow_payload_b64 === "string" &&
         postedCheckoutBody.pow_payload_b64.length > 0,
-      "HIGH-4: checkout attaches solved PoW payload",
+      "checkout attaches solved PoW payload",
     );
     assert.equal(postedCheckoutBody.full_name, undefined, "Strict checkout sends zero plaintext PII");
 
     const pinnedKey = "sovret_skl_checkpoint:" + vectors.tenant_id_hex;
     assert.ok(sharedLs.has(pinnedKey), "TOFU SKL checkpoint persisted in localStorage");
 
-    // H-4: Second checkout with forged seq=0 SKL chain MUST be rejected!
+    // Second checkout with forged seq=0 SKL chain MUST be rejected.
     postedCheckoutBody = null;
     activeSklText = vectors.forged_skl_json;
     await form.dispatchAsync({ type: "submit", preventDefault() {} });
@@ -1569,7 +1569,7 @@ async function main() {
   }
 
   // =========================================================================
-  // 5. H-5 + M-1: `#k=` VIP fragment scrubbing, `#ok=1` non-match, schemaVersion=2,
+  // 5. `#k=` VIP fragment scrubbing, `#ok=1` non-match, schemaVersion=2,
   //    password input clearing, and wipe_bytes on decode throw
   // =========================================================================
   {
@@ -1637,7 +1637,7 @@ async function main() {
         },
         decrypt_private_product_password(_ct, _tid, _rid, _tier, schemaVer) {
           pwSchemaSeen = schemaVer;
-          // Return invalid UTF-8 to verify M-1 wipe_bytes still executes in finally!
+          // Return invalid UTF-8 to verify wipe_bytes still executes in finally.
           return new Uint8Array([0xff, 0xfe]);
         },
         wipe_bytes(b) {
@@ -1686,7 +1686,7 @@ async function main() {
   }
 
   // =========================================================================
-  // 6. M-1 (`portal.js`): Re-unlock single-slot license handler, filename sanitization,
+  // 6. (`portal.js`): Re-unlock single-slot license handler, filename sanitization,
   //    wipe_bytes on throw, and >33 MiB RCSTR download abort before WASM entry
   // =========================================================================
   {
@@ -1789,7 +1789,7 @@ async function main() {
     assert.equal(
       unlockForm.querySelector("input[name='strict_account_id']").value,
       "",
-      "M-9: Strict Account ID input cleared after unlock",
+      "Strict Account ID input cleared after unlock",
     );
     await unlockForm.dispatchAsync({ type: "submit", preventDefault() {} });
     assert.equal(wipedPortalCount, 2);
@@ -1835,7 +1835,7 @@ async function main() {
   }
 
   // =========================================================================
-  // 7. HIGH-5 + HIGH-6 (`portal.js`): Fail closed on server-claimed privacy_tier
+  // 7. (`portal.js`): Fail closed on server-claimed privacy_tier
   //    downgrade (`strict`/`enhanced` -> `legacy`) & re-enable SSR disabled lookup btn
   // =========================================================================
   for (const pageTier of ["strict", "enhanced"]) {
@@ -1891,13 +1891,13 @@ async function main() {
     assert.equal(
       downgradeEnv.document.getElementById("lookup-btn").disabled,
       true,
-      "HIGH-6: lookup submit starts disabled",
+      "lookup submit starts disabled",
     );
     downgradeEnv.evalScript(jsFiles.portal);
     assert.equal(
       downgradeEnv.document.getElementById("lookup-btn").disabled,
       false,
-      "HIGH-6: lookup submit re-enabled once portal.js wires handler",
+      "lookup submit re-enabled once portal.js wires handler",
     );
     await downgradeEnv.document
       .getElementById("sovret-portal-lookup-form")
@@ -1906,23 +1906,23 @@ async function main() {
     const liveRoot = downgradeEnv.document.getElementById("sovret-portal-live-root");
     assert.ok(
       liveRoot.querySelector("[data-sovret-tier-downgrade-error='true']"),
-      `HIGH-5 (${pageTier}): downgrade to legacy MUST fail closed with alert`,
+      `(${pageTier}): downgrade to legacy MUST fail closed with alert`,
     );
     assert.equal(
       liveRoot.querySelector("#sovret-portal-message-form"),
       null,
-      `HIGH-5 (${pageTier}): zero plaintext message composer rendered on downgrade`,
+      `(${pageTier}): zero plaintext message composer rendered on downgrade`,
     );
     assert.equal(
       liveRoot.querySelectorAll("a").length,
       0,
-      `HIGH-5 (${pageTier}): zero plaintext download links rendered on downgrade`,
+      `(${pageTier}): zero plaintext download links rendered on downgrade`,
     );
     assert.equal(messagePostCount, 0);
   }
 
   // =========================================================================
-  // 8. MEDIUM-2 (`storefront-live.js`): Hard-nav isolation out of WASM / portal /
+  // 8. (`storefront-live.js`): Hard-nav isolation out of WASM / portal /
   //    checkout / private / share-sandbox pages, percent-decoded hard-nav paths,
   //    and fail-closed missing Content-Type rejection
   // =========================================================================
@@ -2041,12 +2041,12 @@ async function main() {
       assert.equal(
         env.window.SovretLive.isSoftNavEligible("/collections/all"),
         false,
-        `MEDIUM-2 (${tc.name}): soft nav MUST be disabled when leaving hard-nav/WASM page`,
+        `(${tc.name}): soft nav MUST be disabled when leaving hard-nav/WASM page`,
       );
       assert.equal(
         env.window.SovretLive.isSoftNavEligible("/"),
         false,
-        `MEDIUM-2 (${tc.name}): soft nav to / MUST be disabled`,
+        `(${tc.name}): soft nav to / MUST be disabled`,
       );
 
       let clickPrevented = false;
@@ -2068,12 +2068,12 @@ async function main() {
       assert.equal(
         clickPrevented,
         false,
-        `MEDIUM-2 (${tc.name}): click MUST allow full browser navigation (no preventDefault)`,
+        `(${tc.name}): click MUST allow full browser navigation (no preventDefault)`,
       );
       assert.equal(
         fetches,
         0,
-        `MEDIUM-2 (${tc.name}): zero soft-nav / prefetch fetches allowed on hard-nav page`,
+        `(${tc.name}): zero soft-nav / prefetch fetches allowed on hard-nav page`,
       );
     }
   }
@@ -2162,13 +2162,13 @@ async function main() {
   }
 
   // =========================================================================
-  // 10. S6-2 Security Remediation: MED-1 review_token hydration/scrubbing,
-  //     MED-2 sensitive + 3-letter/3-subtag BCP-47 hard-nav exclusion,
-  //     MED-3 CSRF cookie-tossing prioritization, malformed URIError safety,
+  // 10. Navigation & CSRF Security Checks: review_token hydration/scrubbing,
+  //     sensitive + 3-letter/3-subtag BCP-47 hard-nav exclusion,
+  //     CSRF cookie-tossing prioritization, malformed URIError safety,
   //     and automatic `X-Sovret-Csrf` attachment on mutating same-origin POSTs
   // =========================================================================
   {
-    // 10a. MED-2: sensitive routes + 3-letter & 3-subtag BCP-47 locale prefixes MUST be hard-nav
+    // 10a. Sensitive routes + 3-letter & 3-subtag BCP-47 locale prefixes MUST be hard-nav
     const navEnv = createDomEnvironment({ url: "https://store.example/" });
     navEnv.parseSimpleHtmlInto(navEnv.document.body, '<main id="main-content"></main>');
     navEnv.evalScript(jsFiles.datastar);
@@ -2195,13 +2195,13 @@ async function main() {
       assert.equal(
         navEnv.window.SovretLive.isSoftNavEligible(p),
         false,
-        `MED-2/MED-1: ${p} MUST require hard navigation`,
+        `${p} MUST require hard navigation`,
       );
     }
     assert.equal(navEnv.window.SovretLive.isSoftNavEligible("/zh-hans-cn/products/mug"), true);
     assert.equal(navEnv.window.SovretLive.isSoftNavEligible("/fil/collections/all"), true);
 
-    // 10b. MED-2: Landing on `/b2b` or `/pay/{token}` disables soft-nav even without HTML flag
+    // 10b. Landing on `/b2b` or `/pay/{token}` disables soft-nav even without HTML flag
     for (const sensitiveUrl of [
       "https://store.example/b2b",
       "https://store.example/de/b2b",
@@ -2215,11 +2215,11 @@ async function main() {
       assert.equal(
         sEnv.window.SovretLive.isSoftNavEligible("/collections/all"),
         false,
-        `MED-2: soft-nav MUST be disabled on ${sensitiveUrl}`,
+        `soft-nav MUST be disabled on ${sensitiveUrl}`,
       );
     }
 
-    // 10c. MED-1: `#review_token=` preferred over `?review_token=`, hydrates input, opens <details>,
+    // 10c. `#review_token=` preferred over `?review_token=`, hydrates input, opens <details>,
     //      and scrubs both query & fragment via history.replaceState + marks hard-nav.
     const revFragEnv = createDomEnvironment({
       url: "https://store.example/products/mug?variant=MUG-01&review_token=legacy_q#keep=1&review_token=frag_tok_999",
@@ -2236,7 +2236,7 @@ async function main() {
     assert.equal(revFragEnv.document.documentElement.dataset.requiresFullNav, "1");
     assert.equal(revFragEnv.window.SovretLive.isSoftNavEligible("/collections/all"), false);
 
-    // 10d. MED-3: Cookie-tossing shadowing & malformed percent-encoding resilience + auto CSRF header
+    // 10d. Cookie-tossing shadowing & malformed percent-encoding resilience + auto CSRF header
     const capturedCalls = [];
     const csrfEnv = createDomEnvironment({
       url: "https://store.example/products/mug",
@@ -2330,7 +2330,7 @@ async function main() {
         if (u.pathname === "/api/v1/store/cart/items" && opts && opts.method === "POST") {
           serverCartVersion += 1;
           const myVer = serverCartVersion;
-          // Mirror api-server: publish WS cart_live echo BEFORE the HTTP response returns.
+          // Simulate server publishing the WebSocket cart update BEFORE the HTTP response returns.
           sockets[0].emitMessage({ channel: "cart", cart_version: myVer });
           if (simulateExtraExternalVersion !== null) {
             sockets[0].emitMessage({ channel: "cart", cart_version: simulateExtraExternalVersion });
@@ -2439,16 +2439,16 @@ async function main() {
   }
 
   // =========================================================================
-  // 12. Wave 1A Security Regressions:
-  //     12a. SEC-C1: WASM SRI enforcement in checkout.js & portal.js (fail closed
+  // 12. WASM SRI, Strict Cleartext Refusal, Token Isolation & Fragment Scrubbing:
+  //     12a. WASM SRI enforcement in checkout.js & portal.js (fail closed
   //          on missing/mismatched SRI, query/hash/dir skew; dev fallback only on
   //          explicit data-sovret-dev-mode="true" with no SRI)
-  //     12b. SEC-H6: Strict tier cleartext refusal in portal.js (messages & licenses)
-  //     12c. M-9: Tenant-scoped sessionStorage portal token isolation & legacy cleanup
-  //     12d. M-7: Thorough #k= VIP fragment scrubbing across checkout.js & storefront-live.js
+  //     12b. Strict tier cleartext refusal in portal.js (messages & licenses)
+  //     12c. Tenant-scoped sessionStorage portal token isolation & legacy cleanup
+  //     12d. Thorough #k= VIP fragment scrubbing across checkout.js & storefront-live.js
   // =========================================================================
   {
-    // 12a. SEC-C1 checkout.js & portal.js SRI enforcement
+    // 12a. checkout.js & portal.js SRI enforcement
     const tamperedJsBytes = new TextEncoder().encode("export default async function evil(){}\n");
     const tamperedBinBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0xff, 0xff, 0xff, 0xff]);
     const badSriCases = [
@@ -2496,7 +2496,7 @@ async function main() {
         expectImportCalls: 0,
       },
       {
-        name: "HIGH-2: data-sovret-dev-mode on https://store.example still requires SRI",
+        name: "data-sovret-dev-mode on https://store.example still requires SRI",
         checkoutUrl: "https://store.example/checkout",
         portalUrl: "https://store.example/portal",
         dataset: {
@@ -2511,7 +2511,7 @@ async function main() {
         expectImportCalls: 0,
       },
       {
-        name: "HIGH-2: data-sovret-dev-mode on https://localhost still requires SRI",
+        name: "data-sovret-dev-mode on https://localhost still requires SRI",
         checkoutUrl: "https://localhost/checkout",
         portalUrl: "https://localhost/portal",
         dataset: {
@@ -2526,7 +2526,7 @@ async function main() {
         expectImportCalls: 0,
       },
       {
-        name: "HIGH-2: data-sovret-dev-mode on non-loopback http://localhost.evil.example still requires SRI",
+        name: "data-sovret-dev-mode on non-loopback http://localhost.evil.example still requires SRI",
         checkoutUrl: "http://localhost.evil.example/checkout",
         portalUrl: "http://localhost.evil.example/portal",
         dataset: {
@@ -2541,7 +2541,7 @@ async function main() {
         expectImportCalls: 0,
       },
       {
-        name: "HIGH-1: missing browser script SRI support fails closed",
+        name: "missing browser script SRI support fails closed",
         disableScriptSri: true,
         dataset: {
           privacyTier: "strict",
@@ -2556,7 +2556,7 @@ async function main() {
         expectImportCalls: 0,
       },
       {
-        name: "HIGH-1: Vary Sec-Fetch-Dest TOCTOU (valid fetch, tampered script) fails closed",
+        name: "Vary Sec-Fetch-Dest TOCTOU (valid fetch, tampered script) fails closed",
         dataset: {
           privacyTier: "strict",
           tenantIdHex: vectors.tenant_id_hex,
@@ -2648,9 +2648,9 @@ async function main() {
         .getElementById("sovret-generate-strict-id")
         .dispatchAsync({ type: "click", preventDefault() {} });
       if (tc.expectImportCalls !== undefined) {
-        assert.equal(env.importCalls.length, tc.expectImportCalls, `checkout SEC-C1 (${tc.name})`);
+        assert.equal(env.importCalls.length, tc.expectImportCalls, `checkout SRI (${tc.name})`);
       }
-      assert.equal(wasmInitCount, 0, `checkout SEC-C1 (${tc.name}): WASM must never instantiate`);
+      assert.equal(wasmInitCount, 0, `checkout SRI (${tc.name}): WASM must never instantiate`);
       assert.match(
         env.document.getElementById("sovret-strict-id-status").textContent,
         /Failed to generate Strict ID/,
@@ -2691,9 +2691,9 @@ async function main() {
         .getElementById("sovret-portal-unlock-form")
         .dispatchAsync({ type: "submit", preventDefault() {} });
       if (tc.expectImportCalls !== undefined) {
-        assert.equal(pEnv.importCalls.length, tc.expectImportCalls, `portal SEC-C1 (${tc.name})`);
+        assert.equal(pEnv.importCalls.length, tc.expectImportCalls, `portal SRI (${tc.name})`);
       }
-      assert.equal(portalInitCount, 0, `portal SEC-C1 (${tc.name}): WASM must never instantiate`);
+      assert.equal(portalInitCount, 0, `portal SRI (${tc.name}): WASM must never instantiate`);
     }
 
     // Valid sha256 SRI (single-fetch strict-CSP native script SRI) + valid loopback dev-mode fallback without SRI
@@ -2753,7 +2753,7 @@ async function main() {
         fetchImpl: async (href, opts) => {
           if (href.endsWith(".js")) {
             jsFetchCount += 1;
-            if (jsFetchCount > 1) throw new Error("TOCTOU regression: duplicate WASM JS fetch");
+            if (jsFetchCount > 1) throw new Error("TOCTOU check: duplicate WASM JS fetch");
             assert.equal(opts?.destination, "script", "WASM JS must load via native module <script>");
             return makeWasmAssetResponse(TEST_WASM_JS_BYTES);
           }
@@ -2780,15 +2780,15 @@ async function main() {
       await env.document
         .getElementById("sovret-generate-strict-id")
         .dispatchAsync({ type: "click", preventDefault() {} });
-      assert.equal(okInit, 1, `SEC-C1 (${okCase.name}) should succeed`);
+      assert.equal(okInit, 1, `checkout SRI (${okCase.name}) should succeed`);
       assert.equal(env.document.getElementById("sovret-strict-account-id").value, "ABCD-EFGH");
       if (okCase.expectScriptSri) {
-        assert.equal(jsFetchCount, 1, "HIGH-1: exactly one authenticated JS script fetch");
-        assert.equal(env.scriptLoads.length, 1, "HIGH-1: single <script type=module integrity=...>");
+        assert.equal(jsFetchCount, 1, "exactly one authenticated JS script fetch");
+        assert.equal(env.scriptLoads.length, 1, "single <script type=module integrity=...>");
         assert.equal(env.scriptLoads[0].integrity, okCase.expectScriptSri);
         assert.equal(env.scriptLoads[0].type, "module");
         assert.equal(env.scriptLoads[0].crossOrigin, "anonymous");
-        assert.ok(env.importCalls.every((s) => !s.startsWith("blob:")), "HIGH-1: zero blob: imports");
+        assert.ok(env.importCalls.every((s) => !s.startsWith("blob:")), "zero blob: imports");
       }
 
       // Same positive check on portal.js
@@ -2800,7 +2800,7 @@ async function main() {
         fetchImpl: async (href, opts) => {
           if (href.endsWith(".js")) {
             pJsFetchCount += 1;
-            if (pJsFetchCount > 1) throw new Error("TOCTOU regression: duplicate portal WASM JS fetch");
+            if (pJsFetchCount > 1) throw new Error("TOCTOU check: duplicate portal WASM JS fetch");
             assert.equal(opts?.destination, "script", "portal WASM JS must load via native module <script>");
             return makeWasmAssetResponse(TEST_WASM_JS_BYTES);
           }
@@ -2828,18 +2828,18 @@ async function main() {
       await pEnv.document
         .getElementById("sovret-portal-unlock-form")
         .dispatchAsync({ type: "submit", preventDefault() {} });
-      assert.equal(pOkInit, 1, `portal SEC-C1 (${okCase.name}) should succeed`);
+      assert.equal(pOkInit, 1, `portal SRI (${okCase.name}) should succeed`);
       if (okCase.expectScriptSri) {
-        assert.equal(pJsFetchCount, 1, "HIGH-1 portal: exactly one authenticated JS script fetch");
-        assert.equal(pEnv.scriptLoads.length, 1, "HIGH-1 portal: single <script type=module integrity=...>");
+        assert.equal(pJsFetchCount, 1, "portal: exactly one authenticated JS script fetch");
+        assert.equal(pEnv.scriptLoads.length, 1, "portal: single <script type=module integrity=...>");
         assert.equal(pEnv.scriptLoads[0].integrity, okCase.expectScriptSri);
         assert.equal(pEnv.scriptLoads[0].type, "module");
         assert.equal(pEnv.scriptLoads[0].crossOrigin, "anonymous");
-        assert.ok(pEnv.importCalls.every((s) => !s.startsWith("blob:")), "HIGH-1 portal: zero blob: imports");
+        assert.ok(pEnv.importCalls.every((s) => !s.startsWith("blob:")), "portal: zero blob: imports");
       }
     }
 
-    // 12b. SEC-H6: Strict tier cleartext injection refusal in portal.js
+    // 12b. Strict tier cleartext injection refusal in portal.js
     {
       const strictPortalEnv = createDomEnvironment({
         url: "https://store.example/portal",
@@ -2930,18 +2930,18 @@ async function main() {
         assert.equal(
           renderedText.includes(forbidden),
           false,
-          `SEC-H6: Strict portal MUST NEVER render server plaintext (${forbidden})`,
+          `Strict portal MUST NEVER render server plaintext (${forbidden})`,
         );
       }
       assert.equal(
         liveRoot.querySelectorAll("[data-sovret-e2ee-msg]").length,
         1,
-        "SEC-H6: message with both plaintext_body and encrypted_body_rcenc_hex MUST render E2EE slot only",
+        "message with both plaintext_body and encrypted_body_rcenc_hex MUST render E2EE slot only",
       );
       assert.equal(
         liveRoot.querySelectorAll("[data-sovret-strict-plaintext-blocked='true']").length,
         4,
-        "SEC-H6: plaintext-only licenses and messages MUST fail closed with blocked notice",
+        "plaintext-only licenses and messages MUST fail closed with blocked notice",
       );
 
       // Local buyer echo after encrypting message renders buyer's own text, while blocking server ai_reply
@@ -2955,16 +2955,16 @@ async function main() {
       assert.equal(
         liveRoot.textContent.includes("Buyer local echo message"),
         true,
-        "SEC-H6: local buyer echo should render",
+        "local buyer echo should render",
       );
       assert.equal(
         liveRoot.textContent.includes("SPOOFED-POST-AI-REPLY"),
         false,
-        "SEC-H6: server ai_reply plaintext MUST NOT render in Strict mode",
+        "server ai_reply plaintext MUST NOT render in Strict mode",
       );
     }
 
-    // 12c. M-9: Tenant-scoped sessionStorage portal token isolation & legacy key cleanup
+    // 12c. Tenant-scoped sessionStorage portal token isolation & legacy key cleanup
     {
       const sharedSession = new Map();
       sharedSession.set("sovret_portal_token", "legacy-unscoped-tok");
@@ -2998,28 +2998,28 @@ async function main() {
       assert.equal(
         sentTokensToStoreB.length,
         0,
-        "M-9: Store B MUST NOT send Store A's or legacy unscoped portal token",
+        "Store B MUST NOT send Store A's or legacy unscoped portal token",
       );
       assert.equal(
         sharedSession.has("sovret_portal_token"),
         false,
-        "M-9: legacy unscoped sovret_portal_token key MUST be cleaned",
+        "legacy unscoped sovret_portal_token key MUST be cleaned",
       );
       assert.equal(
         sharedSession.get("sovret_portal_token:" + tenantA),
         "store-a-secret-token",
-        "M-9: Store A's scoped token MUST remain untouched",
+        "Store A's scoped token MUST remain untouched",
       );
     }
 
-    // 12d. M-7: Thorough #k= VIP fragment scrubbing (checkout.js without ds/panel + storefront-live.js)
+    // 12d. Thorough #k= VIP fragment scrubbing (checkout.js without ds/panel + storefront-live.js)
     {
       // checkout.js without SovretDatastar and without any VIP panel still scrubs #k= immediately!
       const noDsEnv = createDomEnvironment({
         url: "https://store.example/checkout?store=demo#keep=1&k=SUPERSECRETKEY",
       });
       noDsEnv.evalScript(jsFiles.checkout);
-      assert.equal(noDsEnv.window.location.hash, "#keep=1", "M-7: checkout.js scrubs #k= even without SovretDatastar");
+      assert.equal(noDsEnv.window.location.hash, "#keep=1", "checkout.js scrubs #k= even without SovretDatastar");
       assert.deepEqual(noDsEnv.historyCalls, ["/checkout?store=demo#keep=1"]);
 
       // storefront-live.js on a public page scrubs #k= immediately, disables soft-nav, and exposes no handoff
@@ -3032,15 +3032,15 @@ async function main() {
       );
       livePubVipEnv.evalScript(jsFiles.datastar);
       livePubVipEnv.evalScript(jsFiles.live);
-      assert.equal(livePubVipEnv.window.location.hash, "#foo=bar", "M-7: storefront-live.js scrubs #k= on load");
+      assert.equal(livePubVipEnv.window.location.hash, "#foo=bar", "storefront-live.js scrubs #k= on load");
       assert.equal(livePubVipEnv.document.documentElement.dataset.requiresFullNav, "1");
       assert.equal(livePubVipEnv.window.SovretLive.isSoftNavEligible("/collections/all"), false);
-      assert.equal(livePubVipEnv.window.SovretLive.consumeVipFragment(), "", "M-7: no handoff on non-VIP page");
+      assert.equal(livePubVipEnv.window.SovretLive.consumeVipFragment(), "", "no handoff on non-VIP page");
 
       // Late hashchange injecting #k= is also scrubbed immediately
       livePubVipEnv.window.location.hash = "#k=LATEKEY&ok=2";
       await livePubVipEnv.window.dispatchWindowEvent("hashchange");
-      assert.equal(livePubVipEnv.window.location.hash, "#ok=2", "M-7: hashchange scrubs #k=");
+      assert.equal(livePubVipEnv.window.location.hash, "#ok=2", "hashchange scrubs #k=");
 
       // Combined storefront-live.js -> checkout.js load order on VIP unlock page still decrypts cleanly!
       let handoffVipSeen = null;
@@ -3076,18 +3076,18 @@ async function main() {
       );
       comboEnv.evalScript(jsFiles.datastar);
       comboEnv.evalScript(jsFiles.live);
-      assert.equal(comboEnv.window.location.hash, "", "M-7: storefront-live.js scrubbed #k= immediately");
+      assert.equal(comboEnv.window.location.hash, "", "storefront-live.js scrubbed #k= immediately");
       comboEnv.evalScript(jsFiles.checkout);
       await new Promise((r) => setTimeout(r, 20));
-      assert.equal(handoffVipSeen, "#k=COMBOSEED99", "M-7: checkout.js received one-shot scrubbed VIP fragment");
-      assert.equal(comboEnv.window.SovretLive.consumeVipFragment(), "", "M-7: handoff fragment wiped after single read");
+      assert.equal(handoffVipSeen, "#k=COMBOSEED99", "checkout.js received one-shot scrubbed VIP fragment");
+      assert.equal(comboEnv.window.SovretLive.consumeVipFragment(), "", "handoff fragment wiped after single read");
     }
   }
 
   // =========================================================================
-  // 13. Wave 1C: Storefront Checkout & Portal Contract + E2EE Regression Suite
+  // 13. Storefront Checkout & Portal Contract + E2EE Test Suite
   // =========================================================================
-  const wave1cResults = {
+  const e2eeContractResults = {
     rcvip_derived_fragment: null,
     license_aad_call: null,
     file_dek_grant_aad_call: null,
@@ -3100,7 +3100,7 @@ async function main() {
     };
     const bytesToHexLocal = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
-    // 13a. checkout.js Critical #5: Free-shipping promo (`discount_minor: 0`), `lines` in promo-preview,
+    // 13a. checkout.js: Free-shipping promo (`discount_minor: 0`), `lines` in promo-preview,
     //      and `is_b2b` + `locale` query params on `/api/v1/store/payment-methods`
     {
       const pmRequests = [];
@@ -3170,9 +3170,9 @@ async function main() {
               ok: true,
               status: 200,
               json: async () => ({
-                order_number: "SOV-W1C-1",
+                order_number: "SOV-PROMO-1",
                 status: "paid",
-                portal_access_token: "ptok-w1c-1",
+                portal_access_token: "ptok-promo-1",
               }),
             };
           }
@@ -3458,7 +3458,7 @@ async function main() {
       assert.equal(enhancedBodies[1].body.consents.abandoned_cart_opt_in, false);
     }
 
-    // 13c. checkout.js Critical #6: Hosted `checkout_redirect_url` & Crypto `payment_uri` (QR, copy, polling, fail-closed)
+    // 13c. checkout.js: Hosted `checkout_redirect_url` & Crypto `payment_uri` (QR, copy, polling, fail-closed)
     {
       // (i) Valid HTTPS hosted checkout redirect (Stripe / Paddle / WASI)
       for (const tc of [
@@ -3704,7 +3704,7 @@ async function main() {
         vipVec.expected_fragment,
         "13d: pure-JS BLAKE3 buildVipFragmentFromSeed MUST match Rust VipInviteFragment byte-for-byte",
       );
-      wave1cResults.rcvip_derived_fragment = capturedDerivedFragment;
+      e2eeContractResults.rcvip_derived_fragment = capturedDerivedFragment;
       assert.match(rcvipEnv.document.querySelector("[data-sovret-unlocked-body]").textContent, /Unlocked via RCVIP!/);
       assert.ok(wipedBuffers.length >= 3, "13d: RCVIP frame, 39B fragment buffer, and plaintext all wiped");
       for (const buf of wipedBuffers) {
@@ -3761,7 +3761,7 @@ async function main() {
       assert.match(directEnv.document.querySelector("[data-sovret-unlocked-body]").textContent, /Direct logged-in E2EE body/);
     }
 
-    // 13e. portal.js Critical #7: `ai_reply` object & string, `plaintext_license_key`,
+    // 13e. portal.js: `ai_reply` object & string, `plaintext_license_key`,
     //      `payment_method_label`, presigned non-E2EE download, and Strict human escalation guard
     {
       let escapeCallsEnh = 0;
@@ -3874,9 +3874,9 @@ async function main() {
       assert.ok(enhEnv.document.getElementById("sovret-portal-returns-list").textContent.includes("RMA-2026-001"));
     }
 
-    // 13f. portal.js Critical #7 (Strict escape + object ai_reply refusal) & Critical #8:
-    //      Canonical E2EE `.txt` license AAD (kind=1, schema=2, custVer=1, resource=order_id),
-    //      Presigned cross-origin E2EE download (ZERO auth token leak!) + FileDEK grant unwrap (kind=1, schema=3),
+    // 13f. portal.js: Strict escape & object ai_reply refusal,
+    //      canonical E2EE `.txt` license AAD (kind=1, schema=2, custVer=1, resource=order_id),
+    //      presigned cross-origin E2EE download (ZERO auth token leak!) + FileDEK grant unwrap (kind=1, schema=3),
     //      and Strict encrypted RMA note (ZERO plaintext `buyer_note`!)
     {
       let escapeCallsStrict = 0;
@@ -3904,7 +3904,7 @@ async function main() {
           derive_strict_session_json: () => vectors.strict_session_json,
           decrypt_rcenc_strict_customer(_ct, _cid, tid, rid, kind, tier, schemaVer, keyVer) {
             if (kind === 1 && schemaVer === 2) {
-              wave1cResults.license_aad_call = {
+              e2eeContractResults.license_aad_call = {
                 tenant_id_hex: tid,
                 resource_id_hex: rid,
                 envelope_kind: kind,
@@ -3912,10 +3912,10 @@ async function main() {
                 schema_version: schemaVer,
                 customer_key_version: keyVer,
               };
-              return new TextEncoder().encode("SOVRET-LICENSE-WAVE1C-9999");
+              return new TextEncoder().encode("SOVRET-LICENSE-E2EE-9999");
             }
             if (kind === 1 && schemaVer === 3) {
-              wave1cResults.file_dek_grant_aad_call = {
+              e2eeContractResults.file_dek_grant_aad_call = {
                 tenant_id_hex: tid,
                 resource_id_hex: rid,
                 envelope_kind: kind,
@@ -4061,7 +4061,7 @@ async function main() {
       strictEnv.document.getElementById("portal-strict-id").value = vectors.strict_account_id;
       await strictEnv.document.getElementById("sovret-portal-unlock-form").dispatchAsync({ type: "submit", preventDefault() {} });
       assert.deepEqual(
-        wave1cResults.license_aad_call,
+        e2eeContractResults.license_aad_call,
         {
           tenant_id_hex: vectors.tenant_id_hex,
           resource_id_hex: vectors.order_id_hex,
@@ -4074,10 +4074,10 @@ async function main() {
       );
       assert.equal(
         strictEnv.document.querySelector("[data-sovret-license-plaintext]").textContent,
-        "SOVRET-LICENSE-WAVE1C-9999",
+        "SOVRET-LICENSE-E2EE-9999",
       );
 
-      // Strict message refuses object `ai_reply` too (SEC-H6)
+      // Strict message refuses object `ai_reply` too
       strictEnv.document.getElementById("sovret-portal-message-input").value = "Strict message";
       await strictEnv.document.getElementById("sovret-portal-message-form").dispatchAsync({ type: "submit", preventDefault() {} });
       assert.equal(
@@ -4098,7 +4098,7 @@ async function main() {
         undefined,
         "13f: presigned cross-origin fetch MUST NOT leak X-Sovret-Portal-Token or custom headers",
       );
-      assert.deepEqual(wave1cResults.file_dek_grant_aad_call, {
+      assert.deepEqual(e2eeContractResults.file_dek_grant_aad_call, {
         tenant_id_hex: vectors.tenant_id_hex,
         resource_id_hex: vectors.order_id_hex,
         envelope_kind: 1,
@@ -4137,7 +4137,7 @@ async function main() {
   }
 
   // =========================================================================
-  // 14. Wave 2: Storefront Golden Wire Contracts (`storefront_contracts_golden.json`)
+  // 14. Storefront Golden Wire Contracts (`storefront_contracts_golden.json`)
   //     Verifies `checkout.js` and `portal.js` parse and behave accurately on EVERY
   //     golden fixture (free-shipping promo `discount_minor: 0`, ProblemDetailsDto,
   //     all 10 payment_method_kinds, hosted checkout_redirect_url, crypto payment_uri,
@@ -4150,7 +4150,7 @@ async function main() {
     path.join("crates", "sovret-verify", "tests", "fixtures", "storefront_contracts_golden.json");
   const golden = JSON.parse(fs.readFileSync(goldenContractsPath, "utf8"));
   const goldenOrderIdHex = String(golden.checkout_order.order_id).replace(/-/g, "").toLowerCase();
-  const wave2Results = {
+  const goldenContractResults = {
     all_fixtures_verified: false,
     license_aad_call: null,
     file_dek_json_aad_call: null,
@@ -4258,7 +4258,7 @@ async function main() {
       env.evalScript(jsFiles.datastar);
       env.window.SovretLive = {
         async fetchAndSolvePow() {
-          return { sessionNonce: "n-w2-14a", powPayloadB64: "p-w2-14a", requireQueueToken: false };
+          return { sessionNonce: "n-gold-14a", powPayloadB64: "p-gold-14a", requireQueueToken: false };
         },
       };
       env.evalScript(jsFiles.checkout);
@@ -4269,7 +4269,7 @@ async function main() {
         .querySelectorAll('#sovret-payment-methods input[name="payment_method_id"]')
         .map((el) => el.getAttribute("data-method-kind"));
       assert.deepEqual(renderedKinds, golden.payment_method_kinds, "14a: all 10 payment_method_kinds rendered");
-      wave2Results.fixtures_checked.push("payment_method_kinds");
+      goldenContractResults.fixtures_checked.push("payment_method_kinds");
 
       // Canonical golden PromoPreviewResponseDto (free shipping with discount_minor: 0)
       await env.document.getElementById("sovret-promo-apply").dispatchAsync({ type: "click", preventDefault() {} });
@@ -4281,7 +4281,7 @@ async function main() {
       assert.equal(env.document.querySelector("[data-sovret-discount-row]").hidden, true);
       assert.equal(env.document.getElementById("sovret-promo-clear").hidden, false);
       assert.equal(new URL(pmRequests[pmRequests.length - 1]).searchParams.get("order_minor"), "11400");
-      wave2Results.fixtures_checked.push("promo_preview");
+      goldenContractResults.fixtures_checked.push("promo_preview");
 
       // Fixed discount promo variant
       promoFixture = golden.promo_preview_variants.discount_fixed;
@@ -4307,7 +4307,7 @@ async function main() {
         assert.equal(env.document.getElementById("sovret-promo-clear").hidden, true);
         assert.equal(env.document.getElementById("sovret-summary-total").textContent, "€124.00");
       }
-      wave2Results.fixtures_checked.push("promo_preview_variants");
+      goldenContractResults.fixtures_checked.push("promo_preview_variants");
 
       // Re-apply canonical FREESHIP26 before checkout submission tests
       promoFixture = golden.promo_preview;
@@ -4321,7 +4321,7 @@ async function main() {
       assert.equal(env.document.getElementById("sovret-checkout-status").textContent, golden.problem_details.detail);
       assert.equal(env.assignedUrls.length, 0);
       assert.equal(checkoutBodies[0].body.promo_code, "FREESHIP26");
-      wave2Results.fixtures_checked.push("problem_details");
+      goldenContractResults.fixtures_checked.push("problem_details");
 
       // Canonical ProblemDetailsDto (`code: "queue_token_required"`) triggers 1-shot queue-token exchange & retry
       checkoutResponseMode = "queue_token_problem";
@@ -4330,7 +4330,7 @@ async function main() {
       assert.equal(queueRetryAttempt, 2, "14a: checkout retried once with acquired queue token");
       assert.equal(checkoutBodies[checkoutBodies.length - 1].headers["X-Sovret-Queue-Token"], "qt-429");
       assert.deepEqual(env.assignedUrls, [golden.checkout_order.checkout_redirect_url]);
-      wave2Results.fixtures_checked.push("problem_details_queue_token_required");
+      goldenContractResults.fixtures_checked.push("problem_details_queue_token_required");
     }
 
     // 14b. CheckoutOrderResponseDto (hosted Stripe redirect, crypto BTCPay, crypto Monero, B2B approval)
@@ -4406,7 +4406,7 @@ async function main() {
         golden.checkout_order.portal_access_token,
       );
       assert.match(stripeEnv.document.getElementById("sovret-checkout-status").textContent, /ORD-2026-0001/);
-      wave2Results.fixtures_checked.push("checkout_order");
+      goldenContractResults.fixtures_checked.push("checkout_order");
 
       // (ii) Strict tier checkout forces ALL 5 GDPR Art. 7 consent opt-ins false while preserving EU waiver
       const strictPosted = [];
@@ -4481,7 +4481,7 @@ async function main() {
       );
       assert.equal(strictPosted[0].email, undefined, "14b: Strict checkout omits plaintext PII");
       assert.deepEqual(strictConsentEnv.assignedUrls, [golden.checkout_order.checkout_redirect_url]);
-      wave2Results.fixtures_checked.push("checkout_request_consent_contract");
+      goldenContractResults.fixtures_checked.push("checkout_request_consent_contract");
 
       // (iii) Crypto BTCPay & Monero CheckoutOrderResponseDto fixtures
       for (const [variantKey, orderDto] of [
@@ -4542,7 +4542,7 @@ async function main() {
         await panel.querySelector("[data-sovret-check-payment-status]").click();
         await new Promise((r) => setTimeout(r, 15));
         assert.deepEqual(cEnv.assignedUrls, ["/portal?store=demo#token=" + orderDto.portal_access_token]);
-        wave2Results.fixtures_checked.push("checkout_order_variants." + variantKey);
+        goldenContractResults.fixtures_checked.push("checkout_order_variants." + variantKey);
       }
 
       // (iv) B2B approval required CheckoutOrderResponseDto fixture
@@ -4577,7 +4577,7 @@ async function main() {
           b2bEnv.document.getElementById("sovret-b2b-approval-portal-link").getAttribute("href"),
           "/portal?store=demo#token=" + b2bDto.portal_access_token,
         );
-        wave2Results.fixtures_checked.push("checkout_order_variants.b2b_approval_required");
+        goldenContractResults.fixtures_checked.push("checkout_order_variants.b2b_approval_required");
       }
     }
 
@@ -4691,7 +4691,7 @@ async function main() {
       assert.ok(aiArticles[1].textContent.includes("Expected delivery is Tuesday by 18:00 CET."));
       assert.ok(aiArticles[1].textContent.includes(fmtEnDate("2026-12-05T12:16:00Z")));
       assert.ok(aiArticles[2].textContent.includes("Tracking link will update once scanned at the sorting hub."));
-      wave2Results.fixtures_checked.push("portal_license.legacy", "portal_entitlement_variants.legacy", "portal_message_ai_reply_shapes.legacy");
+      goldenContractResults.fixtures_checked.push("portal_license.legacy", "portal_entitlement_variants.legacy", "portal_message_ai_reply_shapes.legacy");
     }
 
     // 14d. Strict Portal:
@@ -4716,7 +4716,7 @@ async function main() {
 
       const canonicalEntitlementWithRealGrant = {
         ...golden.portal_entitlement,
-        encrypted_delivery_rcenc_hex: vectors.wave2_golden_file_dek_json_rcenc_hex,
+        encrypted_delivery_rcenc_hex: vectors.golden_file_dek_json_rcenc_hex,
       };
       const ticketEntitlement = {
         ...golden.portal_entitlement,
@@ -4729,7 +4729,7 @@ async function main() {
       const e2eeLicenseFixture = {
         ...golden.portal_license_variants.e2ee_template,
         envelope_kind: 3, // Wire claims 3; portal.js MUST still enforce canonical OrderFulfillment(1) + schema_ver=2!
-        encrypted_key_rcenc_hex: vectors.wave2_golden_license_rcenc_hex,
+        encrypted_key_rcenc_hex: vectors.golden_license_rcenc_hex,
       };
 
       const strictPortalEnv = createDomEnvironment({
@@ -4751,8 +4751,8 @@ async function main() {
           encrypt_rcenc_xwing: () => new Uint8Array([0xab, 0xcd]),
           decrypt_rcenc_strict_customer(ctBytes, _cid, tid, rid, kind, tier, schemaVer, keyVer) {
             const ctHex = bytesToHexLocal(ctBytes);
-            if (kind === 1 && schemaVer === 2 && ctHex === vectors.wave2_golden_license_rcenc_hex) {
-              wave2Results.license_aad_call = {
+            if (kind === 1 && schemaVer === 2 && ctHex === vectors.golden_license_rcenc_hex) {
+              goldenContractResults.license_aad_call = {
                 tenant_id_hex: tid,
                 resource_id_hex: rid,
                 envelope_kind: kind,
@@ -4762,8 +4762,8 @@ async function main() {
               };
               return new TextEncoder().encode(golden.e2ee_payload_shapes.license_key_aad.plaintext_license_key);
             }
-            if (kind === 1 && schemaVer === 3 && ctHex === vectors.wave2_golden_file_dek_json_rcenc_hex) {
-              wave2Results.file_dek_json_aad_call = {
+            if (kind === 1 && schemaVer === 3 && ctHex === vectors.golden_file_dek_json_rcenc_hex) {
+              goldenContractResults.file_dek_json_aad_call = {
                 tenant_id_hex: tid,
                 resource_id_hex: rid,
                 envelope_kind: kind,
@@ -4773,8 +4773,8 @@ async function main() {
               };
               return new TextEncoder().encode(JSON.stringify(golden.e2ee_payload_shapes.file_dek_grant_aad.json_payload));
             }
-            if (kind === 1 && schemaVer === 3 && ctHex === vectors.wave2_golden_file_dek_raw32_rcenc_hex) {
-              wave2Results.file_dek_raw32_aad_call = {
+            if (kind === 1 && schemaVer === 3 && ctHex === vectors.golden_file_dek_raw32_rcenc_hex) {
+              goldenContractResults.file_dek_raw32_aad_call = {
                 tenant_id_hex: tid,
                 resource_id_hex: rid,
                 envelope_kind: kind,
@@ -4849,7 +4849,7 @@ async function main() {
               headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json" : null) },
               json: async () => ({
                 ...golden.e2ee_payload_shapes.e2ee_download_ticket,
-                encrypted_delivery_rcenc_hex: vectors.wave2_golden_file_dek_raw32_rcenc_hex,
+                encrypted_delivery_rcenc_hex: vectors.golden_file_dek_raw32_rcenc_hex,
               }),
             };
           }
@@ -4901,7 +4901,7 @@ async function main() {
         sRoot.querySelector("[data-sovret-license-plaintext]").textContent,
         golden.e2ee_payload_shapes.license_key_aad.plaintext_license_key,
       );
-      assert.deepEqual(wave2Results.license_aad_call, {
+      assert.deepEqual(goldenContractResults.license_aad_call, {
         tenant_id_hex: vectors.tenant_id_hex,
         resource_id_hex: goldenOrderIdHex,
         envelope_kind: 1,
@@ -4933,7 +4933,7 @@ async function main() {
       assert.equal(e2eeBtns.length, 3, "14d: canonical + ticket + forced-E2EE direct buttons rendered");
       await e2eeBtns[0].dispatchAsync({ type: "click", bubbles: true, preventDefault() {} });
       await new Promise((r) => setTimeout(r, 20));
-      assert.deepEqual(wave2Results.file_dek_json_aad_call, {
+      assert.deepEqual(goldenContractResults.file_dek_json_aad_call, {
         tenant_id_hex: vectors.tenant_id_hex,
         resource_id_hex: goldenOrderIdHex,
         envelope_kind: 1,
@@ -4956,7 +4956,7 @@ async function main() {
       assert.equal(presignedTicketFetches[0].opts.credentials, "omit");
       assert.equal(presignedTicketFetches[0].opts.headers, undefined);
       assert.deepEqual(sameOriginDlTokens, ["pt_sample_token_0001", "pt_sample_token_0001"]);
-      assert.deepEqual(wave2Results.file_dek_raw32_aad_call, {
+      assert.deepEqual(goldenContractResults.file_dek_raw32_aad_call, {
         tenant_id_hex: vectors.tenant_id_hex,
         resource_id_hex: goldenOrderIdHex,
         envelope_kind: 1,
@@ -4979,7 +4979,7 @@ async function main() {
       }
 
       // Direct buyer-recipient RCSTR fallback (no decrypt_rcstr_with_file_dek on WASM) verified against real Rust RCSTR stream
-      const directRcstrBytes = hexToBytesLocal(vectors.wave2_golden_rcstr_stream_hex);
+      const directRcstrBytes = hexToBytesLocal(vectors.golden_rcstr_stream_hex);
       const rcstrFallbackEnv = createDomEnvironment({
         url: "https://store.example/portal?store=demo",
         htmlDataset: {
@@ -4996,8 +4996,8 @@ async function main() {
           validate_strict_account_id: () => vectors.strict_account_id,
           decrypt_rcenc_strict_customer: () => new TextEncoder().encode(JSON.stringify({ full_name: "Direct RCSTR Buyer" })),
           decrypt_rcstr_strict_customer(encBytes, _cid, tid, fid, kind, tier, schemaVer, custVer) {
-            assert.equal(bytesToHexLocal(encBytes), vectors.wave2_golden_rcstr_stream_hex);
-            wave2Results.rcstr_direct_aad_call = {
+            assert.equal(bytesToHexLocal(encBytes), vectors.golden_rcstr_stream_hex);
+            goldenContractResults.rcstr_direct_aad_call = {
               tenant_id_hex: tid,
               file_id_hex: fid,
               envelope_kind: kind,
@@ -5060,7 +5060,7 @@ async function main() {
       assert.ok(fallbackBtn);
       await fallbackBtn.dispatchAsync({ type: "click", bubbles: true, preventDefault() {} });
       await new Promise((r) => setTimeout(r, 20));
-      assert.deepEqual(wave2Results.rcstr_direct_aad_call, {
+      assert.deepEqual(goldenContractResults.rcstr_direct_aad_call, {
         tenant_id_hex: vectors.tenant_id_hex,
         file_id_hex: golden.portal_entitlement.file_id_hex,
         envelope_kind: 3,
@@ -5069,14 +5069,14 @@ async function main() {
         customer_key_version: 1,
       });
       assert.equal(rcstrFallbackEnv.createdDownloads[rcstrFallbackEnv.createdDownloads.length - 1].download, "handbook-v2.pdf");
-      wave2Results.fixtures_checked.push("portal_entitlement.strict_e2ee_rcstr", "portal_license.strict_refused_and_e2ee", "portal_message_ai_reply_shapes.strict_refused");
+      goldenContractResults.fixtures_checked.push("portal_entitlement.strict_e2ee_rcstr", "portal_license.strict_refused_and_e2ee", "portal_message_ai_reply_shapes.strict_refused");
     }
 
-    wave2Results.all_fixtures_verified = true;
+    goldenContractResults.all_fixtures_verified = true;
   }
 
-  // 15. Wave 3 Dynamic i18n Dictionary, Intl Currency/Date Formatting, pickI18n & Structured Status Flags
-  const wave3Results = { all_verified: false, checks: [] };
+  // 15. Dynamic i18n Dictionary, Intl Currency/Date Formatting, pickI18n & Structured Status Flags
+  const i18nResults = { all_verified: false, checks: [] };
   {
     const attachI18n = (env, dict) => {
       const s = env.document.createElement("script");
@@ -5125,7 +5125,7 @@ async function main() {
       assert.equal(ds.pickI18n({ "en-US": "US Shipping", fr: "Livraison" }), "US Shipping");
       assert.equal(ds.pickI18n({ en: "Base English", fr: "Livraison" }), "Base English");
       assert.equal(ds.pickI18n({ ja: "標準配送" }), "標準配送");
-      wave3Results.checks.push("intl_money_and_pickI18n");
+      i18nResults.checks.push("intl_money_and_pickI18n");
     }
 
     // 15b. storefront-live.js non-English <script id="sovret-i18n">, structured stock_status/low_stock, Ex-VAT data-label-style & search i18n
@@ -5239,7 +5239,7 @@ async function main() {
       await sIn.dispatchAsync({ type: "input", bubbles: true });
       await liveEnv.timers[liveEnv.timers.length - 1].fn();
       assert.ok(dd.textContent.includes("Keine Treffer gefunden"));
-      wave3Results.checks.push("storefront_live_i18n_and_structured_flags");
+      i18nResults.checks.push("storefront_live_i18n_and_structured_flags");
     }
 
     // 15c. checkout.js non-English <script id="sovret-i18n">, pickI18n shipping name_i18n, JPY Intl & /de/portal redirect
@@ -5318,7 +5318,7 @@ async function main() {
         "Bestellung ORD-DE-7 aufgegeben. Käuferportal wird geöffnet...",
       );
       assert.equal(chkEnv.assignedUrls[0], "/de/portal?store=demo#token=ptok_de_7", "15c: localized /de/checkout redirects to /de/portal");
-      wave3Results.checks.push("checkout_i18n_shipping_and_locale_redirect");
+      i18nResults.checks.push("checkout_i18n_shipping_and_locale_redirect");
     }
 
     // 15d. Standalone portal.js (NO datastar.js): German <script id="sovret-i18n">, Intl JPY & Date, structured sender_type/is_ai (+ Strict refusal)
@@ -5415,10 +5415,109 @@ async function main() {
       assert.equal(strictRoot.textContent.includes("SECRET_AI_LEAK"), false, "15d: Strict refuses structured is_ai plaintext");
       assert.ok(strictRoot.querySelector('[data-sovret-strict-plaintext-blocked="true"]'));
       assert.ok(strictRoot.textContent.includes("Unverschlüsselte Nachricht im Strict-Modus blockiert."));
-      wave3Results.checks.push("portal_standalone_i18n_intl_and_structured_ai_flags");
+      i18nResults.checks.push("portal_standalone_i18n_intl_and_structured_ai_flags");
     }
 
-    wave3Results.all_verified = true;
+    // 15e. Soft navigation (`storefront-live.js`) MUST sync header/mobile locale switcher links
+    //      (`.sv-locale-nav a[hreflang]`) and `<select data-sovret-locale-switcher>` options so
+    //      switching language on a soft-navigated product/collection page stays on that page
+    //      instead of redirecting to store root (`/`), while rejecting unsafe external URLs!
+    {
+      let assignedLocaleUrl = null;
+      const snEnv = createDomEnvironment({
+        url: "https://store.example/",
+        htmlDataset: { storeSlug: "demo" },
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          url: "https://store.example/products/ceramic-vase",
+          headers: {
+            get: (k) => (k.toLowerCase() === "content-type" ? "text/html; charset=utf-8" : null),
+          },
+          text: async () =>
+            '<!doctype html><html lang="en" dir="ltr" data-store-slug="demo"><head><title>Ceramic Vase</title></head><body>' +
+            '<header>' +
+            '<nav class="sv-locale-nav">' +
+            '<a href="/products/ceramic-vase" hreflang="en" aria-current="true">EN</a>' +
+            '<a href="/de/keramik-vase" hreflang="de">DE</a>' +
+            '<a href="https://evil.example/phish" hreflang="fr">FR</a>' +
+            '</nav>' +
+            '<select id="sv-locale-select" data-sovret-locale-switcher>' +
+            '<option lang="en" value="/products/ceramic-vase" selected>English</option>' +
+            '<option lang="de" value="/de/keramik-vase">Deutsch</option>' +
+            '<option lang="fr" value="javascript:alert(1)">Français</option>' +
+            '</select>' +
+            '</header>' +
+            '<main id="main-content"><h1>Ceramic Vase</h1></main></body></html>',
+        }),
+      });
+      snEnv.document.documentElement.setAttribute("lang", "en");
+      snEnv.window.location.assign = (u) => {
+        assignedLocaleUrl = u;
+      };
+      snEnv.parseSimpleHtmlInto(
+        snEnv.document.body,
+        '<header>' +
+          '<nav class="sv-locale-nav">' +
+          '<a id="loc-en" href="/" hreflang="en" aria-current="true">EN</a>' +
+          '<a id="loc-de" href="/de/" hreflang="de">DE</a>' +
+          '<a id="loc-fr" href="/fr/" hreflang="fr">FR</a>' +
+          '</nav>' +
+          '<select id="sv-locale-select" data-sovret-locale-switcher>' +
+          '<option id="opt-en" lang="en" value="/" selected>English</option>' +
+          '<option id="opt-de" lang="de" value="/de/">Deutsch</option>' +
+          '<option id="opt-fr" lang="fr" value="/fr/">Français</option>' +
+          '</select>' +
+          '</header>' +
+          '<main id="main-content"><a id="to-vase" href="/products/ceramic-vase">Vase</a></main>',
+      );
+      snEnv.evalScript(jsFiles.datastar);
+      snEnv.evalScript(jsFiles.live);
+
+      await snEnv.document.getElementById("to-vase").dispatchAsync({
+        type: "click",
+        bubbles: true,
+        button: 0,
+        defaultPrevented: false,
+        preventDefault() {},
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.equal(
+        snEnv.document.getElementById("loc-en").getAttribute("href"),
+        "/products/ceramic-vase",
+        "15e: soft nav must update EN locale nav href to current page",
+      );
+      assert.equal(
+        snEnv.document.getElementById("loc-de").getAttribute("href"),
+        "/de/keramik-vase",
+        "15e: soft nav must update DE locale nav href to localized product page",
+      );
+      assert.equal(
+        snEnv.document.getElementById("loc-fr").getAttribute("href"),
+        "/",
+        "15e: soft nav must sanitize external origin href in locale nav to '/'",
+      );
+      assert.equal(
+        snEnv.document.getElementById("opt-de").getAttribute("value"),
+        "/de/keramik-vase",
+        "15e: soft nav must update <select> option value to localized product page",
+      );
+      assert.equal(
+        snEnv.document.getElementById("opt-fr").getAttribute("value"),
+        "/",
+        "15e: soft nav must sanitize javascript: option value to '/'",
+      );
+
+      // Selecting DE in the updated <select> navigates to /de/keramik-vase (NOT /de/)
+      const selEl = snEnv.document.getElementById("sv-locale-select");
+      selEl.value = snEnv.document.getElementById("opt-de").getAttribute("value");
+      await selEl.dispatchAsync({ type: "change", bubbles: true });
+      assert.equal(assignedLocaleUrl, "/de/keramik-vase");
+      i18nResults.checks.push("soft_nav_syncs_locale_switcher_links_and_options");
+    }
+
+    i18nResults.all_verified = true;
   }
 
   process.stdout.write(
@@ -5428,9 +5527,9 @@ async function main() {
       total_brotli_bytes: totalBrotli,
       solved_altcha: solvedAltchaPayload,
       strict_checkout: capturedStrictCheckout,
-      wave1c: wave1cResults,
-      wave2_contracts: wave2Results,
-      wave3_i18n: wave3Results,
+      e2ee_contracts: e2eeContractResults,
+      golden_contracts: goldenContractResults,
+      i18n_checks: i18nResults,
     }) + "\n",
   );
 }

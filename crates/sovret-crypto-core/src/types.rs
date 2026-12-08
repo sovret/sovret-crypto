@@ -5,7 +5,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::CryptoError;
 
-/// 3-tier GDPR / E2EE privacy level bound into `RCENC` `canonical_aad` (`ADR-030`).
+/// 3-tier GDPR / E2EE privacy level bound into `RCENC` `canonical_aad`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PrivacyTier {

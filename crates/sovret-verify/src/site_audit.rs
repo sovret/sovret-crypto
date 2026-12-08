@@ -219,7 +219,7 @@ fn check_strict_csp_policy(directives: &BTreeMap<String, Vec<String>>) -> Result
         ));
     }
 
-    // Effective connect-src must be strictly 'none' or 'self' (same-origin fetch + WS only, ADR-027/032).
+    // Effective connect-src must be strictly 'none' or 'self' (same-origin fetch and WebSocket only).
     let connect_vals = directives
         .get("connect-src")
         .or_else(|| directives.get("default-src"))
@@ -271,7 +271,7 @@ fn check_strict_csp_policy(directives: &BTreeMap<String, Vec<String>>) -> Result
     }
 
     // Effective style-src (and style-src-elem/style-src-attr if specified) must never allow
-    // external origins, wildcards, or active URI schemes (CSS exfiltration defense, M-8).
+    // external origins, wildcards, or active URI schemes (CSS exfiltration defense).
     let style_vals = directives
         .get("style-src")
         .or_else(|| directives.get("default-src"))

@@ -1402,7 +1402,7 @@ fn private_product_vip_group_wrapping_url_fragment_and_domain_separation()
 
 #[derive(Debug, Deserialize)]
 #[allow(clippy::struct_field_names)]
-struct S12KatVectors {
+struct StrictIdPrivateProductKatVectors {
     strict_account_id_v1: StrictIdKat,
     private_product_password_v1: PrivateProductPasswordKat,
     private_product_vip_v1: PrivateProductVipKat,
@@ -1471,7 +1471,7 @@ fn decode_fixed<const N: usize>(hex_str: &str) -> Result<[u8; N], Box<dyn std::e
 #[test]
 fn golden_kat_vectors_strict_id_and_private_product_v1() -> Result<(), Box<dyn std::error::Error>> {
     let raw_json = include_str!("../../../vectors/strict_id_private_product_v1.json");
-    let vectors: S12KatVectors = serde_json::from_str(raw_json)?;
+    let vectors: StrictIdPrivateProductKatVectors = serde_json::from_str(raw_json)?;
 
     // 1. Strict Account ID KAT.
     let sid = &vectors.strict_account_id_v1;

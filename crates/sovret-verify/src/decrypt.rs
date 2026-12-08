@@ -1,5 +1,5 @@
 //! Optional offline CLI decryptor for Strict buyer orders, `RCSTR` digital downloads,
-//! private/VIP envelopes, and BIP-39 merchant disaster-recovery backups (`ADR-032`).
+//! private/VIP envelopes, and BIP-39 merchant disaster-recovery backups.
 //!
 //! All secret inputs and decrypted plaintexts stay in `Zeroizing` storage and never make network
 //! calls.
