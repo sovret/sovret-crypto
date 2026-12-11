@@ -486,10 +486,11 @@ pub(crate) fn encrypt_with_entropy<E: EntropySource>(
     flags: EnvelopeFlags,
     recipients: &[RecipientSpec<'_>],
 ) -> Result<Vec<u8>, CryptoError> {
-    // Emit key-committing RCENC v2 (0x02) for multi-recipient standalone envelopes to defeat
-    // Invisible Salamanders (cross-recipient plaintext equivocation), while keeping single-recipient
-    // envelopes and RCSTR headers wire-identical at format_version = 0x01.
-    let format_version = if recipients.len() > 1 && !flags.is_rcstr_header() {
+    // Emit key-committing RCENC v2 (0x02) for ALL multi-recipient envelopes (both standalone
+    // RCENC and embedded RCSTR headers) to defeat Invisible Salamanders (cross-recipient
+    // plaintext equivocation), while keeping single-recipient envelopes wire-identical at
+    // format_version = 0x01.
+    let format_version = if recipients.len() > 1 {
         RCENC_FORMAT_VERSION_V2
     } else {
         RCENC_FORMAT_VERSION_V1
@@ -710,12 +711,25 @@ pub fn parse_envelope(input: &[u8]) -> Result<ParsedEnvelope<'_>, CryptoError> {
 }
 
 /// Decrypts an already-parsed `RCENC` v1/v2 envelope against the expected `EnvelopeContext`.
+///
+/// By default (`allow_legacy_v1_multi_recipient == false`), rejects multi-recipient `RCENC` v1
+/// (`format_version == 0x01` with `slots.len() > 1`) with `UnsupportedFormatVersion(0x01)` to
+/// prevent sender-initiated downgrade attacks back to non-key-committing v1 (Invisible Salamanders).
 #[allow(clippy::too_many_lines)]
-pub(crate) fn decrypt_parsed(
+pub(crate) fn decrypt_parsed_with_policy(
     parsed: &ParsedEnvelope<'_>,
     expected_ctx: &EnvelopeContext,
     credential: &RecipientCredential<'_>,
+    allow_legacy_v1_multi_recipient: bool,
 ) -> Result<DecryptedEnvelope, CryptoError> {
+    if !allow_legacy_v1_multi_recipient
+        && parsed.header.format_version == RCENC_FORMAT_VERSION_V1
+        && parsed.slots.len() > 1
+    {
+        return Err(CryptoError::UnsupportedFormatVersion(
+            RCENC_FORMAT_VERSION_V1,
+        ));
+    }
     if parsed.header.envelope_kind != expected_ctx.envelope_kind {
         return Err(CryptoError::InvalidEnvelopeKind(
             parsed.header.envelope_kind.as_u8(),
@@ -846,13 +860,24 @@ pub(crate) fn decrypt_parsed(
     })
 }
 
+/// Decrypts an already-parsed `RCENC` v1/v2 envelope under strict default policy (rejecting
+/// multi-recipient `format_version == 0x01` to defeat Invisible Salamanders downgrade).
+pub(crate) fn decrypt_parsed(
+    parsed: &ParsedEnvelope<'_>,
+    expected_ctx: &EnvelopeContext,
+    credential: &RecipientCredential<'_>,
+) -> Result<DecryptedEnvelope, CryptoError> {
+    decrypt_parsed_with_policy(parsed, expected_ctx, credential, false)
+}
+
 /// Authenticates and decrypts a complete canonical standalone `RCENC` v1/v2 envelope.
 ///
 /// Rejects `RCSTR`-internal header envelopes (`flags` bit 1 set), reserved internal key-wrap
-/// domains (`RCVIP`, `RCSKW`, `RCARC`, `RCREC`), trailing bytes, duplicate recipient slots,
-/// mismatched `EnvelopeContext` (`tenant_id`, `resource_id`, `envelope_kind`, `privacy_tier`,
-/// `schema_version`), recipient-slot tampering/stripping, reserved flag bits, non-contributory
-/// X25519 ciphertexts, and (for v2) DEK commitment mismatches.
+/// domains (`RCVIP`, `RCSKW`, `RCARC`, `RCREC`), multi-recipient legacy v1 downgrades
+/// (`format_version == 0x01` with `recipient_count > 1`), trailing bytes, duplicate recipient
+/// slots, mismatched `EnvelopeContext` (`tenant_id`, `resource_id`, `envelope_kind`,
+/// `privacy_tier`, `schema_version`), recipient-slot tampering/stripping, reserved flag bits,
+/// non-contributory X25519 ciphertexts, and (for v2) DEK commitment mismatches.
 pub fn decrypt(
     envelope_bytes: &[u8],
     expected_ctx: &EnvelopeContext,
@@ -868,6 +893,30 @@ pub fn decrypt(
         return Err(CryptoError::UnsupportedFlags(parsed.header.flags.to_byte()));
     }
     decrypt_parsed(&parsed, expected_ctx, credential)
+}
+
+/// Read-only compatibility helper that decrypts a standalone `RCENC` envelope while explicitly
+/// allowing legacy multi-recipient `RCENC` v1 (`format_version == 0x01`, `recipient_count > 1`)
+/// envelopes that predate key-committing v2 (`dek_commit`).
+///
+/// Production decryptors MUST use [`decrypt`] so malicious senders cannot downgrade multi-recipient
+/// envelopes to non-key-committing v1 (Invisible Salamanders). Use this function strictly for
+/// historical migration or v1 golden KAT verification.
+pub fn decrypt_allow_legacy_v1_multi_recipient(
+    envelope_bytes: &[u8],
+    expected_ctx: &EnvelopeContext,
+    credential: &RecipientCredential<'_>,
+) -> Result<DecryptedEnvelope, CryptoError> {
+    if is_reserved_key_wrap_domain(expected_ctx.envelope_kind, expected_ctx.schema_version) {
+        return Err(CryptoError::ReservedSchemaVersion(
+            expected_ctx.schema_version,
+        ));
+    }
+    let parsed = parse_envelope(envelope_bytes)?;
+    if parsed.header.flags.is_rcstr_header() {
+        return Err(CryptoError::UnsupportedFlags(parsed.header.flags.to_byte()));
+    }
+    decrypt_parsed_with_policy(&parsed, expected_ctx, credential, true)
 }
 
 #[cfg(test)]

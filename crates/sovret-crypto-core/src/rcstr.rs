@@ -177,6 +177,12 @@ impl RcstrEncryptor {
         self.finished
     }
 
+    /// Returns the authenticated 32-byte `file_dek` bound to this `RCSTR` v1 stream.
+    #[must_use]
+    pub const fn file_dek(&self) -> &SymmetricKey {
+        &self.file_dek
+    }
+
     /// Encrypts the next chunk in order.
     ///
     /// Non-final chunks (`is_final == false`) must have `plaintext.len() == chunk_size`.
@@ -314,6 +320,66 @@ impl RcstrDecryptor {
         ))
     }
 
+    /// Initializes a streaming `RCSTR` v1 decryptor using a caller-supplied 32-byte `file_dek`
+    /// previously unwrapped from a staff-approved buyer delivery grant (`RCENC`).
+    ///
+    /// Validates the fixed `RCSTR` header, embedded `RCENC` flags/ciphertext framing, and
+    /// constant-time `(tenant_id, file_id)` binding before decrypting chunk payloads.
+    pub fn new_with_file_dek(
+        stream_prefix: &[u8],
+        tenant_id: [u8; 16],
+        file_id: [u8; 16],
+        file_dek: &SymmetricKey,
+    ) -> Result<(Self, usize), CryptoError> {
+        let fixed_header = stream_prefix
+            .get(..RCSTR_FIXED_HEADER_LEN)
+            .ok_or(CryptoError::TruncatedInput)?;
+
+        if !bool::from(fixed_header[0..5].ct_eq(RCSTR_MAGIC)) {
+            return Err(CryptoError::InvalidMagic);
+        }
+        let version = fixed_header[5];
+        if version != RCSTR_FORMAT_VERSION_V1 {
+            return Err(CryptoError::UnsupportedFormatVersion(version));
+        }
+
+        let mut chunk_size_bytes = [0_u8; 4];
+        chunk_size_bytes.copy_from_slice(&fixed_header[6..10]);
+        let chunk_size = validate_chunk_size(u32::from_be_bytes(chunk_size_bytes))?;
+
+        let mut file_nonce_prefix = [0_u8; FILE_NONCE_PREFIX_LEN];
+        file_nonce_prefix.copy_from_slice(&fixed_header[10..26]);
+
+        let rcenc_slice = &stream_prefix[RCSTR_FIXED_HEADER_LEN..];
+        let (parsed_rcenc, rcenc_consumed) = parse_envelope_prefix(rcenc_slice)?;
+
+        if parsed_rcenc.header.flags != EnvelopeFlags::rcstr_header() {
+            return Err(CryptoError::UnsupportedFlags(
+                parsed_rcenc.header.flags.to_byte(),
+            ));
+        }
+        if parsed_rcenc.ciphertext.len() != RCSTR_KEY_CIPHERTEXT_LEN {
+            return Err(CryptoError::StreamHeaderMismatch);
+        }
+
+        let header_len = RCSTR_FIXED_HEADER_LEN
+            .checked_add(rcenc_consumed)
+            .ok_or(CryptoError::TruncatedInput)?;
+
+        Ok((
+            Self {
+                file_dek: SymmetricKey::from_bytes(*file_dek.as_bytes()),
+                file_nonce_prefix,
+                tenant_id,
+                file_id,
+                chunk_size,
+                next_chunk_index: 0,
+                finished: false,
+            },
+            header_len,
+        ))
+    }
+
     #[must_use]
     pub const fn chunk_size(&self) -> usize {
         self.chunk_size
@@ -328,6 +394,12 @@ impl RcstrDecryptor {
     #[must_use]
     pub const fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    /// Returns the authenticated 32-byte `file_dek` bound to this `RCSTR` v1 stream.
+    #[must_use]
+    pub const fn file_dek(&self) -> &SymmetricKey {
+        &self.file_dek
     }
 
     /// Authenticates and decrypts the next chunk in order.
@@ -447,14 +519,10 @@ pub fn encrypt_stream_with_rng<R: CryptoRng + ?Sized>(
     encrypt_all_chunks(&mut encryptor, &header, plaintext)
 }
 
-/// One-shot convenience helper that authenticates and decrypts a complete `RCSTR` v1 stream.
-pub fn decrypt_stream(
-    stream_bytes: &[u8],
-    expected_ctx: &EnvelopeContext,
-    credential: &RecipientCredential<'_>,
+fn decrypt_all_chunks(
+    decryptor: &mut RcstrDecryptor,
+    body: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let (mut decryptor, header_len) = RcstrDecryptor::new(stream_bytes, expected_ctx, credential)?;
-    let body = &stream_bytes[header_len..];
     if body.len() < AEAD_TAG_LEN {
         return Err(CryptoError::TruncatedInput);
     }
@@ -481,6 +549,29 @@ pub fn decrypt_stream(
     }
 
     Ok(plaintext)
+}
+
+/// One-shot convenience helper that authenticates and decrypts a complete `RCSTR` v1 stream.
+pub fn decrypt_stream(
+    stream_bytes: &[u8],
+    expected_ctx: &EnvelopeContext,
+    credential: &RecipientCredential<'_>,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let (mut decryptor, header_len) = RcstrDecryptor::new(stream_bytes, expected_ctx, credential)?;
+    decrypt_all_chunks(&mut decryptor, &stream_bytes[header_len..])
+}
+
+/// One-shot convenience helper that authenticates and decrypts a complete `RCSTR` v1 stream
+/// using a pre-unwrapped 32-byte `file_dek` (buyer staff-approved delivery grant flow).
+pub fn decrypt_stream_with_file_dek(
+    stream_bytes: &[u8],
+    tenant_id: [u8; 16],
+    file_id: [u8; 16],
+    file_dek: &SymmetricKey,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let (mut decryptor, header_len) =
+        RcstrDecryptor::new_with_file_dek(stream_bytes, tenant_id, file_id, file_dek)?;
+    decrypt_all_chunks(&mut decryptor, &stream_bytes[header_len..])
 }
 
 #[cfg(test)]
@@ -512,5 +603,181 @@ mod tests {
             build_chunk_nonce(&prefix, u64::MAX, true),
             Err(CryptoError::ChunkIndexOverflow)
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn multi_recipient_rcstr_emits_v2_and_rejects_v1_downgrade() {
+        use crate::rcenc::{
+            RCENC_FORMAT_VERSION_V1, RCENC_FORMAT_VERSION_V2, encrypt_with_entropy_version,
+        };
+        use crate::{EnvelopeKind, PrivacyTier, RecipientType};
+
+        let ctx = EnvelopeContext {
+            envelope_kind: EnvelopeKind::PrivateProduct,
+            tenant_id: [0x11; 16],
+            resource_id: [0x22; 16],
+            privacy_tier: PrivacyTier::Strict,
+            schema_version: 1,
+        };
+        let kek_a = SymmetricKey::from_bytes([0xAA; 32]);
+        let kek_b = SymmetricKey::from_bytes([0xBB; 32]);
+        let recipients = [
+            RecipientSpec::SymmetricKek {
+                recipient_type: RecipientType::RecoveryBip39,
+                key_id: [0x01; 16],
+                key_version: 1,
+                kem_data: &[],
+                kek: &kek_a,
+            },
+            RecipientSpec::SymmetricKek {
+                recipient_type: RecipientType::RecoveryBip39,
+                key_id: [0x02; 16],
+                key_version: 1,
+                kem_data: &[],
+                kek: &kek_b,
+            },
+        ];
+        let cred_a = RecipientCredential::SymmetricKek {
+            recipient_type: RecipientType::RecoveryBip39,
+            key_id: [0x01; 16],
+            key_version: 1,
+            kek: &kek_a,
+        };
+        let cred_b = RecipientCredential::SymmetricKek {
+            recipient_type: RecipientType::RecoveryBip39,
+            key_id: [0x02; 16],
+            key_version: 1,
+            kek: &kek_b,
+        };
+
+        // Multi-recipient RCSTR must emit key-committing embedded RCENC v2 (+32B dek_commit).
+        let wire_res = encrypt_stream(b"multi-recipient stream payload", &ctx, 4096, &recipients);
+        assert!(wire_res.is_ok());
+        if let Ok(wire) = wire_res {
+            let parsed_res = parse_envelope_prefix(&wire[RCSTR_FIXED_HEADER_LEN..]);
+            assert!(parsed_res.is_ok());
+            if let Ok((parsed, _)) = parsed_res {
+                assert_eq!(parsed.header.format_version, RCENC_FORMAT_VERSION_V2);
+                assert!(parsed.dek_commit.is_some());
+            }
+            assert_eq!(
+                decrypt_stream(&wire, &ctx, &cred_a)
+                    .ok()
+                    .as_deref()
+                    .map(Vec::as_slice),
+                Some(b"multi-recipient stream payload".as_slice())
+            );
+            assert_eq!(
+                decrypt_stream(&wire, &ctx, &cred_b)
+                    .ok()
+                    .as_deref()
+                    .map(Vec::as_slice),
+                Some(b"multi-recipient stream payload".as_slice())
+            );
+
+            // Tampering 1 bit of the embedded RCENC v2 dek_commit must fail decryption.
+            let mut tampered = wire.clone();
+            if let Ok((parsed, consumed)) = parse_envelope_prefix(&wire[RCSTR_FIXED_HEADER_LEN..]) {
+                let commit_offset = RCSTR_FIXED_HEADER_LEN + consumed
+                    - parsed.ciphertext.len()
+                    - 4
+                    - crate::rcenc::DEK_COMMIT_LEN;
+                tampered[commit_offset] ^= 0x01;
+                assert_eq!(
+                    decrypt_stream(&tampered, &ctx, &cred_a).err(),
+                    Some(CryptoError::DecryptionFailed)
+                );
+            }
+        }
+
+        // Crafted multi-recipient RCSTR with downgraded embedded RCENC v1 must be rejected.
+        let fixed_header = build_fixed_header(4096, &[0x33; FILE_NONCE_PREFIX_LEN]);
+        let mut key_payload = [0_u8; RCSTR_KEY_PAYLOAD_LEN];
+        key_payload[0..32].copy_from_slice(&[0x44; 32]);
+        key_payload[32..RCSTR_KEY_PAYLOAD_LEN].copy_from_slice(&fixed_header);
+        let downgraded_rcenc = encrypt_with_entropy_version(
+            &mut OsEntropy,
+            RCENC_FORMAT_VERSION_V1,
+            &key_payload,
+            &ctx,
+            EnvelopeFlags::rcstr_header(),
+            &recipients,
+        );
+        assert!(downgraded_rcenc.is_ok());
+        if let Ok(rcenc_hdr) = downgraded_rcenc {
+            let mut downgraded_stream =
+                Vec::with_capacity(RCSTR_FIXED_HEADER_LEN + rcenc_hdr.len() + AEAD_TAG_LEN);
+            downgraded_stream.extend_from_slice(&fixed_header);
+            downgraded_stream.extend_from_slice(&rcenc_hdr);
+            downgraded_stream.extend_from_slice(&[0_u8; AEAD_TAG_LEN]);
+            assert_eq!(
+                RcstrDecryptor::new(&downgraded_stream, &ctx, &cred_a).err(),
+                Some(CryptoError::UnsupportedFormatVersion(
+                    RCENC_FORMAT_VERSION_V1
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn decrypt_stream_with_file_dek_roundtrips_and_enforces_binding() {
+        use crate::{EnvelopeKind, PrivacyTier, RecipientType};
+        use alloc::vec;
+
+        let ctx = EnvelopeContext {
+            envelope_kind: EnvelopeKind::PortalMessage,
+            tenant_id: [0x19; 16],
+            resource_id: [0x28; 16],
+            privacy_tier: PrivacyTier::Strict,
+            schema_version: 1,
+        };
+        let kek = SymmetricKey::from_bytes([0xCC; 32]);
+        let recipients = [RecipientSpec::SymmetricKek {
+            recipient_type: RecipientType::RecoveryBip39,
+            key_id: [0x09; 16],
+            key_version: 1,
+            kem_data: &[],
+            kek: &kek,
+        }];
+        let cred = RecipientCredential::SymmetricKek {
+            recipient_type: RecipientType::RecoveryBip39,
+            key_id: [0x09; 16],
+            key_version: 1,
+            kek: &kek,
+        };
+        let payload = vec![0x42_u8; 9_000];
+        let wire_res = encrypt_stream(&payload, &ctx, 4096, &recipients);
+        assert!(wire_res.is_ok());
+        if let Ok(wire) = wire_res {
+            let Ok((dec, _)) = RcstrDecryptor::new(&wire, &ctx, &cred) else {
+                return;
+            };
+            let extracted_dek = SymmetricKey::from_bytes(*dec.file_dek.as_bytes());
+            let pt =
+                decrypt_stream_with_file_dek(&wire, ctx.tenant_id, ctx.resource_id, &extracted_dek);
+            assert_eq!(
+                pt.ok().as_deref().map(Vec::as_slice),
+                Some(payload.as_slice())
+            );
+
+            // Wrong tenant_id or file_id fails AEAD chunk AAD authentication.
+            assert_eq!(
+                decrypt_stream_with_file_dek(&wire, [0x99; 16], ctx.resource_id, &extracted_dek)
+                    .err(),
+                Some(CryptoError::DecryptionFailed)
+            );
+            assert_eq!(
+                decrypt_stream_with_file_dek(&wire, ctx.tenant_id, [0x99; 16], &extracted_dek)
+                    .err(),
+                Some(CryptoError::DecryptionFailed)
+            );
+            // Wrong file_dek fails AEAD authentication on chunk 0.
+            let bad_dek = SymmetricKey::from_bytes([0xEE; 32]);
+            assert_eq!(
+                decrypt_stream_with_file_dek(&wire, ctx.tenant_id, ctx.resource_id, &bad_dek).err(),
+                Some(CryptoError::DecryptionFailed)
+            );
+        }
     }
 }

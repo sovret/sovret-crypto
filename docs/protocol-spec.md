@@ -12,7 +12,7 @@ Fixed big-endian binary framing eliminates JSON canonicalization bugs across nat
 +-------------------------------------------------------------------+
 | HEADER (10 bytes fixed)                                           |
 |   magic           [5B] : "RCENC" (0x52 0x43 0x45 0x4E 0x43)       |
-|   format_version  [1B] : 0x01 = single-recipient / RCSTR / legacy |
+|   format_version  [1B] : 0x01 = single-recipient / legacy         |
 |                          0x02 = key-committing multi-recipient    |
 |   cipher_suite    [1B] : 0x01 = X-Wing(ML-KEM-768+X25519)         |
 |                                 + XChaCha20-Poly1305              |
@@ -59,7 +59,7 @@ Fixed big-endian binary framing eliminates JSON canonicalization bugs across nat
 ### Key Derivation, Key Commitment (`RCENC` v2) & Canonical AAD
 - `wrap_key = HKDF-SHA256(ikm = shared_secret_32B, salt = key_id || key_version, info = "sovret-v1-dek-wrap")`
 - `slot_aad = header[0..10] || recipient_type || key_id || key_version`
-- **Multi-Recipient Key Commitment (`RCENC` v2, `format_version = 0x02`):** Standalone multi-recipient envelopes (`recipient_count > 1`, `flags.rcstr_header == false`) emit `format_version = 0x02` by default (while single-recipient envelopes, `RCSKW`/`RCARC`/`RCREC`, and `RCSTR` headers remain `0x01`, and decoders preserve read-only backward compatibility for `0x01`):
+- **Multi-Recipient Key Commitment (`RCENC` v2, `format_version = 0x02`):** ALL multi-recipient envelopes (`recipient_count > 1`, including both standalone `RCENC` and embedded `RCSTR` headers) emit `format_version = 0x02` by default, while single-recipient envelopes (`RCSKW`/`RCARC`/`RCREC` and single-recipient `RCENC`/`RCSTR`) remain `0x01`. Default decryptors (`rcenc::decrypt`, `RcstrDecryptor::new`, private-product decryptors) **reject** multi-recipient `format_version = 0x01` with `UnsupportedFormatVersion(0x01)` to block sender-initiated Invisible Salamanders downgrade attacks (historical/KAT verification uses the explicit opt-in `rcenc::decrypt_allow_legacy_v1_multi_recipient`):
   - `payload_key = HKDF-SHA256(ikm = DEK[32B], salt = payload_nonce[24B], info = "sovret-v2-payload-key")`
   - `dek_commit  = HKDF-SHA256(ikm = DEK[32B], salt = payload_nonce[24B], info = "sovret-v2-dek-commit")`
   - Decryption of `0x02` recomputes `(payload_key, expected_commit)` from `(unwrapped_DEK, payload_nonce)` and verifies `expected_commit.ct_eq(&wire_dek_commit)` in constant time BEFORE decrypting with `payload_key` and `canonical_aad_v2 = canonical_aad || dek_commit` (`113 B`), defeating Invisible Salamanders cross-recipient plaintext equivocation.
@@ -82,9 +82,9 @@ Fixed big-endian binary framing eliminates JSON canonicalization bugs across nat
 
 ## 2. Chunked Streaming E2EE for Large Private Files (`RCSTR` v1)
 
-- Header (`26B` fixed prefix + embedded self-delimiting `RCENC` v1 envelope):
+- Header (`26B` fixed prefix + embedded self-delimiting `RCENC` envelope: `format_version = 0x01` for single-recipient, key-committing `format_version = 0x02` for multi-recipient):
   - Fixed prefix (`26B`): `"RCSTR"` (`5B`) + `version=0x01` (`1B`) + `chunk_size` (`4B u32 BE`, default `65536`, valid range `4096..=4194304`) + `file_nonce_prefix` (`16B` CSPRNG).
-  - Embedded `RCENC` v1 payload (`58B`, `flags = 0x02` `rcstr_header` domain-separated from standalone `RCENC`, ciphertext length strictly `74B` verified before decapsulation): `FileDEK[32B] || rcstr_fixed_header[26B]`. On decrypt, the authenticated 26-byte copy is verified in constant time (`subtle::ConstantTimeEq`) against the wire prefix so `magic`, `version`, `chunk_size`, and `file_nonce_prefix` are fully authenticated before any chunk is decrypted.
+  - Embedded `RCENC` payload (`58B`, `flags = 0x02` `rcstr_header` domain-separated from standalone `RCENC`, ciphertext length strictly `74B` verified before decapsulation): `FileDEK[32B] || rcstr_fixed_header[26B]`. Multi-recipient streams use `RCENC` v2 (`dek_commit[32B]`), and `RcstrDecryptor::new` rejects multi-recipient `RCENC` v1 downgrades by default. On decrypt, the authenticated 26-byte copy is verified in constant time (`subtle::ConstantTimeEq`) against the wire prefix so `magic`, `version`, `chunk_size`, and `file_nonce_prefix` are fully authenticated before any chunk is decrypted.
 - Per chunk `i = 0, 1, ...` (`i < 2^56`; non-final chunks MUST be exactly `chunk_size` plaintext bytes; final chunk `0..=chunk_size` bytes, including a single 0-byte final chunk for empty files):
   - Nonce (`24B`): `file_nonce_prefix[16B] || chunk_index[7B BE] || is_final_flag[1B: 0x00 | 0x01]`.
   - Chunk AAD (`57B`): `"sovret-v1-stream" || tenant_id[16B] || file_id[16B] || chunk_index[8B BE] || is_final_flag[1B]`.

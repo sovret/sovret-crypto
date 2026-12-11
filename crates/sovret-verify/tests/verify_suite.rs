@@ -19,10 +19,10 @@ use sovret_verify::{
     SigstorePolicy, SigstoreTrustRoot, SklCheckpointJson, SklDocumentJson, ToolchainVersions,
     VerifyError, audit_csp_header, audit_csp_headers, audit_html_page, audit_html_scripts,
     audit_live_site, audit_page_content_type, audit_page_forbidden_headers,
-    build_docker_rebuild_args, compute_sha256_hex, compute_sri_sha384, extract_origin,
-    hash_manifest_artifact, parse_checkpoint_json, parse_rfc3339_utc_unix, skl_entry_to_json,
-    validate_site_crypto_config, verify_merkle_inclusion_proof, verify_rebuilt_directory,
-    verify_served_artifact, verify_sigstore_bundle, verify_skl_document,
+    audit_stylesheet_response, build_docker_rebuild_args, compute_sha256_hex, compute_sri_sha384,
+    extract_origin, hash_manifest_artifact, parse_checkpoint_json, parse_rfc3339_utc_unix,
+    skl_entry_to_json, validate_site_crypto_config, verify_merkle_inclusion_proof,
+    verify_rebuilt_directory, verify_served_artifact, verify_sigstore_bundle, verify_skl_document,
 };
 use x509_cert::Certificate;
 use x509_cert::certificate::Version;
@@ -2340,7 +2340,7 @@ fn live_http_no_redirects_skl_and_hardened_rebuild_checks() -> Result<(), Box<dy
                 let (ct, extra_hdr, body): (&str, &str, &[u8]) = match path {
                     "/checkout" => (
                         "text/html; charset=utf-8",
-                        "Content-Security-Policy: default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'\r\n",
+                        "Content-Security-Policy: default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\n",
                         &html_clone,
                     ),
                     "/assets/v0.1.0/sovret_crypto_wasm.js" => (
@@ -3459,13 +3459,24 @@ fn workflow_hardening_and_storefront_js_security_suite() -> Result<(), Box<dyn s
     );
 
     // Verify E2EE cryptographic contracts in Rust:
-    // 1. `checkout.js` pure-JS BLAKE3 `buildVipFragmentFromSeed` matches Rust `VipInviteFragment` byte-for-byte.
+    // 1. `checkout.js` passes the exact RCVIP group_key_version + 32-byte VIP seed directly to WASM
+    //    `decrypt_private_product_vip_seed` (zero pure-JS BLAKE3 fallback).
     let e2ee_contracts = &js_res["e2ee_contracts"];
-    let js_vip_frag = e2ee_contracts["rcvip_derived_fragment"]
+    let vip_seed_call = &e2ee_contracts["rcvip_vip_seed_call"];
+    let js_vip_ver = u32::try_from(
+        vip_seed_call["groupKeyVer"]
+            .as_u64()
+            .ok_or("missing e2ee_contracts.rcvip_vip_seed_call.groupKeyVer")?,
+    )?;
+    let js_vip_seed_hex = vip_seed_call["seedHex"]
         .as_str()
-        .ok_or("missing e2ee_contracts.rcvip_derived_fragment")?;
-    assert_eq!(js_vip_frag, expected_vip_fragment.as_str());
-    let parsed_vip = VipInviteFragment::parse_url_fragment(js_vip_frag)?;
+        .ok_or("missing e2ee_contracts.rcvip_vip_seed_call.seedHex")?;
+    assert_eq!(js_vip_ver, vip_key_version);
+    assert_eq!(
+        js_vip_seed_hex,
+        hex::encode(vip_sk.to_seed_bytes().as_ref())
+    );
+    let parsed_vip = VipInviteFragment::parse_url_fragment(expected_vip_fragment.as_str())?;
     assert_eq!(parsed_vip.key_version(), vip_key_version);
 
     // 2. `portal.js` E2EE `.txt` license key AAD tuple decrypts real Rust-sealed `schema_version=2` envelope.
@@ -3926,6 +3937,7 @@ fn wave1_security_remediation_f01_f02_f03_f48_f04() -> Result<(), Box<dyn std::e
     let site_report = sovret_verify::SiteAuditReport {
         page_url: "https://shop.example/checkout".to_owned(),
         scripts_verified: parsed_html.scripts_verified,
+        stylesheets_verified: parsed_html.stylesheets.len(),
         artifacts_verified: manifest.artifacts.len(),
         html_privacy_tier: parsed_html.html_privacy_tier,
         html_tenant_id_hex: parsed_html.html_tenant_id_hex,
@@ -4408,11 +4420,19 @@ fn wave5_security_remediation_f19_f21_f54() -> Result<(), Box<dyn std::error::Er
     }
 
     let mut hdrs_off = HeaderMap::new();
+    hdrs_off.insert(
+        "x-content-type-options".to_owned(),
+        vec!["nosniff".to_owned()],
+    );
     hdrs_off.insert("x-dns-prefetch-control".to_owned(), vec!["off".to_owned()]);
     audit_page_forbidden_headers(&hdrs_off)?;
 
     for bad_xdpc in ["on", "ON", ""] {
         let mut hdrs_bad = HeaderMap::new();
+        hdrs_bad.insert(
+            "x-content-type-options".to_owned(),
+            vec!["nosniff".to_owned()],
+        );
         hdrs_bad.insert(
             "x-dns-prefetch-control".to_owned(),
             vec![bad_xdpc.to_owned()],
@@ -4422,6 +4442,278 @@ fn wave5_security_remediation_f19_f21_f54() -> Result<(), Box<dyn std::error::Er
             "expected X-DNS-Prefetch-Control: '{bad_xdpc}' reject"
         );
     }
+
+    Ok(())
+}
+
+#[test]
+fn site_audit_stylesheet_exfil_nosniff_tenant_id_gate_and_ci_pin_hardening()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. `audit_stylesheet_response` accepts clean CSS and blocks exfiltration/MIME/charset attacks.
+    audit_stylesheet_response(
+        "/assets/v0.1.0/store.css",
+        Some("text/css"),
+        b"body { color: #111; background-image: none; }",
+    )?;
+    audit_stylesheet_response(
+        "/assets/v0.1.0/store.css",
+        Some("text/css; charset=utf-8"),
+        b":root { --sv-bg: #fff; }",
+    )?;
+    for bad_ct in [
+        None,
+        Some("text/plain"),
+        Some("text/html"),
+        Some("text/css; charset=utf-16"),
+        Some("text/css; charset=\"utf-8\""),
+        Some("text/css; charset=utf-8; foo=bar"),
+    ] {
+        assert!(
+            audit_stylesheet_response("/assets/v0.1.0/store.css", bad_ct, b"body{color:red}")
+                .is_err(),
+            "expected stylesheet Content-Type reject: {bad_ct:?}"
+        );
+    }
+    for bad_css in [
+        b"input[value^=\"a\"]{background:url(/leak/a)}".as_slice(),
+        b"input[value^=\"a\"]{background:u/**/rl(/leak/a)}".as_slice(),
+        b"@import \"/leak.css\";".as_slice(),
+        b"@font-face { font-family: x; }".as_slice(),
+        b"@charset \"utf-16\"; body{color:#000}".as_slice(),
+        b"div{background:image-set(\"/a.png\" 1x)}".as_slice(),
+        b"div{background:-webkit-image-set(\"/a.png\" 1x)}".as_slice(),
+        b"div{background:image(\"/a.png\")}".as_slice(),
+        b"div{background:cross-fade(\"/a.png\", \"/b.png\")}".as_slice(),
+        b"div{background:src(\"/a.png\")}".as_slice(),
+        b"div{width:expression(alert(1))}".as_slice(),
+        b"div{background:\\75rl(/leak)}".as_slice(),
+        b"body{color:red}/* unterminated".as_slice(),
+        b"\xFE\xFFbody{color:red}".as_slice(),
+        b"body{color:red}\x00".as_slice(),
+    ] {
+        assert!(
+            audit_stylesheet_response("/assets/v0.1.0/store.css", Some("text/css"), bad_css)
+                .is_err(),
+            "expected stylesheet CSS violation reject: {bad_css:?}"
+        );
+    }
+
+    // 2. Live HTTP `audit_live_site` fetches and audits `<link rel="stylesheet">`.
+    let (manifest, js_bytes, wasm_bytes) = sample_manifest()?;
+    let js_sri = compute_sri_sha384(&js_bytes);
+    let html_with_css = format!(
+        "<!doctype html><html><head>\
+         <link rel=\"stylesheet\" href=\"/assets/v0.1.0/store.css\">\
+         <script type=\"module\" src=\"/assets/v0.1.0/sovret_crypto_wasm.js\" integrity=\"{js_sri}\"></script>\
+         </head><body>ok</body></html>"
+    );
+    let html_report = audit_html_page(&html_with_css, &manifest)?;
+    assert_eq!(
+        html_report.stylesheets,
+        vec!["/assets/v0.1.0/store.css".to_owned()]
+    );
+
+    let run_css_live_test = |css_ct: &'static str,
+                             css_body: &'static [u8],
+                             expected_requests: usize|
+     -> Result<sovret_verify::SiteAuditReport, VerifyError> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| VerifyError::Io(format!("bind failed: {e}")))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| VerifyError::Io(format!("local_addr failed: {e}")))?;
+        let html_c = html_with_css.as_bytes().to_vec();
+        let js_c = js_bytes.clone();
+        let wasm_c = wasm_bytes.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..expected_requests {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0_u8; 2048];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req_str
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, extra_hdr, body): (&str, &str, &[u8]) = match path {
+                        "/checkout" => (
+                            "text/html; charset=utf-8",
+                            "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\n",
+                            &html_c,
+                        ),
+                        "/assets/v0.1.0/store.css" => {
+                            (css_ct, "X-Content-Type-Options: nosniff\r\n", css_body)
+                        }
+                        "/assets/v0.1.0/sovret_crypto_wasm.js" => (
+                            "text/javascript; charset=utf-8",
+                            "Cache-Control: public, max-age=31536000, immutable\r\n",
+                            &js_c,
+                        ),
+                        "/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" => (
+                            "application/wasm",
+                            "Cache-Control: public, max-age=31536000, immutable\r\n",
+                            &wasm_c,
+                        ),
+                        _ => ("text/plain", "", b"not found"),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+        let res = audit_live_site(&format!("http://{addr}/checkout"), &manifest, true, true);
+        let _ = server.join();
+        res
+    };
+
+    let clean_report = run_css_live_test("text/css; charset=utf-8", b"body{color:#111}", 4)?;
+    assert_eq!(clean_report.stylesheets_verified, 1);
+
+    // Exfiltration CSS inside linked stylesheet MUST fail closed.
+    let exfil_err = run_css_live_test(
+        "text/css",
+        b"input[value^=\"a\"]{background:url(/leak/a)}",
+        2,
+    );
+    assert!(matches!(
+        exfil_err,
+        Err(VerifyError::HtmlScriptViolation(_))
+    ));
+
+    // Wrong Content-Type on linked stylesheet MUST fail closed.
+    let bad_mime_err = run_css_live_test("text/plain", b"body{color:#111}", 2);
+    assert!(matches!(
+        bad_mime_err,
+        Err(VerifyError::ServedAssetViolation(_))
+    ));
+
+    // 3. `X-Content-Type-Options: nosniff` is mandatory on audited pages.
+    let empty_hdrs = HeaderMap::new();
+    assert!(matches!(
+        audit_page_forbidden_headers(&empty_hdrs),
+        Err(VerifyError::ServedAssetViolation(_))
+    ));
+
+    // 4. `validate_site_crypto_config` rejects missing `data-tenant-id-hex` when `--tenant-id` is set.
+    let missing_tid_report = sovret_verify::SiteAuditReport {
+        page_url: "https://shop.example/checkout".to_owned(),
+        scripts_verified: Vec::new(),
+        stylesheets_verified: 0,
+        artifacts_verified: 0,
+        html_privacy_tier: Some("strict".to_owned()),
+        html_tenant_id_hex: None,
+        html_store_slug: None,
+        html_skl_checkpoint_json: None,
+    };
+    assert!(matches!(
+        validate_site_crypto_config(
+            "https://shop.example",
+            &missing_tid_report,
+            Some("11111111111111111111111111111111"),
+            Some("strict"),
+        ),
+        Err(VerifyError::HtmlScriptViolation(_))
+    ));
+
+    // 5. Private E2EE gate detection recognizes `data-sovret-private-unlock` and `data-envelope-hex`.
+    let live_js = hash_manifest_artifact(
+        "/assets/v0.1.0/storefront-live.js".to_owned(),
+        "text/javascript".to_owned(),
+        b"console.log('ok');",
+    );
+    let wasm_js = hash_manifest_artifact(
+        "/assets/v0.1.0/sovret_crypto_wasm.js".to_owned(),
+        "text/javascript".to_owned(),
+        &js_bytes,
+    );
+    let wasm_bin = hash_manifest_artifact(
+        "/assets/v0.1.0/sovret_crypto_wasm_bg.wasm".to_owned(),
+        "application/wasm".to_owned(),
+        &wasm_bytes,
+    );
+    let wasm_js_sri = wasm_js.sri_sha384.clone();
+    let wasm_bin_sri = wasm_bin.sri_sha384.clone();
+    let gate_manifest = ReleaseManifestV1::build_from_artifacts(
+        manifest.release_version,
+        manifest.git_commit,
+        manifest.source_date_epoch,
+        manifest.builder_image_digest,
+        manifest.toolchain,
+        vec![live_js.clone(), wasm_js, wasm_bin],
+    )?;
+    for gate_markup in [
+        r#"<div data-sovret-private-unlock="1"></div>"#,
+        r#"<div data-envelope-hex="deadbeef"></div>"#,
+    ] {
+        // Missing `data-wasm-js`/`data-wasm-bin` + SRI on `<html>` must fail when a private gate is present!
+        let missing_wasm_attrs_html = format!(
+            "<!doctype html><html><head>\
+             <script src=\"{}\" integrity=\"{}\"></script>\
+             </head><body>{gate_markup}</body></html>",
+            live_js.path, live_js.sri_sha384
+        );
+        assert!(
+            audit_html_page(&missing_wasm_attrs_html, &gate_manifest).is_err(),
+            "expected private E2EE gate '{gate_markup}' to require WASM dataset attributes"
+        );
+
+        // Even with valid WASM attrs, a browsing workflow form MUST be rejected on private E2EE gate pages.
+        let gate_with_workflow_form_html = format!(
+            "<!doctype html><html data-privacy-tier=\"enhanced\" \
+             data-wasm-js-path=\"/assets/v0.1.0/sovret_crypto_wasm.js\" \
+             data-wasm-bin-path=\"/assets/v0.1.0/sovret_crypto_wasm_bg.wasm\" \
+             data-wasm-js-integrity=\"{wasm_js_sri}\" \
+             data-wasm-bin-integrity=\"{wasm_bin_sri}\"><head>\
+             <script src=\"{}\" integrity=\"{}\"></script>\
+             </head><body>{gate_markup}\
+             <form data-sovret-workflow-form=\"wf1\" id=\"f1\" method=\"post\" action=\"/api/v1/store/workflows/wf1/submit\"></form>\
+             </body></html>",
+            live_js.path, live_js.sri_sha384
+        );
+        assert!(
+            audit_html_page(&gate_with_workflow_form_html, &gate_manifest).is_err(),
+            "expected private E2EE gate '{gate_markup}' to reject workflow form"
+        );
+    }
+
+    // 6. `.github/workflows/ci.yml` pins all actions to full 40-char SHAs and verifies gitleaks SHA-256.
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or("failed to resolve repo root")?
+        .to_path_buf();
+    let ci_yml = std::fs::read_to_string(repo_root.join(".github/workflows/ci.yml"))?;
+    let mut uses_count = 0_usize;
+    for line in ci_yml.lines() {
+        let trimmed = line.trim();
+        let action_ref = trimmed
+            .strip_prefix("- uses:")
+            .or_else(|| trimmed.strip_prefix("uses:"))
+            .map(str::trim);
+        if let Some(raw_ref) = action_ref {
+            uses_count += 1;
+            let ref_no_comment = raw_ref.split('#').next().unwrap_or(raw_ref).trim();
+            let sha = ref_no_comment.split_once('@').map_or("", |(_, s)| s);
+            assert!(
+                sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "ci.yml action '{raw_ref}' must be pinned to a 40-char commit SHA"
+            );
+        }
+    }
+    assert!(uses_count >= 3, "expected >= 3 pinned actions in ci.yml");
+    assert!(
+        ci_yml.contains("GITLEAKS_SHA256=") && ci_yml.contains("sha256sum -c -"),
+        "ci.yml must verify gitleaks tarball SHA-256"
+    );
+    assert!(
+        !ci_yml.contains("| sudo tar"),
+        "ci.yml must not pipe unverified curl directly into sudo tar"
+    );
 
     Ok(())
 }

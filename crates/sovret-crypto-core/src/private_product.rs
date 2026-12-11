@@ -458,6 +458,13 @@ pub fn decrypt_private_product_password_with_budget(
     if parsed.header.flags.is_rcstr_header() {
         return Err(CryptoError::UnsupportedFlags(parsed.header.flags.to_byte()));
     }
+    if parsed.header.format_version == crate::rcenc::RCENC_FORMAT_VERSION_V1
+        && parsed.slots.len() > 1
+    {
+        return Err(CryptoError::UnsupportedFormatVersion(
+            crate::rcenc::RCENC_FORMAT_VERSION_V1,
+        ));
+    }
     if parsed.header.envelope_kind != EnvelopeKind::PrivateProduct {
         return Err(CryptoError::InvalidEnvelopeKind(
             parsed.header.envelope_kind.as_u8(),
@@ -531,6 +538,13 @@ pub fn decrypt_private_product_password_version_with_budget(
     let parsed = parse_envelope(envelope_bytes)?;
     if parsed.header.flags.is_rcstr_header() {
         return Err(CryptoError::UnsupportedFlags(parsed.header.flags.to_byte()));
+    }
+    if parsed.header.format_version == crate::rcenc::RCENC_FORMAT_VERSION_V1
+        && parsed.slots.len() > 1
+    {
+        return Err(CryptoError::UnsupportedFormatVersion(
+            crate::rcenc::RCENC_FORMAT_VERSION_V1,
+        ));
     }
     if parsed.header.envelope_kind != EnvelopeKind::PrivateProduct {
         return Err(CryptoError::InvalidEnvelopeKind(

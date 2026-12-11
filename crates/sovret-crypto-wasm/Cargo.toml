@@ -18,10 +18,14 @@ admin-tools = []
 workspace = true
 
 [dependencies]
+blake3.workspace = true
+getrandom.workspace = true
 hex.workspace = true
+opaque-ke.workspace = true
 sovret-crypto-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle.workspace = true
 wasm-bindgen.workspace = true
 zeroize.workspace = true

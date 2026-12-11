@@ -483,12 +483,13 @@ fn cmd_site(args: &SiteArgs) -> Result<(), VerifyError> {
     }
 
     println!(
-        "OK: JS-Proof site audit PASSED for {} (manifest v{}, Rekor log_index={}, ts={}, scripts={}, assets={})",
+        "OK: JS-Proof site audit PASSED for {} (manifest v{}, Rekor log_index={}, ts={}, scripts={}, stylesheets={}, assets={})",
         sanitize_terminal_str(&site_report.page_url),
         sanitize_terminal_str(&manifest.release_version),
         att.log_index,
         att.verified_timestamp,
         site_report.scripts_verified.len(),
+        site_report.stylesheets_verified,
         site_report.artifacts_verified
     );
     Ok(())

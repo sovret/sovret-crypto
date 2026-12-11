@@ -44,13 +44,14 @@ pub use rcenc::{
     EnvelopeHeader, MAX_RCENC_PAYLOAD_CIPHERTEXT_LEN, MAX_RECIPIENTS, ParsedEnvelope,
     ParsedRecipientSlot, RCENC_FORMAT_VERSION_V1, RCENC_FORMAT_VERSION_V2, RCENC_HEADER_LEN,
     RCENC_MAGIC, RecipientCredential, RecipientSpec, WRAPPED_DEK_LEN, XCHACHA_NONCE_LEN,
-    build_canonical_aad, build_canonical_aad_v2, decrypt, encrypt, encrypt_v1_with_rng,
-    encrypt_with_rng, is_reserved_key_wrap_domain, parse_envelope, parse_envelope_prefix,
+    build_canonical_aad, build_canonical_aad_v2, decrypt, decrypt_allow_legacy_v1_multi_recipient,
+    encrypt, encrypt_v1_with_rng, encrypt_with_rng, is_reserved_key_wrap_domain, parse_envelope,
+    parse_envelope_prefix,
 };
 pub use rcstr::{
     DEFAULT_CHUNK_SIZE, FILE_NONCE_PREFIX_LEN, MAX_CHUNK_INDEX, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE,
     RCSTR_FIXED_HEADER_LEN, RCSTR_FORMAT_VERSION_V1, RCSTR_MAGIC, RcstrDecryptor, RcstrEncryptor,
-    decrypt_stream, encrypt_stream, encrypt_stream_with_rng,
+    decrypt_stream, decrypt_stream_with_file_dek, encrypt_stream, encrypt_stream_with_rng,
 };
 pub use recovery::{
     BIP39_MAX_INPUT_LEN, BIP39_WORD_COUNT, OrgKeyBackupEntry, RECOVERY_BACKUP_ENTRY_LEN,

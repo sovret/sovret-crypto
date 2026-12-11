@@ -35,8 +35,17 @@ fn unwrap_zeroizing_vec(mut z: zeroize::Zeroizing<Vec<u8>>) -> Vec<u8> {
 pub use api::MAX_RCSTR_WASM_BYTES;
 
 pub mod api {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::convert::Infallible;
+    use std::sync::Mutex;
 
+    use opaque_ke::argon2::{Algorithm, Argon2, Params, Version};
+    use opaque_ke::rand::rand_core::{TryCryptoRng, TryRng};
+    use opaque_ke::{
+        CipherSuite, ClientLogin, ClientLoginFinishParameters, ClientRegistration,
+        ClientRegistrationFinishParameters, CredentialResponse, Identifiers, RegistrationResponse,
+        TripleDh,
+    };
     use serde::de::DeserializeSeed;
     use serde::{Deserialize, Serialize};
     use sovret_crypto_core::{
@@ -45,9 +54,10 @@ pub mod api {
         MAX_SKL_ENTRIES, MIN_CHUNK_SIZE, PrivacyTier, RCENC_FORMAT_VERSION_V1,
         RCSTR_FORMAT_VERSION_V1, RcstrDecryptor, RecipientCredential, RecipientSpec, RecipientType,
         SHAMIR_SHARE_VERSION_V1, SKL_ENTRY_VERSION_V1, STAFF_GRANT_VERSION_V1, SklCheckpoint,
-        SklEntryV1, StrictAccountId, VIP_KEY_WRAP_MAGIC, VIP_KEY_WRAP_PAYLOAD_LEN,
+        SklEntryV1, StrictAccountId, SymmetricKey, VIP_KEY_WRAP_MAGIC, VIP_KEY_WRAP_PAYLOAD_LEN,
         VIP_KEY_WRAP_VERSION_V1, VaultRole, VipInviteFragment, XWING_PUBLIC_KEY_LEN,
-        XWingPublicKey, decrypt_private_product_password_with_budget,
+        XWING_SECRET_SEED_LEN, XWingPublicKey, XWingSecretKey,
+        decrypt_private_product_password_with_budget, decrypt_private_product_vip,
         decrypt_private_product_vip_fragment, encrypt, is_reserved_key_wrap_domain,
         unwrap_vip_group_key_versioned, verify_skl_chain,
     };
@@ -57,15 +67,13 @@ pub mod api {
         DEFAULT_CHUNK_SIZE, ED25519_SECRET_SEED_LEN, Ed25519SigningKey, MAX_SHAMIR_SHARES,
         OrgKeyBackupEntry, ParsedRecipientSlot, RCSTR_FIXED_HEADER_LEN, RCSTR_MAGIC,
         RECOVERY_BACKUP_MAX_KEYS, RecoveryMasterSecret, STAFF_GRANT_WIRE_LEN, ShamirShare,
-        StaffGrantV1, XWING_SECRET_SEED_LEN, XWingSecretKey, combine_recovery_shares,
-        encrypt_private_product_password, encrypt_private_product_vip, encrypt_stream,
-        parse_envelope, parse_envelope_prefix, split_recovery_secret, unwrap_recovery_backup,
-        unwrap_staff_org_key, wrap_recovery_backup, wrap_staff_org_key, wrap_vip_group_key,
+        StaffGrantV1, combine_recovery_shares, encrypt_private_product_password,
+        encrypt_private_product_vip, encrypt_stream, parse_envelope, parse_envelope_prefix,
+        split_recovery_secret, unwrap_recovery_backup, unwrap_staff_org_key, wrap_recovery_backup,
+        wrap_staff_org_key, wrap_vip_group_key,
     };
     use subtle::ConstantTimeEq;
-    use zeroize::Zeroizing;
-    #[cfg(feature = "admin-tools")]
-    use zeroize::{Zeroize, ZeroizeOnDrop};
+    use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
     /// Upper bound on small JSON control payloads (recipients, checkpoints, Shamir share arrays).
     const MAX_CONTROL_JSON_LEN: usize = 64 * 1024;
@@ -527,7 +535,6 @@ pub mod api {
         Ok(out)
     }
 
-    #[cfg(feature = "admin-tools")]
     fn is_all_zero_secret(bytes: &[u8]) -> bool {
         bytes.iter().fold(0_u8, |acc, &b| acc | b) == 0
     }
@@ -900,17 +907,10 @@ pub mod api {
         + (MAX_WASM_RCSTR_PLAINTEXT_LEN / (MIN_CHUNK_SIZE as usize) + 1) * AEAD_TAG_LEN
         + 16_384;
 
-    fn decrypt_rcstr_with_credential(
-        stream_bytes: &[u8],
-        ctx: &EnvelopeContext,
-        cred: &RecipientCredential<'_>,
+    fn decrypt_rcstr_body(
+        dec: &mut RcstrDecryptor,
+        body: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, String> {
-        if stream_bytes.len() > MAX_RCSTR_WASM_BYTES {
-            return Err(String::from("RCSTR stream exceeds 32 MiB browser cap"));
-        }
-        let (mut dec, hdr_len) =
-            RcstrDecryptor::new(stream_bytes, ctx, cred).map_err(|e| e.to_string())?;
-        let body = &stream_bytes[hdr_len..];
         if body.is_empty() {
             return Err(String::from("RCSTR stream missing chunks"));
         }
@@ -953,6 +953,45 @@ pub mod api {
             ));
         }
         Ok(out)
+    }
+
+    fn decrypt_rcstr_with_credential(
+        stream_bytes: &[u8],
+        ctx: &EnvelopeContext,
+        cred: &RecipientCredential<'_>,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        if stream_bytes.len() > MAX_RCSTR_WASM_BYTES {
+            return Err(String::from("RCSTR stream exceeds 32 MiB browser cap"));
+        }
+        let (mut dec, hdr_len) =
+            RcstrDecryptor::new(stream_bytes, ctx, cred).map_err(|e| e.to_string())?;
+        decrypt_rcstr_body(&mut dec, &stream_bytes[hdr_len..])
+    }
+
+    /// Decrypts an `RCSTR` v1 encrypted digital file stream strictly inside WASM using a
+    /// pre-unwrapped 32-byte `file_dek` from a staff-approved buyer delivery grant (`portal.js`).
+    pub fn decrypt_rcstr_with_file_dek(
+        stream_bytes: &[u8],
+        file_dek: &[u8],
+        tenant_id_hex: &str,
+        file_id_hex: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        if stream_bytes.len() > MAX_RCSTR_WASM_BYTES {
+            return Err(String::from("RCSTR stream exceeds 32 MiB browser cap"));
+        }
+        if file_dek.len() != 32 {
+            return Err(String::from("file_dek must be exactly 32 bytes"));
+        }
+        if is_all_zero_secret(file_dek) {
+            return Err(String::from("file_dek must not be all-zero"));
+        }
+        let tenant_id = decode_hex_exact::<16>(tenant_id_hex, "tenant_id")?;
+        let file_id = decode_hex_exact::<16>(file_id_hex, "file_id")?;
+        let dek = SymmetricKey::try_from_slice(file_dek).map_err(|e| e.to_string())?;
+        let (mut dec, hdr_len) =
+            RcstrDecryptor::new_with_file_dek(stream_bytes, tenant_id, file_id, &dek)
+                .map_err(|e| e.to_string())?;
+        decrypt_rcstr_body(&mut dec, &stream_bytes[hdr_len..])
     }
 
     /// Decrypts an `RCSTR` v1 E2EE digital download or encrypted media file strictly inside WASM
@@ -1124,6 +1163,48 @@ pub mod api {
         Ok(decrypted.plaintext)
     }
 
+    /// Decrypts a VIP Group Private Product `RCENC` envelope directly from an unwrapped 32-byte
+    /// VIP group X-Wing seed (`RCVIP` flow in `checkout.js`), removing any need for pure-JS
+    /// BLAKE3 checksum reconstruction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decrypt_private_product_vip_seed_bytes(
+        envelope: &[u8],
+        tenant_id_hex: &str,
+        product_id_hex: &str,
+        privacy_tier: u8,
+        schema_version: u16,
+        vip_group_id_hex: &str,
+        group_key_version: u32,
+        vip_seed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        if group_key_version == 0 {
+            return Err(String::from("invalid group_key_version: must be >= 1"));
+        }
+        if vip_seed.len() != XWING_SECRET_SEED_LEN {
+            return Err(String::from("vip_seed must be exactly 32 bytes"));
+        }
+        if is_all_zero_secret(vip_seed) {
+            return Err(String::from("vip_seed must not be all-zero"));
+        }
+        let tenant_id = decode_hex_exact::<16>(tenant_id_hex, "tenant_id")?;
+        let product_id = decode_hex_exact::<16>(product_id_hex, "product_id")?;
+        let vip_group_id = decode_hex_exact::<16>(vip_group_id_hex, "vip_group_id")?;
+        let tier = PrivacyTier::from_u8(privacy_tier).map_err(|e| e.to_string())?;
+        let ctx = EnvelopeContext {
+            envelope_kind: EnvelopeKind::PrivateProduct,
+            tenant_id,
+            resource_id: product_id,
+            privacy_tier: tier,
+            schema_version,
+        };
+        let (vip_sk, _vip_pk) =
+            XWingSecretKey::from_seed_slice(vip_seed).map_err(|e| e.to_string())?;
+        let decrypted =
+            decrypt_private_product_vip(envelope, &ctx, vip_group_id, group_key_version, &vip_sk)
+                .map_err(|e| e.to_string())?;
+        Ok(decrypted.plaintext)
+    }
+
     /// Parses a `#k=...` VIP URL fragment and returns only its public metadata (never the seed).
     pub fn inspect_vip_fragment_json(url_fragment: &str) -> Result<String, String> {
         let fragment =
@@ -1135,6 +1216,392 @@ pub mod api {
             xwing_public_key_hex: hex::encode(pk.to_bytes()),
         };
         serde_json::to_string(&info).map_err(|_| String::from("failed to encode fragment info"))
+    }
+
+    // ------------------------------------------------------------------------
+    // Storefront Buyer OPAQUE Client (`Ristretto255` + `TripleDh` + `Argon2id`)
+    // ------------------------------------------------------------------------
+
+    const OPAQUE_DRBG_DOMAIN: &[u8] = b"sovret-v1-opaque-wasm-drbg";
+    const OPAQUE_SERVER_IDENTITY: &[u8] = b"sovret-auth";
+    const CUSTOMER_OPAQUE_CONTEXT: &[u8] = b"sovret-customer-opaque-v1";
+    const OPAQUE_SLOT_REGISTER: u8 = 1;
+    const OPAQUE_SLOT_LOGIN: u8 = 2;
+    const MAX_OPAQUE_ACTIVE_SLOTS: usize = 16;
+    const MAX_OPAQUE_PASSWORD_BYTES: usize = 1024;
+    const MAX_OPAQUE_WIRE_HEX_LEN: usize = 8192;
+
+    #[derive(Zeroize, ZeroizeOnDrop)]
+    struct OpaqueClientStateSlot {
+        kind: u8,
+        state_bytes: Vec<u8>,
+    }
+
+    struct OpaqueSlotStore {
+        next_handle: u32,
+        slots: BTreeMap<u32, OpaqueClientStateSlot>,
+    }
+
+    impl OpaqueSlotStore {
+        const fn new() -> Self {
+            Self {
+                next_handle: 1,
+                slots: BTreeMap::new(),
+            }
+        }
+
+        fn insert(&mut self, kind: u8, mut state_bytes: Zeroizing<Vec<u8>>) -> u32 {
+            while self.slots.len() >= MAX_OPAQUE_ACTIVE_SLOTS {
+                if let Some(oldest_key) = self.slots.keys().next().copied() {
+                    self.slots.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+            loop {
+                let handle = self.next_handle;
+                self.next_handle = self.next_handle.wrapping_add(1);
+                if self.next_handle == 0 {
+                    self.next_handle = 1;
+                }
+                if let std::collections::btree_map::Entry::Vacant(entry) = self.slots.entry(handle)
+                {
+                    entry.insert(OpaqueClientStateSlot {
+                        kind,
+                        state_bytes: core::mem::take(&mut *state_bytes),
+                    });
+                    return handle;
+                }
+            }
+        }
+
+        fn take(
+            &mut self,
+            handle: u32,
+            expected_kind: u8,
+        ) -> Result<OpaqueClientStateSlot, String> {
+            let slot = self
+                .slots
+                .remove(&handle)
+                .ok_or_else(|| String::from("missing or already consumed OPAQUE state handle"))?;
+            if slot.kind != expected_kind {
+                return Err(String::from("OPAQUE state handle kind mismatch"));
+            }
+            Ok(slot)
+        }
+
+        fn discard(&mut self, handle: u32) {
+            self.slots.remove(&handle);
+        }
+    }
+
+    static OPAQUE_CLIENT_SLOTS: Mutex<OpaqueSlotStore> = Mutex::new(OpaqueSlotStore::new());
+
+    /// OPAQUE cipher suite matching `core-auth::SovretOpaqueSuite`.
+    pub(crate) struct SovretOpaqueSuite;
+
+    impl CipherSuite for SovretOpaqueSuite {
+        type OprfCs = opaque_ke::Ristretto255;
+        type KeyExchange = TripleDh<opaque_ke::Ristretto255, sha2::Sha512>;
+        type Ksf = Argon2<'static>;
+    }
+
+    pub(crate) struct FallibleSeededRng {
+        seed: Zeroizing<[u8; 32]>,
+        counter: u64,
+        buf: Zeroizing<[u8; 32]>,
+        buf_pos: usize,
+    }
+
+    impl FallibleSeededRng {
+        pub(crate) fn from_os() -> Result<Self, String> {
+            let mut seed = Zeroizing::new([0_u8; 32]);
+            getrandom::fill(seed.as_mut()).map_err(|_| String::from("OS CSPRNG unavailable"))?;
+            Ok(Self {
+                seed,
+                counter: 0,
+                buf: Zeroizing::new([0_u8; 32]),
+                buf_pos: 32,
+            })
+        }
+
+        fn refill(&mut self) {
+            let mut hasher = blake3::Hasher::new_keyed(&self.seed);
+            hasher.update(OPAQUE_DRBG_DOMAIN);
+            hasher.update(&self.counter.to_be_bytes());
+            self.counter = self.counter.wrapping_add(1);
+            *self.buf = *hasher.finalize().as_bytes();
+            self.buf_pos = 0;
+        }
+
+        fn fill(&mut self, mut dst: &mut [u8]) {
+            while !dst.is_empty() {
+                if self.buf_pos >= self.buf.len() {
+                    self.refill();
+                }
+                let avail = self.buf.len() - self.buf_pos;
+                let take = avail.min(dst.len());
+                dst[..take].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
+                self.buf_pos += take;
+                dst = &mut dst[take..];
+            }
+        }
+    }
+
+    impl TryRng for FallibleSeededRng {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            let mut bytes = [0_u8; 4];
+            self.fill(&mut bytes);
+            Ok(u32::from_le_bytes(bytes))
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            let mut bytes = [0_u8; 8];
+            self.fill(&mut bytes);
+            Ok(u64::from_le_bytes(bytes))
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            self.fill(dst);
+            Ok(())
+        }
+    }
+
+    impl TryCryptoRng for FallibleSeededRng {}
+
+    fn default_opaque_argon2() -> Result<Argon2<'static>, String> {
+        let params = Params::new(65_536, 3, 1, None)
+            .map_err(|_| String::from("failed to initialize OPAQUE Argon2id params"))?;
+        Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+    }
+
+    fn format_uuid_hyphenated(bytes: &[u8; 16]) -> String {
+        let h = hex::encode(bytes);
+        format!(
+            "{}-{}-{}-{}-{}",
+            &h[0..8],
+            &h[8..12],
+            &h[12..16],
+            &h[16..20],
+            &h[20..32]
+        )
+    }
+
+    fn build_scoped_customer_identity(
+        tenant_id_hex: &str,
+        client_identity: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        if client_identity.is_empty() || client_identity.len() > 384 {
+            return Err(String::from("invalid customer OPAQUE client identity"));
+        }
+        let tid = decode_hex_exact::<16>(tenant_id_hex, "tenant_id")?;
+        let tid_uuid = format_uuid_hyphenated(&tid);
+        let mut out = Vec::with_capacity(tid_uuid.len() + 1 + client_identity.len());
+        out.extend_from_slice(tid_uuid.as_bytes());
+        out.push(b':');
+        out.extend_from_slice(client_identity);
+        Ok(out)
+    }
+
+    fn decode_opaque_hex(raw_hex: &str, label: &str) -> Result<Vec<u8>, String> {
+        let trimmed = raw_hex.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_OPAQUE_WIRE_HEX_LEN {
+            return Err(format!("invalid {label} length"));
+        }
+        hex::decode(trimmed).map_err(|_| format!("invalid {label} hex"))
+    }
+
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
+    struct OpaqueRegisterStartJson {
+        registration_request_hex: String,
+        state_handle: u32,
+    }
+
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
+    struct OpaqueLoginStartJson {
+        credential_request_hex: String,
+        state_handle: u32,
+    }
+
+    /// Discards and zeroizes an unused WASM-internal OPAQUE client state slot.
+    pub fn opaque_discard_state(state_handle: u32) {
+        if let Ok(mut guard) = OPAQUE_CLIENT_SLOTS.lock() {
+            guard.discard(state_handle);
+        }
+    }
+
+    /// Starts storefront buyer OPAQUE registration (`portal.js`), retaining the sensitive
+    /// client registration state inside WASM linear memory (`ZeroizeOnDrop` slot) rather than
+    /// returning plaintext secrets or blinded scalars to JS strings.
+    pub fn opaque_register_start(password: &[u8]) -> Result<String, String> {
+        if password.is_empty() || password.len() > MAX_OPAQUE_PASSWORD_BYTES {
+            return Err(String::from(
+                "OPAQUE password/secret must be between 1 and 1024 bytes",
+            ));
+        }
+        let mut rng = FallibleSeededRng::from_os()?;
+        let started = ClientRegistration::<SovretOpaqueSuite>::start(&mut rng, password)
+            .map_err(|_| String::from("OPAQUE registration start failed"))?;
+        let state_raw = Zeroizing::new(started.state.serialize().to_vec());
+        let state_handle = {
+            let mut guard = OPAQUE_CLIENT_SLOTS
+                .lock()
+                .map_err(|_| String::from("OPAQUE state store lock poisoned"))?;
+            guard.insert(OPAQUE_SLOT_REGISTER, state_raw)
+        };
+        let resp = OpaqueRegisterStartJson {
+            registration_request_hex: hex::encode(started.message.serialize()),
+            state_handle,
+        };
+        serde_json::to_string(&resp)
+            .map_err(|_| String::from("failed to encode OPAQUE register start json"))
+    }
+
+    pub(crate) fn opaque_register_finish_with_ksf(
+        state_handle: u32,
+        password: &[u8],
+        registration_response_hex: &str,
+        tenant_id_hex: &str,
+        client_identity: &[u8],
+        ksf: &Argon2<'static>,
+    ) -> Result<String, String> {
+        let slot = {
+            let mut guard = OPAQUE_CLIENT_SLOTS
+                .lock()
+                .map_err(|_| String::from("OPAQUE state store lock poisoned"))?;
+            guard.take(state_handle, OPAQUE_SLOT_REGISTER)?
+        };
+        if password.is_empty() || password.len() > MAX_OPAQUE_PASSWORD_BYTES {
+            return Err(String::from(
+                "OPAQUE password/secret must be between 1 and 1024 bytes",
+            ));
+        }
+        let state = ClientRegistration::<SovretOpaqueSuite>::deserialize(&slot.state_bytes)
+            .map_err(|_| String::from("malformed OPAQUE registration client state"))?;
+        let resp_bytes = decode_opaque_hex(registration_response_hex, "registration_response_hex")?;
+        let response = RegistrationResponse::<SovretOpaqueSuite>::deserialize(&resp_bytes)
+            .map_err(|_| String::from("malformed OPAQUE registration response"))?;
+        let scoped_id = build_scoped_customer_identity(tenant_id_hex, client_identity)?;
+        let params = ClientRegistrationFinishParameters::new(
+            Identifiers {
+                client: Some(&scoped_id),
+                server: Some(OPAQUE_SERVER_IDENTITY),
+            },
+            Some(ksf),
+        );
+        let mut rng = FallibleSeededRng::from_os()?;
+        let finished = state
+            .finish(&mut rng, password, response, params)
+            .map_err(|_| String::from("OPAQUE registration finish failed"))?;
+        Ok(hex::encode(finished.message.serialize()))
+    }
+
+    /// Finishes storefront buyer OPAQUE registration (`portal.js`), returning the hex-encoded
+    /// `RegistrationUpload`.
+    pub fn opaque_register_finish(
+        state_handle: u32,
+        password: &[u8],
+        registration_response_hex: &str,
+        tenant_id_hex: &str,
+        client_identity: &[u8],
+    ) -> Result<String, String> {
+        let ksf = default_opaque_argon2()?;
+        opaque_register_finish_with_ksf(
+            state_handle,
+            password,
+            registration_response_hex,
+            tenant_id_hex,
+            client_identity,
+            &ksf,
+        )
+    }
+
+    /// Starts storefront buyer OPAQUE login (`portal.js`), retaining the sensitive client login
+    /// state inside WASM linear memory (`ZeroizeOnDrop` slot) rather than returning secrets to JS.
+    pub fn opaque_login_start(password: &[u8]) -> Result<String, String> {
+        if password.is_empty() || password.len() > MAX_OPAQUE_PASSWORD_BYTES {
+            return Err(String::from(
+                "OPAQUE password/secret must be between 1 and 1024 bytes",
+            ));
+        }
+        let mut rng = FallibleSeededRng::from_os()?;
+        let started = ClientLogin::<SovretOpaqueSuite>::start(&mut rng, password)
+            .map_err(|_| String::from("OPAQUE login start failed"))?;
+        let state_raw = Zeroizing::new(started.state.serialize().to_vec());
+        let state_handle = {
+            let mut guard = OPAQUE_CLIENT_SLOTS
+                .lock()
+                .map_err(|_| String::from("OPAQUE state store lock poisoned"))?;
+            guard.insert(OPAQUE_SLOT_LOGIN, state_raw)
+        };
+        let resp = OpaqueLoginStartJson {
+            credential_request_hex: hex::encode(started.message.serialize()),
+            state_handle,
+        };
+        serde_json::to_string(&resp)
+            .map_err(|_| String::from("failed to encode OPAQUE login start json"))
+    }
+
+    pub(crate) fn opaque_login_finish_with_ksf(
+        state_handle: u32,
+        password: &[u8],
+        credential_response_hex: &str,
+        tenant_id_hex: &str,
+        client_identity: &[u8],
+        ksf: &Argon2<'static>,
+    ) -> Result<String, String> {
+        let slot = {
+            let mut guard = OPAQUE_CLIENT_SLOTS
+                .lock()
+                .map_err(|_| String::from("OPAQUE state store lock poisoned"))?;
+            guard.take(state_handle, OPAQUE_SLOT_LOGIN)?
+        };
+        if password.is_empty() || password.len() > MAX_OPAQUE_PASSWORD_BYTES {
+            return Err(String::from(
+                "OPAQUE password/secret must be between 1 and 1024 bytes",
+            ));
+        }
+        let state = ClientLogin::<SovretOpaqueSuite>::deserialize(&slot.state_bytes)
+            .map_err(|_| String::from("malformed OPAQUE login client state"))?;
+        let resp_bytes = decode_opaque_hex(credential_response_hex, "credential_response_hex")?;
+        let response = CredentialResponse::<SovretOpaqueSuite>::deserialize(&resp_bytes)
+            .map_err(|_| String::from("malformed OPAQUE credential response"))?;
+        let scoped_id = build_scoped_customer_identity(tenant_id_hex, client_identity)?;
+        let params = ClientLoginFinishParameters::new(
+            Some(CUSTOMER_OPAQUE_CONTEXT),
+            Identifiers {
+                client: Some(&scoped_id),
+                server: Some(OPAQUE_SERVER_IDENTITY),
+            },
+            Some(ksf),
+        );
+        let mut rng = FallibleSeededRng::from_os()?;
+        let finished = state
+            .finish(&mut rng, password, response, params)
+            .map_err(|_| String::from("OPAQUE login finish failed"))?;
+        Ok(hex::encode(finished.message.serialize()))
+    }
+
+    /// Finishes storefront buyer OPAQUE login (`portal.js`), returning the hex-encoded
+    /// `CredentialFinalization`.
+    pub fn opaque_login_finish(
+        state_handle: u32,
+        password: &[u8],
+        credential_response_hex: &str,
+        tenant_id_hex: &str,
+        client_identity: &[u8],
+    ) -> Result<String, String> {
+        let ksf = default_opaque_argon2()?;
+        opaque_login_finish_with_ksf(
+            state_handle,
+            password,
+            credential_response_hex,
+            tenant_id_hex,
+            client_identity,
+            &ksf,
+        )
     }
 
     /// Generates a fresh 256-bit BIP-39 24-word English Recovery Kit phrase.
@@ -2168,6 +2635,117 @@ pub fn decrypt_private_product_vip_fragment(
     )
     .map(unwrap_zeroizing_vec)
     .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Decrypts an `RCSTR` v1 encrypted digital file stream inside WASM using a pre-unwrapped
+/// 32-byte `file_dek` from a staff-approved delivery grant.
+/// Callers MUST wipe both `file_dek` and the returned `Uint8Array` via [`wipe_bytes`].
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn decrypt_rcstr_with_file_dek(
+    stream_bytes: &[u8],
+    file_dek: Vec<u8>,
+    tenant_id_hex: &str,
+    file_id_hex: &str,
+) -> Result<Vec<u8>, JsValue> {
+    let file_dek = zeroize::Zeroizing::new(file_dek);
+    api::decrypt_rcstr_with_file_dek(stream_bytes, &file_dek, tenant_id_hex, file_id_hex)
+        .map(unwrap_zeroizing_vec)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Decrypts a VIP Group Private Product `RCENC` envelope using an unwrapped 32-byte VIP group
+/// X-Wing seed (`RCVIP` flow).
+/// Callers MUST wipe both `vip_seed` and the returned plaintext `Uint8Array` via [`wipe_bytes`].
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+pub fn decrypt_private_product_vip_seed(
+    envelope: &[u8],
+    tenant_id_hex: &str,
+    product_id_hex: &str,
+    privacy_tier: u8,
+    schema_version: u16,
+    vip_group_id_hex: &str,
+    group_key_version: u32,
+    vip_seed: Vec<u8>,
+) -> Result<Vec<u8>, JsValue> {
+    let vip_seed = zeroize::Zeroizing::new(vip_seed);
+    api::decrypt_private_product_vip_seed_bytes(
+        envelope,
+        tenant_id_hex,
+        product_id_hex,
+        privacy_tier,
+        schema_version,
+        vip_group_id_hex,
+        group_key_version,
+        &vip_seed,
+    )
+    .map(unwrap_zeroizing_vec)
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Starts storefront buyer OPAQUE registration (`Ristretto255` + `TripleDh` + `Argon2id`).
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn opaque_register_start(password: Vec<u8>) -> Result<String, JsValue> {
+    let password = zeroize::Zeroizing::new(password);
+    api::opaque_register_start(&password).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Finishes storefront buyer OPAQUE registration, returning the hex-encoded `RegistrationUpload`.
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn opaque_register_finish(
+    state_handle: u32,
+    password: Vec<u8>,
+    registration_response_hex: &str,
+    tenant_id_hex: &str,
+    client_identity: &[u8],
+) -> Result<String, JsValue> {
+    let password = zeroize::Zeroizing::new(password);
+    api::opaque_register_finish(
+        state_handle,
+        &password,
+        registration_response_hex,
+        tenant_id_hex,
+        client_identity,
+    )
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Starts storefront buyer OPAQUE login (`Ristretto255` + `TripleDh` + `Argon2id`).
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn opaque_login_start(password: Vec<u8>) -> Result<String, JsValue> {
+    let password = zeroize::Zeroizing::new(password);
+    api::opaque_login_start(&password).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Finishes storefront buyer OPAQUE login, returning the hex-encoded `CredentialFinalization`.
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn opaque_login_finish(
+    state_handle: u32,
+    password: Vec<u8>,
+    credential_response_hex: &str,
+    tenant_id_hex: &str,
+    client_identity: &[u8],
+) -> Result<String, JsValue> {
+    let password = zeroize::Zeroizing::new(password);
+    api::opaque_login_finish(
+        state_handle,
+        &password,
+        credential_response_hex,
+        tenant_id_hex,
+        client_identity,
+    )
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Discards and zeroizes an unused WASM-internal OPAQUE client state handle.
+#[wasm_bindgen]
+pub fn opaque_discard_state(state_handle: u32) {
+    api::opaque_discard_state(state_handle);
 }
 
 #[wasm_bindgen]
@@ -4162,6 +4740,370 @@ mod tests {
             assert_eq!(staff_v3_pt.as_slice(), b"org-staff-v3");
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn s8_3_buyer_decrypt_rcstr_with_file_dek_and_vip_seed_roundtrip() -> Result<(), String> {
+        use sovret_crypto_core::{
+            EnvelopeContext, EnvelopeFlags, EnvelopeKind, PrivacyTier, RecipientSpec,
+            RecipientType, SymmetricKey, XWingSecretKey, encrypt_private_product_vip,
+            encrypt_stream,
+        };
+
+        let tenant_id = [0x44_u8; 16];
+        let resource_id = [0x55_u8; 16];
+        let vip_group_id = [0x66_u8; 16];
+        let tenant_hex = hex::encode(tenant_id);
+        let resource_hex = hex::encode(resource_id);
+        let vip_group_hex = hex::encode(vip_group_id);
+
+        // 1. decrypt_rcstr_with_file_dek
+        let kek = SymmetricKey::from_bytes([0xAB_u8; 32]);
+        let ctx = EnvelopeContext {
+            envelope_kind: EnvelopeKind::PortalMessage,
+            tenant_id,
+            resource_id,
+            privacy_tier: PrivacyTier::Strict,
+            schema_version: 1,
+        };
+        let recipients = [RecipientSpec::SymmetricKek {
+            recipient_type: RecipientType::RecoveryBip39,
+            key_id: [0x01_u8; 16],
+            key_version: 1,
+            kem_data: &[],
+            kek: &kek,
+        }];
+        let stream = encrypt_stream(b"hello digital download", &ctx, 4096, &recipients)
+            .map_err(|e| e.to_string())?;
+        let cred = sovret_crypto_core::RecipientCredential::SymmetricKek {
+            recipient_type: RecipientType::RecoveryBip39,
+            key_id: [0x01_u8; 16],
+            key_version: 1,
+            kek: &kek,
+        };
+        let (dec_hdr, _) = sovret_crypto_core::RcstrDecryptor::new(&stream, &ctx, &cred)
+            .map_err(|e| e.to_string())?;
+        let file_dek = dec_hdr.file_dek().as_bytes();
+        let pt = api::decrypt_rcstr_with_file_dek(&stream, file_dek, &tenant_hex, &resource_hex)?;
+        assert_eq!(pt.as_slice(), b"hello digital download");
+        assert!(
+            api::decrypt_rcstr_with_file_dek(&stream, &[0_u8; 32], &tenant_hex, &resource_hex)
+                .is_err()
+        );
+
+        // 2. decrypt_private_product_vip_seed_bytes
+        let (vip_secret, vip_public) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let vip_ctx = EnvelopeContext {
+            envelope_kind: EnvelopeKind::PrivateProduct,
+            tenant_id,
+            resource_id,
+            privacy_tier: PrivacyTier::Strict,
+            schema_version: 1,
+        };
+        let ct = encrypt_private_product_vip(
+            b"secret-vip-article",
+            &vip_ctx,
+            EnvelopeFlags::new(false),
+            vip_group_id,
+            2,
+            &vip_public,
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+        let vip_pt = api::decrypt_private_product_vip_seed_bytes(
+            &ct,
+            &tenant_hex,
+            &resource_hex,
+            PrivacyTier::Strict.as_u8(),
+            1,
+            &vip_group_hex,
+            2,
+            vip_secret.to_seed_bytes().as_ref(),
+        )?;
+        assert_eq!(vip_pt.as_slice(), b"secret-vip-article");
+        assert!(
+            api::decrypt_private_product_vip_seed_bytes(
+                &ct,
+                &tenant_hex,
+                &resource_hex,
+                PrivacyTier::Strict.as_u8(),
+                1,
+                &vip_group_hex,
+                2,
+                &[0_u8; 32],
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn s8_3_buyer_opaque_register_and_login_roundtrip_matches_server_protocol() -> Result<(), String>
+    {
+        use opaque_ke::argon2::{Algorithm, Argon2, Params, Version};
+        use opaque_ke::{
+            CredentialFinalization, CredentialRequest, Identifiers, RegistrationRequest,
+            RegistrationUpload, ServerLogin, ServerLoginParameters, ServerRegistration,
+            ServerSetup,
+        };
+
+        let fast_params = Params::new(4_096, 1, 1, None).map_err(|_| String::from("params"))?;
+        let fast_ksf = Argon2::new(Algorithm::Argon2id, Version::V0x13, fast_params);
+
+        let mut rng = api::FallibleSeededRng::from_os()?;
+        let setup = ServerSetup::<api::SovretOpaqueSuite>::new(&mut rng);
+        let tenant_hex = "11223344556677889900aabbccddeeff";
+        let email = b"buyer@example.com";
+        let scoped = b"11223344-5566-7788-9900-aabbccddeeff:buyer@example.com";
+        let password = b"correct-horse-battery-staple";
+
+        // Register
+        let reg_start_json = api::opaque_register_start(password)?;
+        assert!(
+            !reg_start_json.contains("client_state_hex"),
+            "opaque_register_start must never emit client_state_hex to JS"
+        );
+        assert!(
+            !reg_start_json.contains(&hex::encode(password)),
+            "opaque_register_start must never embed password hex in JSON"
+        );
+        let reg_start: serde_json::Value =
+            serde_json::from_str(&reg_start_json).map_err(|e| e.to_string())?;
+        let reg_req_hex = reg_start
+            .get("registration_request_hex")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| String::from("missing registration_request_hex"))?;
+        let reg_handle = u32::try_from(
+            reg_start
+                .get("state_handle")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| String::from("missing state_handle"))?,
+        )
+        .map_err(|_| String::from("state_handle overflow"))?;
+
+        let reg_req_bytes = hex::decode(reg_req_hex).map_err(|e| e.to_string())?;
+        let reg_req = RegistrationRequest::<api::SovretOpaqueSuite>::deserialize(&reg_req_bytes)
+            .map_err(|_| String::from("bad reg_req"))?;
+        let srv_reg = ServerRegistration::<api::SovretOpaqueSuite>::start(&setup, reg_req, scoped)
+            .map_err(|_| String::from("srv_reg start"))?;
+        let reg_resp_hex = hex::encode(srv_reg.message.serialize());
+
+        // Cross-mode handle misuse (register handle passed to login finish) fails closed without consuming reg_handle? Wait: take consumes handle!
+        let cross_start_json = api::opaque_register_start(password)?;
+        let cross_start: serde_json::Value =
+            serde_json::from_str(&cross_start_json).map_err(|e| e.to_string())?;
+        let cross_handle = u32::try_from(
+            cross_start
+                .get("state_handle")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| String::from("missing cross_handle"))?,
+        )
+        .map_err(|_| String::from("cross_handle overflow"))?;
+        assert!(
+            api::opaque_login_finish_with_ksf(
+                cross_handle,
+                password,
+                &reg_resp_hex,
+                tenant_hex,
+                email,
+                &fast_ksf,
+            )
+            .is_err()
+        );
+
+        // Mandatory tenant_id_hex & client_identity fail closed on empty values.
+        let empty_id_start_json = api::opaque_register_start(password)?;
+        let empty_id_start: serde_json::Value =
+            serde_json::from_str(&empty_id_start_json).map_err(|e| e.to_string())?;
+        let empty_id_handle = u32::try_from(
+            empty_id_start
+                .get("state_handle")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| String::from("missing empty_id_handle"))?,
+        )
+        .map_err(|_| String::from("empty_id_handle overflow"))?;
+        assert!(
+            api::opaque_register_finish_with_ksf(
+                empty_id_handle,
+                password,
+                &reg_resp_hex,
+                "",
+                b"",
+                &fast_ksf,
+            )
+            .is_err()
+        );
+
+        let reg_upload_hex = api::opaque_register_finish_with_ksf(
+            reg_handle,
+            password,
+            &reg_resp_hex,
+            tenant_hex,
+            email,
+            &fast_ksf,
+        )?;
+        // Handle is single-use: replay must fail closed.
+        assert!(
+            api::opaque_register_finish_with_ksf(
+                reg_handle,
+                password,
+                &reg_resp_hex,
+                tenant_hex,
+                email,
+                &fast_ksf,
+            )
+            .is_err()
+        );
+        let reg_upload_bytes = hex::decode(&reg_upload_hex).map_err(|e| e.to_string())?;
+        let reg_upload =
+            RegistrationUpload::<api::SovretOpaqueSuite>::deserialize(&reg_upload_bytes)
+                .map_err(|_| String::from("bad reg_upload"))?;
+        let pw_file = ServerRegistration::<api::SovretOpaqueSuite>::finish(reg_upload);
+
+        // Login with correct password succeeds
+        let login_start_json = api::opaque_login_start(password)?;
+        assert!(
+            !login_start_json.contains("client_state_hex"),
+            "opaque_login_start must never emit client_state_hex to JS"
+        );
+        assert!(
+            !login_start_json.contains(&hex::encode(password)),
+            "opaque_login_start must never embed password hex in JSON"
+        );
+        let login_start: serde_json::Value =
+            serde_json::from_str(&login_start_json).map_err(|e| e.to_string())?;
+        let cred_req_hex = login_start
+            .get("credential_request_hex")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| String::from("missing credential_request_hex"))?;
+        let login_handle = u32::try_from(
+            login_start
+                .get("state_handle")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| String::from("missing login state_handle"))?,
+        )
+        .map_err(|_| String::from("login_handle overflow"))?;
+
+        let cred_req = CredentialRequest::<api::SovretOpaqueSuite>::deserialize(
+            &hex::decode(cred_req_hex).map_err(|e| e.to_string())?,
+        )
+        .map_err(|_| String::from("bad cred_req"))?;
+        let srv_params = ServerLoginParameters {
+            context: Some(b"sovret-customer-opaque-v1"),
+            identifiers: Identifiers {
+                client: Some(scoped),
+                server: Some(b"sovret-auth"),
+            },
+        };
+        let srv_login = ServerLogin::<api::SovretOpaqueSuite>::start(
+            &mut rng,
+            &setup,
+            Some(pw_file.clone()),
+            cred_req,
+            scoped,
+            srv_params.clone(),
+        )
+        .map_err(|_| String::from("srv_login start"))?;
+        let cred_resp_hex = hex::encode(srv_login.message.serialize());
+
+        let finalization_hex = api::opaque_login_finish_with_ksf(
+            login_handle,
+            password,
+            &cred_resp_hex,
+            tenant_hex,
+            email,
+            &fast_ksf,
+        )?;
+        // Single-use login handle replay must fail closed.
+        assert!(
+            api::opaque_login_finish_with_ksf(
+                login_handle,
+                password,
+                &cred_resp_hex,
+                tenant_hex,
+                email,
+                &fast_ksf,
+            )
+            .is_err()
+        );
+        let finalization = CredentialFinalization::<api::SovretOpaqueSuite>::deserialize(
+            &hex::decode(&finalization_hex).map_err(|e| e.to_string())?,
+        )
+        .map_err(|_| String::from("bad finalization"))?;
+        assert!(srv_login.state.finish(finalization, srv_params).is_ok());
+
+        // Wrong password fails client finish
+        let bad_start_json = api::opaque_login_start(b"wrong-password")?;
+        let bad_start: serde_json::Value =
+            serde_json::from_str(&bad_start_json).map_err(|e| e.to_string())?;
+        let bad_req_hex = bad_start
+            .get("credential_request_hex")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| String::from("missing bad credential_request_hex"))?;
+        let bad_handle = u32::try_from(
+            bad_start
+                .get("state_handle")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| String::from("missing bad state_handle"))?,
+        )
+        .map_err(|_| String::from("bad_handle overflow"))?;
+        let bad_req = CredentialRequest::<api::SovretOpaqueSuite>::deserialize(
+            &hex::decode(bad_req_hex).map_err(|e| e.to_string())?,
+        )
+        .map_err(|_| String::from("bad req"))?;
+        let srv_bad = ServerLogin::<api::SovretOpaqueSuite>::start(
+            &mut rng,
+            &setup,
+            Some(pw_file),
+            bad_req,
+            scoped,
+            ServerLoginParameters {
+                context: Some(b"sovret-customer-opaque-v1"),
+                identifiers: Identifiers {
+                    client: Some(scoped),
+                    server: Some(b"sovret-auth"),
+                },
+            },
+        )
+        .map_err(|_| String::from("srv_bad start"))?;
+        let bad_resp_hex = hex::encode(srv_bad.message.serialize());
+        assert!(
+            api::opaque_login_finish_with_ksf(
+                bad_handle,
+                b"wrong-password",
+                &bad_resp_hex,
+                tenant_hex,
+                email,
+                &fast_ksf,
+            )
+            .is_err()
+        );
+
+        // Discarding a handle clears and invalidates it immediately.
+        let discard_start_json = api::opaque_login_start(password)?;
+        let discard_start: serde_json::Value =
+            serde_json::from_str(&discard_start_json).map_err(|e| e.to_string())?;
+        let discard_handle = u32::try_from(
+            discard_start
+                .get("state_handle")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| String::from("missing discard state_handle"))?,
+        )
+        .map_err(|_| String::from("discard_handle overflow"))?;
+        api::opaque_discard_state(discard_handle);
+        assert!(
+            api::opaque_login_finish_with_ksf(
+                discard_handle,
+                password,
+                &cred_resp_hex,
+                tenant_hex,
+                email,
+                &fast_ksf,
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

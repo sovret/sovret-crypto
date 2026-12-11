@@ -10,12 +10,13 @@ use sovret_crypto_core::{
     Ed25519SigningKey, Ed25519VerifyingKey, EnvelopeContext, EnvelopeFlags, EnvelopeKind,
     MAX_ARGON2_M_COST_KIB, MAX_ARGON2_P_COST, MAX_ARGON2_T_COST, MAX_PASSWORD_LEN,
     MIN_ARGON2_M_COST_KIB, MIN_ARGON2_P_COST, MIN_ARGON2_T_COST, MIN_CHUNK_SIZE, PrivacyTier,
-    RCENC_FORMAT_VERSION_V2, RCENC_HEADER_LEN, RCSTR_FIXED_HEADER_LEN, RecipientCredential,
-    RecipientSpec, RecipientType, STRICT_ACCOUNT_ID_BYTES_LEN, STRICT_ACCOUNT_ID_FORMATTED_LEN,
-    STRICT_ACCOUNT_ID_MAX_INPUT_LEN, STRICT_ACCOUNT_ID_TOTAL_CHARS, StrictAccountId, SymmetricKey,
-    VIP_FRAGMENT_CHK_CONTEXT, VIP_FRAGMENT_MAX_INPUT_LEN, VIP_FRAGMENT_TOKEN_LEN,
-    VIP_GROUP_KEY_WRAP_SCHEMA_VERSION, VIP_KEY_WRAP_PAYLOAD_LEN, VipInviteFragment, XWingSecretKey,
-    compute_strict_lookup_index, decrypt, decrypt_private_product_password,
+    RCENC_FORMAT_VERSION_V1, RCENC_FORMAT_VERSION_V2, RCENC_HEADER_LEN, RCSTR_FIXED_HEADER_LEN,
+    RecipientCredential, RecipientSpec, RecipientType, STRICT_ACCOUNT_ID_BYTES_LEN,
+    STRICT_ACCOUNT_ID_FORMATTED_LEN, STRICT_ACCOUNT_ID_MAX_INPUT_LEN,
+    STRICT_ACCOUNT_ID_TOTAL_CHARS, StrictAccountId, SymmetricKey, VIP_FRAGMENT_CHK_CONTEXT,
+    VIP_FRAGMENT_MAX_INPUT_LEN, VIP_FRAGMENT_TOKEN_LEN, VIP_GROUP_KEY_WRAP_SCHEMA_VERSION,
+    VIP_KEY_WRAP_PAYLOAD_LEN, VipInviteFragment, XWingSecretKey, compute_strict_lookup_index,
+    decrypt, decrypt_allow_legacy_v1_multi_recipient, decrypt_private_product_password,
     decrypt_private_product_password_version, decrypt_private_product_vip,
     decrypt_private_product_vip_fragment, decrypt_stream, derive_password_kek, encrypt,
     encrypt_private_product_password, encrypt_private_product_password_with_rng,
@@ -1634,10 +1635,27 @@ fn golden_kat_vectors_strict_id_and_private_product_v1() -> Result<(), Box<dyn s
         blake3::hash(&pw_wire_v1).to_hex().as_str(),
         pw.expected_envelope_blake3_hex
     );
+    // Default password decryptor MUST reject multi-recipient RCENC v1 downgrade; explicit legacy
+    // compatibility helper still decrypts the frozen golden v1 KAT vector.
     assert_eq!(
-        decrypt_private_product_password(&pw_wire_v1, &pw_ctx, pw.password_utf8.as_bytes())?
-            .plaintext
-            .as_slice(),
+        decrypt_private_product_password(&pw_wire_v1, &pw_ctx, pw.password_utf8.as_bytes()).err(),
+        Some(CryptoError::UnsupportedFormatVersion(
+            RCENC_FORMAT_VERSION_V1
+        ))
+    );
+    assert_eq!(
+        decrypt_allow_legacy_v1_multi_recipient(
+            &pw_wire_v1,
+            &pw_ctx,
+            &RecipientCredential::SymmetricKek {
+                recipient_type: RecipientType::Argon2idPassword,
+                key_id: pw_product,
+                key_version: pw.password_version,
+                kek: &pw_kek,
+            },
+        )?
+        .plaintext
+        .as_slice(),
         pw_pt.as_slice()
     );
     assert_eq!(
@@ -1712,6 +1730,8 @@ fn golden_kat_vectors_strict_id_and_private_product_v1() -> Result<(), Box<dyn s
         &member_vault.recipient_credential(1),
     )?;
     assert_eq!(unwrapped_pk, vip_pk);
+    // Default VIP decryptor MUST reject multi-recipient RCENC v1 downgrade; explicit legacy
+    // compatibility helper still decrypts the frozen golden v1 KAT vector.
     assert_eq!(
         decrypt_private_product_vip(
             &vip_prod_wire_v1,
@@ -1719,6 +1739,22 @@ fn golden_kat_vectors_strict_id_and_private_product_v1() -> Result<(), Box<dyn s
             vip_group_id,
             vip.group_key_version,
             &unwrapped_sk,
+        )
+        .err(),
+        Some(CryptoError::UnsupportedFormatVersion(
+            RCENC_FORMAT_VERSION_V1
+        ))
+    );
+    assert_eq!(
+        decrypt_allow_legacy_v1_multi_recipient(
+            &vip_prod_wire_v1,
+            &vip_ctx,
+            &RecipientCredential::XWing {
+                recipient_type: RecipientType::XWingVipGroup,
+                key_id: vip_group_id,
+                key_version: vip.group_key_version,
+                secret_key: &unwrapped_sk,
+            },
         )?
         .plaintext
         .as_slice(),

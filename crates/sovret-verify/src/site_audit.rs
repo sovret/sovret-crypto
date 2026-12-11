@@ -10,6 +10,8 @@ use crate::manifest::{ManifestArtifact, ReleaseManifestV1};
 
 /// Maximum HTML or served asset size fetched/audited (`16 MiB`).
 pub const MAX_AUDIT_BODY_LEN: usize = 16 * 1024 * 1024;
+/// Maximum distinct external `<link rel="stylesheet">` URLs audited per page.
+pub const MAX_AUDIT_STYLESHEETS: usize = 32;
 /// Global HTTP request timeout (`30 s`).
 const HTTP_GLOBAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// TCP connect timeout (`10 s`).
@@ -80,23 +82,27 @@ pub struct VerifiedScriptTag {
     pub integrity: String,
 }
 
-/// Detailed HTML audit report returned by [`audit_html_page`], including verified scripts and
-/// audited `<html>` cryptographic dataset configuration (`data-privacy-tier`, `data-tenant-id-hex`,
-/// `data-store-slug`, `data-skl-checkpoint-json`).
+/// Detailed HTML audit report returned by [`audit_html_page`], including verified scripts,
+/// discovered same-origin stylesheet paths, and audited `<html>` cryptographic dataset
+/// configuration (`data-privacy-tier`, `data-tenant-id-hex`, `data-store-slug`,
+/// `data-skl-checkpoint-json`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HtmlAuditReport {
     pub scripts_verified: Vec<VerifiedScriptTag>,
+    pub stylesheets: Vec<String>,
     pub html_privacy_tier: Option<String>,
     pub html_tenant_id_hex: Option<String>,
     pub html_store_slug: Option<String>,
     pub html_skl_checkpoint_json: Option<String>,
 }
 
-/// Summary report returned after auditing a live checkout origin's CSP, HTML scripts, and served assets.
+/// Summary report returned after auditing a live checkout origin's CSP, HTML scripts, stylesheets,
+/// and served assets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteAuditReport {
     pub page_url: String,
     pub scripts_verified: Vec<VerifiedScriptTag>,
+    pub stylesheets_verified: usize,
     pub artifacts_verified: usize,
     pub html_privacy_tier: Option<String>,
     pub html_tenant_id_hex: Option<String>,
@@ -534,6 +540,7 @@ struct HtmlAuditState {
     open_form: Option<ObservedForm>,
     observed_forms: Vec<ObservedForm>,
     wasm_form_violations: Vec<String>,
+    stylesheets: Vec<String>,
 }
 
 fn trim_ascii_ows(s: &str) -> &str {
@@ -914,9 +921,10 @@ fn verify_wasm_html_dataset(
     verified_scripts: &[VerifiedScriptTag],
     manifest: &ReleaseManifestV1,
 ) -> Result<(), VerifyError> {
-    let requires_wasm_attrs = verified_scripts
-        .iter()
-        .any(|s| s.src_path.ends_with("/checkout.js") || s.src_path.ends_with("/portal.js"));
+    let requires_wasm_attrs = state.has_private_e2ee_gate
+        || verified_scripts
+            .iter()
+            .any(|s| s.src_path.ends_with("/checkout.js") || s.src_path.ends_with("/portal.js"));
     let has_any_wasm_attr = state.wasm_js_path.is_some()
         || state.wasm_bin_path.is_some()
         || state.wasm_js_integrity.is_some()
@@ -1050,11 +1058,15 @@ fn audit_css_text(css: &str, context: &str) -> Result<(), VerifyError> {
     let lower_raw = css.to_ascii_lowercase();
     let lower_stripped = stripped.to_ascii_lowercase();
     for forbidden in [
+        "@charset",
         "@font-face",
         "@import",
         "url(",
         "image-set(",
         "-webkit-image-set(",
+        "image(",
+        "cross-fade(",
+        "src(",
         "expression(",
     ] {
         if lower_raw.contains(forbidden) || lower_stripped.contains(forbidden) {
@@ -1066,10 +1078,75 @@ fn audit_css_text(css: &str, context: &str) -> Result<(), VerifyError> {
     Ok(())
 }
 
+/// Validates a fetched external stylesheet's `Content-Type` header (`text/css` with optional
+/// unquoted `charset=utf-8`), UTF-8 body integrity, and absence of CSS exfiltration primitives
+/// (`url(`, `@import`, `@font-face`, `@charset`, `image-set(`, `image(`, `cross-fade(`, `src(`,
+/// `expression(`, backslash escapes, or unterminated comments).
+pub fn audit_stylesheet_response(
+    path: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<(), VerifyError> {
+    let ct = content_type.ok_or_else(|| {
+        VerifyError::ServedAssetViolation(format!(
+            "stylesheet '{path}' missing required Content-Type header"
+        ))
+    })?;
+    let (raw_mime, param_opt) = match ct.split_once(';') {
+        Some((m, p)) => (m, Some(p)),
+        None => (ct, None),
+    };
+    let mime = trim_ascii_ows(raw_mime);
+    if !mime.eq_ignore_ascii_case("text/css") {
+        return Err(VerifyError::ServedAssetViolation(format!(
+            "stylesheet '{path}' served with unexpected Content-Type '{ct}' (expected 'text/css')"
+        )));
+    }
+    if let Some(raw_param) = param_opt {
+        if raw_param.contains(';') {
+            return Err(VerifyError::ServedAssetViolation(format!(
+                "stylesheet '{path}' Content-Type must not contain extra or duplicate parameters"
+            )));
+        }
+        let Some((raw_key, raw_val)) = raw_param.split_once('=') else {
+            return Err(VerifyError::ServedAssetViolation(format!(
+                "stylesheet '{path}' has malformed Content-Type parameter '{}'",
+                trim_ascii_ows(raw_param)
+            )));
+        };
+        if !trim_ascii_ows(raw_key).eq_ignore_ascii_case("charset")
+            || !trim_ascii_ows(raw_val).eq_ignore_ascii_case("utf-8")
+        {
+            return Err(VerifyError::ServedAssetViolation(format!(
+                "stylesheet '{path}' Content-Type parameter must be unquoted 'charset=utf-8'"
+            )));
+        }
+    }
+    if body.len() > MAX_AUDIT_BODY_LEN {
+        return Err(VerifyError::InputTooLarge("stylesheet"));
+    }
+    if body.starts_with(&[0xFE, 0xFF]) || body.starts_with(&[0xFF, 0xFE]) {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "forbidden UTF-16 BOM in stylesheet '{path}'"
+        )));
+    }
+    let css = core::str::from_utf8(body).map_err(|_| {
+        VerifyError::HtmlScriptViolation(format!("stylesheet '{path}' is not valid UTF-8"))
+    })?;
+    if let Some(bad_ch) = css.chars().find(|&c| is_forbidden_html_control(c)) {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "forbidden control character U+{:04X} in stylesheet '{path}'",
+            u32::from(bad_ch)
+        )));
+    }
+    audit_css_text(css, &format!("stylesheet '{path}'"))
+}
+
 #[allow(clippy::too_many_lines)]
 fn audit_link_tag(
     tag: &html5gum::StartTag<usize>,
     manifest: &ReleaseManifestV1,
+    state: &mut HtmlAuditState,
 ) -> Result<(), VerifyError> {
     let rel_str = tag
         .attributes
@@ -1185,6 +1262,19 @@ fn audit_link_tag(
         .unwrap_or_default();
     let is_modulepreload = rel_tokens.iter().any(|r| r == "modulepreload");
     let is_preload = rel_tokens.iter().any(|r| r == "preload");
+    let is_stylesheet =
+        rel_tokens.iter().any(|r| r == "stylesheet") || (is_preload && as_val == "style");
+    if is_stylesheet
+        && let Some(ref href) = href_opt
+        && !state.stylesheets.iter().any(|s| s == href)
+    {
+        if state.stylesheets.len() >= MAX_AUDIT_STYLESHEETS {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "page references more than {MAX_AUDIT_STYLESHEETS} distinct external stylesheets"
+            )));
+        }
+        state.stylesheets.push(href.clone());
+    }
     if (is_modulepreload || is_preload)
         && let Some(ref raw_as) = as_raw
         && raw_as.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -1260,6 +1350,10 @@ fn record_form_or_control(
         || tag
             .attributes
             .contains_key(b"data-private-envelope-hex".as_slice())
+        || tag.attributes.contains_key(b"data-envelope-hex".as_slice())
+        || tag
+            .attributes
+            .contains_key(b"data-sovret-private-unlock".as_slice())
         || get_attr(b"id").as_deref().is_some_and(|id| {
             matches!(
                 id,
@@ -1503,7 +1597,7 @@ fn audit_start_tag(
     }
 
     if tag_name == "link" {
-        audit_link_tag(tag, manifest)?;
+        audit_link_tag(tag, manifest, state)?;
     }
 
     if tag_name == "meta" {
@@ -1747,6 +1841,7 @@ pub fn audit_html_page(
 
     Ok(HtmlAuditReport {
         scripts_verified: verified_scripts,
+        stylesheets: state.stylesheets,
         html_privacy_tier: state.html_privacy_tier,
         html_tenant_id_hex: state.html_tenant_id_hex,
         html_store_slug: state.html_store_slug,
@@ -1999,8 +2094,7 @@ fn single_header<'a>(
 
 /// Rejects dangerous navigation, preload, speculation, or report-only headers on `200 OK`
 /// audited pages (`Refresh`, `Location`, `Link`, `Speculation-Rules`, `Reporting-Endpoints`,
-/// `Content-Security-Policy-Report-Only`) and enforces `X-Content-Type-Options: nosniff` when
-/// that header is present.
+/// `Content-Security-Policy-Report-Only`) and requires `X-Content-Type-Options: nosniff`.
 pub fn audit_page_forbidden_headers(headers: &HeaderMap) -> Result<(), VerifyError> {
     const FORBIDDEN_PAGE_HEADERS: &[&str] = &[
         "refresh",
@@ -2017,9 +2111,13 @@ pub fn audit_page_forbidden_headers(headers: &HeaderMap) -> Result<(), VerifyErr
             )));
         }
     }
-    if let Some(xcto) = single_header(headers, "x-content-type-options", "checkout page")?
-        && !trim_ascii_ows(xcto).eq_ignore_ascii_case("nosniff")
-    {
+    let xcto =
+        single_header(headers, "x-content-type-options", "checkout page")?.ok_or_else(|| {
+            VerifyError::ServedAssetViolation(
+                "checkout page missing required X-Content-Type-Options: nosniff header".to_owned(),
+            )
+        })?;
+    if !trim_ascii_ows(xcto).eq_ignore_ascii_case("nosniff") {
         return Err(VerifyError::ServedAssetViolation(format!(
             "checkout page X-Content-Type-Options '{xcto}' must be 'nosniff'"
         )));
@@ -2067,14 +2165,17 @@ pub fn validate_site_crypto_config(
                 "expected tenant_id_hex must be 32 hex characters".to_owned(),
             ));
         }
-        if let Some(ref html_tid) = report.html_tenant_id_hex {
-            let exp_norm = exp_tid_raw.to_ascii_lowercase();
-            let actual_norm = html_tid.to_ascii_lowercase();
-            if !bool::from(actual_norm.as_bytes().ct_eq(exp_norm.as_bytes())) {
-                return Err(VerifyError::HtmlScriptViolation(format!(
-                    "audited page <html> data-tenant-id-hex='{actual_norm}' does not match --tenant-id='{exp_norm}'"
-                )));
-            }
+        let exp_norm = exp_tid_raw.to_ascii_lowercase();
+        let html_tid = report.html_tenant_id_hex.as_deref().ok_or_else(|| {
+            VerifyError::HtmlScriptViolation(format!(
+                "audited page missing <html> data-tenant-id-hex (expected --tenant-id='{exp_norm}')"
+            ))
+        })?;
+        let actual_norm = html_tid.to_ascii_lowercase();
+        if !bool::from(actual_norm.as_bytes().ct_eq(exp_norm.as_bytes())) {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "audited page <html> data-tenant-id-hex='{actual_norm}' does not match --tenant-id='{exp_norm}'"
+            )));
         }
     }
 
@@ -2120,6 +2221,20 @@ pub fn audit_live_site(
     })?;
     let html_report = audit_html_page(&html, manifest)?;
 
+    for sheet_path in &html_report.stylesheets {
+        let sheet_url = format!("{origin}{sheet_path}");
+        let (sheet_headers, sheet_body) = fetch_bounded(&sheet_url, allow_insecure_http)?;
+        if let Some(xcto) = single_header(&sheet_headers, "x-content-type-options", sheet_path)?
+            && !trim_ascii_ows(xcto).eq_ignore_ascii_case("nosniff")
+        {
+            return Err(VerifyError::ServedAssetViolation(format!(
+                "stylesheet '{sheet_path}' X-Content-Type-Options '{xcto}' must be 'nosniff'"
+            )));
+        }
+        let sheet_ct = single_header(&sheet_headers, "content-type", sheet_path)?;
+        audit_stylesheet_response(sheet_path, sheet_ct, &sheet_body)?;
+    }
+
     for artifact in &manifest.artifacts {
         let asset_url = format!("{origin}{}", artifact.path);
         let (headers, body) = fetch_bounded(&asset_url, allow_insecure_http)?;
@@ -2137,6 +2252,7 @@ pub fn audit_live_site(
     Ok(SiteAuditReport {
         page_url: page_url.to_owned(),
         scripts_verified: html_report.scripts_verified,
+        stylesheets_verified: html_report.stylesheets.len(),
         artifacts_verified: manifest.artifacts.len(),
         html_privacy_tier: html_report.html_privacy_tier,
         html_tenant_id_hex: html_report.html_tenant_id_hex,

@@ -9,9 +9,10 @@ use sovret_crypto_core::{
     EnvelopeKind, MIN_CHUNK_SIZE, PrivacyTier, RCENC_FORMAT_VERSION_V1, RCENC_FORMAT_VERSION_V2,
     RCENC_HEADER_LEN, RCSTR_FIXED_HEADER_LEN, RcstrDecryptor, RcstrEncryptor, RecipientCredential,
     RecipientSpec, RecipientType, SymmetricKey, XWING_CIPHERTEXT_LEN, XWING_PUBLIC_KEY_LEN,
-    XWingPublicKey, XWingSecretKey, build_canonical_aad, decrypt, decrypt_stream, encrypt,
-    encrypt_stream, encrypt_stream_with_rng, encrypt_v1_with_rng, encrypt_with_rng,
-    is_reserved_key_wrap_domain, parse_envelope,
+    XWingPublicKey, XWingSecretKey, build_canonical_aad, decrypt,
+    decrypt_allow_legacy_v1_multi_recipient, decrypt_stream, encrypt, encrypt_stream,
+    encrypt_stream_with_rng, encrypt_v1_with_rng, encrypt_with_rng, is_reserved_key_wrap_domain,
+    parse_envelope,
 };
 
 /// Deterministic XOF-backed RNG strictly for reproducible KAT vectors and property tests.
@@ -1201,23 +1202,28 @@ fn golden_kat_vectors_match_protocol_spec_byte_for_byte() -> Result<(), Box<dyn 
         blake3::hash(&multi_wire).to_hex().as_str(),
         multi.expected_envelope_blake3_hex
     );
+    let m_xwing_cred = RecipientCredential::XWing {
+        recipient_type: RecipientType::XWingOrgKey,
+        key_id: m_pk.key_id(),
+        key_version: 2,
+        secret_key: &m_sk,
+    };
+    // Default `decrypt` MUST reject multi-recipient RCENC v1 downgrade (Invisible Salamanders).
     assert_eq!(
-        decrypt(
-            &multi_wire,
-            &m_ctx,
-            &RecipientCredential::XWing {
-                recipient_type: RecipientType::XWingOrgKey,
-                key_id: m_pk.key_id(),
-                key_version: 2,
-                secret_key: &m_sk,
-            },
-        )?
-        .plaintext
-        .as_slice(),
+        decrypt(&multi_wire, &m_ctx, &m_xwing_cred).err(),
+        Some(CryptoError::UnsupportedFormatVersion(
+            RCENC_FORMAT_VERSION_V1
+        ))
+    );
+    // Explicit legacy compatibility helper still decrypts the golden multi-recipient v1 KAT.
+    assert_eq!(
+        decrypt_allow_legacy_v1_multi_recipient(&multi_wire, &m_ctx, &m_xwing_cred)?
+            .plaintext
+            .as_slice(),
         m_pt.as_slice()
     );
     assert_eq!(
-        decrypt(
+        decrypt_allow_legacy_v1_multi_recipient(
             &multi_wire,
             &m_ctx,
             &RecipientCredential::SymmetricKek {
@@ -1232,7 +1238,7 @@ fn golden_kat_vectors_match_protocol_spec_byte_for_byte() -> Result<(), Box<dyn 
         m_pt.as_slice()
     );
     assert_eq!(
-        decrypt(
+        decrypt_allow_legacy_v1_multi_recipient(
             &multi_wire,
             &m_ctx,
             &RecipientCredential::SymmetricKek {

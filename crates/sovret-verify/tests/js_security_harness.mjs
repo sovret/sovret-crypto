@@ -2236,6 +2236,65 @@ async function main() {
       [],
       "unknown picture format support MUST NOT speculatively prefetch AVIF",
     );
+
+    // 9d. Hovering a product card with `-preview.jxl` immediately preloads the full `.jxl` PDP
+    //     image (stripping `-preview`) BEFORE the soft-nav HTML fetch even returns.
+    {
+      const preloaded = [];
+      let resolveFetch = null;
+      const env = createDomEnvironment({
+        url: "https://store.example/",
+        fetchImpl: () =>
+          new Promise((res) => {
+            resolveFetch = () =>
+              res({
+                ok: true,
+                status: 200,
+                url: "https://store.example/titanium-key",
+                headers: {
+                  get: (k) => (k.toLowerCase() === "content-type" ? "text/html; charset=utf-8" : null),
+                },
+                text: async () =>
+                  '<!doctype html><html><head><title>Key</title></head><body><main id="main-content"><picture>' +
+                  '<source type="image/jxl" srcset="/media/key-12345678-896w.jxl 896w">' +
+                  '<img id="sovret-pdp-main-img" src="/media/key-12345678.webp" alt="Key">' +
+                  "</picture></main></body></html>",
+              });
+          }),
+      });
+      env.window.Image = function FakeImage() {
+        return {
+          set src(v) {
+            preloaded.push(String(v));
+          },
+        };
+      };
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<main id="main-content"><article class="sv-product-card">' +
+          '<a id="card-link" class="sv-card-media-link" href="/titanium-key"><picture>' +
+          '<source type="image/jxl" srcset="/media/key-12345678-896w-preview.jxl 896w">' +
+          '<source type="image/avif" srcset="/media/key-12345678-896w.avif 896w">' +
+          '<img src="/media/key-12345678.webp" alt="Key">' +
+          "</picture></a></article></main>",
+      );
+      const curImg = env.document.querySelector("picture img");
+      curImg.currentSrc = "https://store.example/media/key-12345678-896w-preview.jxl";
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      await env.document.getElementById("card-link").dispatchAsync({
+        type: "pointerover",
+        bubbles: true,
+        pointerType: "mouse",
+      });
+      assert.deepEqual(
+        preloaded,
+        ["/media/key-12345678-896w.jxl"],
+        "hovering a -preview.jxl product card MUST immediately preload the full .jxl PDP image",
+      );
+      if (resolveFetch) resolveFetch();
+    }
   }
 
   // =========================================================================
@@ -3726,13 +3785,13 @@ async function main() {
             if (badTenantMode) copy[6] ^= 0xff; // Corrupt tenant_id inside RCVIP frame
             return copy;
           },
-          decrypt_private_product_vip_fragment(_ct, tid, rid, tier, schemaVer, vipGid, frag) {
+          decrypt_private_product_vip_seed(_ct, tid, rid, tier, schemaVer, vipGid, groupKeyVer, seed) {
             assert.equal(tid, vectors.tenant_id_hex);
             assert.equal(rid, vectors.order_id_hex);
             assert.equal(tier, 3);
             assert.equal(schemaVer, 1);
             assert.equal(vipGid, vipVec.vip_group_id_hex);
-            capturedDerivedFragment = frag;
+            capturedDerivedFragment = { groupKeyVer, seedHex: bytesToHexLocal(seed) };
             return new TextEncoder().encode(JSON.stringify({ title: "VIP Intel", body_markdown: "Unlocked via RCVIP!" }));
           },
           wipe_bytes(b) {
@@ -3776,14 +3835,23 @@ async function main() {
         schemaVer: 0x8001,
         keyVer: 1,
       });
-      assert.equal(
-        capturedDerivedFragment,
-        vipVec.expected_fragment,
-        "13d: pure-JS BLAKE3 buildVipFragmentFromSeed MUST match Rust VipInviteFragment byte-for-byte",
+      assert.ok(
+        !/\b(?:B3_IV|b3Blk|vFS)\b/.test(fs.readFileSync(jsFiles.checkout, "utf8")),
+        "13d: checkout.js must not ship any pure-JS BLAKE3 fallback",
       );
-      e2eeContractResults.rcvip_derived_fragment = capturedDerivedFragment;
+      assert.equal(
+        capturedDerivedFragment.groupKeyVer,
+        new DataView(rcvipBytes.buffer, rcvipBytes.byteOffset, rcvipBytes.byteLength).getUint32(38, false),
+        "13d: decrypt_private_product_vip_seed MUST receive exact group_key_version from RCVIP frame",
+      );
+      assert.equal(
+        capturedDerivedFragment.seedHex,
+        bytesToHexLocal(rcvipBytes.subarray(42, 74)),
+        "13d: decrypt_private_product_vip_seed MUST receive exact 32B VIP seed from RCVIP frame",
+      );
+      e2eeContractResults.rcvip_vip_seed_call = capturedDerivedFragment;
       assert.match(rcvipEnv.document.querySelector("[data-sovret-unlocked-body]").textContent, /Unlocked via RCVIP!/);
-      assert.ok(wipedBuffers.length >= 3, "13d: RCVIP frame, 39B fragment buffer, and plaintext all wiped");
+      assert.ok(wipedBuffers.length >= 2, "13d: RCVIP frame and plaintext all wiped");
       for (const buf of wipedBuffers) {
         assert.ok(buf.every((b) => b === 0), "13d: every wiped buffer must be all zeros");
       }
@@ -5661,8 +5729,8 @@ async function main() {
             dedicatedUnwrapArgs = { cid, tid, vipGid, tier, envHex: bytesToHexLocal(envBytes), keyVer };
             return rcvipBytes.slice();
           },
-          decrypt_private_product_vip_fragment(_ct, _tid, _rid, _tier, _ver, _vipGid, frag) {
-            capturedFrag = frag;
+          decrypt_private_product_vip_seed(_ct, _tid, _rid, _tier, _ver, _vipGid, groupKeyVer, seed) {
+            capturedFrag = { groupKeyVer, seedHex: bytesToHexLocal(seed) };
             return new TextEncoder().encode(JSON.stringify({ title: "VIP Dedicated", body_markdown: "Dedicated RCVIP ok!" }));
           },
           wipe_bytes(b) {
@@ -5688,7 +5756,10 @@ async function main() {
         envHex: "cafe0102",
         keyVer: 1,
       });
-      assert.equal(capturedFrag, vipVec.expected_fragment);
+      assert.deepEqual(capturedFrag, {
+        groupKeyVer: new DataView(rcvipBytes.buffer, rcvipBytes.byteOffset, rcvipBytes.byteLength).getUint32(38, false),
+        seedHex: bytesToHexLocal(rcvipBytes.subarray(42, 74)),
+      });
       assert.match(env.document.querySelector("[data-sovret-unlocked-body]").textContent, /Dedicated RCVIP ok!/);
     }
 
@@ -5983,6 +6054,114 @@ async function main() {
       assert.equal(addrList.textContent.includes("SPOOFED_CLEARTEXT_ADDR"), false, "16d(ii): never render cleartext address on Strict");
       assert.ok(addrList.querySelector('[data-sovret-tier-downgrade-error="true"]'), "16d(ii): per-address downgrade alert rendered");
     }
+  }
+
+  // =========================================================================
+  // 17. S8-3 OPAQUE Zero-Secret Client State Handle & Wipe Verification in portal.js
+  // =========================================================================
+  {
+    let seenStartSecretCopy = false;
+    let seenFinishArgs = null;
+    let discardedHandles = [];
+    let authSecretBuf = null;
+    let failLoginStart = false;
+    const opqEnv = createDomEnvironment({
+      url: "https://store.example/account?store=demo",
+      htmlDataset: {
+        storeSlug: "demo",
+        privacyTier: "strict",
+        tenantIdHex: vectors.tenant_id_hex,
+        wasmJsPath: "/assets/v0.1.0/sovret_crypto_wasm.js",
+        wasmBinPath: "/assets/v0.1.0/sovret_crypto_wasm_bg.wasm",
+        wasmJsIntegrity: TEST_WASM_JS_SRI,
+        wasmBinIntegrity: TEST_WASM_BIN_SRI,
+      },
+      fetchImpl: async (href, opts) => {
+        if (href.endsWith(".js")) return makeWasmAssetResponse(TEST_WASM_JS_BYTES);
+        if (href.endsWith(".wasm")) return makeWasmAssetResponse(TEST_WASM_BIN_BYTES);
+        if (href.includes("/api/v1/store/auth/me")) {
+          return { ok: false, status: 401, json: async () => ({ detail: "unauthenticated" }) };
+        }
+        if (href.includes("/api/v1/store/auth/opaque/login/start")) {
+          if (failLoginStart) {
+            return { ok: false, status: 429, json: async () => ({ detail: "rate limited" }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ challenge_id: "ch-1", credential_response_hex: "ccdd" }),
+          };
+        }
+        if (href.includes("/api/v1/store/auth/opaque/login/finish")) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        throw new Error("unexpected fetch in section 17: " + href);
+      },
+      wasmFactory: async () => ({
+        default: async () => {},
+        validate_strict_account_id: () => vectors.strict_account_id,
+        derive_strict_session_json: () => vectors.strict_session_json,
+        derive_strict_auth_secret: () => {
+          authSecretBuf = new Uint8Array(32).fill(0x5a);
+          return authSecretBuf;
+        },
+        opaque_login_start: (secretBytes) => {
+          assert.equal(secretBytes instanceof Uint8Array, true);
+          assert.equal(secretBytes.length, 32);
+          return JSON.stringify({ credential_request_hex: "aa11", state_handle: 42 });
+        },
+        opaque_login_finish: (handle, secretBytes, respHex, tid, cid) => {
+          seenFinishArgs = {
+            handle,
+            secretLen: secretBytes?.length,
+            secretAll5a: secretBytes instanceof Uint8Array && secretBytes.every((b) => b === 0x5a),
+            respHex,
+            tid,
+            cidLen: cid?.length,
+          };
+          if ("client_state_hex" in (seenFinishArgs || {})) seenStartSecretCopy = true;
+          return "ff00";
+        },
+        opaque_discard_state: (handle) => {
+          discardedHandles.push(handle);
+        },
+        wipe_bytes: (b) => {
+          b.fill(0);
+        },
+      }),
+    });
+    opqEnv.parseSimpleHtmlInto(
+      opqEnv.document.body,
+      `<div id="sovret-account-root" data-privacy-tier="strict">` +
+        `<div id="sovret-account-guest">` +
+        `<form id="sovret-acct-signin-form"><input data-sovret-field="strict_account_id" value="${vectors.strict_account_id}"><button type="submit">Sign In</button></form>` +
+        `<span id="sovret-acct-signin-status"></span>` +
+        `</div><div id="sovret-account-hub" hidden></div></div>`,
+    );
+    opqEnv.evalScript(jsFiles.portal);
+    await new Promise((r) => setTimeout(r, 25));
+    await opqEnv.document.getElementById("sovret-acct-signin-form").dispatchAsync({ type: "submit", preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(opqEnv.document.getElementById("sovret-acct-signin-status").textContent, "");
+    assert.equal(seenStartSecretCopy, false);
+    assert.deepEqual(seenFinishArgs, {
+      handle: 42,
+      secretLen: 32,
+      secretAll5a: true,
+      respHex: "ccdd",
+      tid: vectors.tenant_id_hex.toLowerCase(),
+      cidLen: 16,
+    });
+    assert.equal(authSecretBuf.every((b) => b === 0), true, "17: strict auth secret buffer wiped after login");
+    assert.deepEqual(discardedHandles, [42], "17: opaque_discard_state invoked in finally");
+
+    // Verify opaque_discard_state + wipe still fire when auth/opaque/login/start fails!
+    failLoginStart = true;
+    discardedHandles = [];
+    await opqEnv.document.getElementById("sovret-acct-signin-form").dispatchAsync({ type: "submit", preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(authSecretBuf.every((b) => b === 0), true, "17: secret wiped on HTTP failure");
+    assert.deepEqual(discardedHandles, [42], "17: opaque_discard_state invoked on HTTP failure");
   }
 
   process.stdout.write(
