@@ -14,7 +14,8 @@ use sovret_verify::{
     compute_sha256_hex, decrypt_merchant_with_recovery_offline, decrypt_private_password_offline,
     decrypt_private_vip_offline, decrypt_strict_offline, extract_origin, fetch_bounded,
     hash_manifest_artifact, parse_checkpoint_json, parse_envelope_kind, parse_privacy_tier,
-    parse_vault_role, run_deterministic_rebuild, verify_sigstore_bundle, verify_skl_document,
+    parse_vault_role, run_deterministic_rebuild, validate_site_crypto_config,
+    verify_sigstore_bundle, verify_skl_document,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -207,6 +208,9 @@ struct SiteArgs {
     url: String,
     #[arg(long)]
     tenant_id: Option<String>,
+    /// Optional expected store privacy tier (`strict`, `enhanced`, or `legacy`) enforced against `<html>` `data-privacy-tier`.
+    #[arg(long)]
+    expected_privacy_tier: Option<String>,
     #[arg(long)]
     pinned_checkpoint: Option<PathBuf>,
     /// Override the embedded Sigstore Public Good trust root (REQUIRES --unsafe-custom-trust-root).
@@ -433,8 +437,14 @@ fn cmd_site(args: &SiteArgs) -> Result<(), VerifyError> {
         !args.skip_immutable_cache_check,
     )?;
 
+    let skl_url = validate_site_crypto_config(
+        &origin,
+        &site_report,
+        args.tenant_id.as_deref(),
+        args.expected_privacy_tier.as_deref(),
+    )?;
+
     if let Some(ref tid) = args.tenant_id {
-        let skl_url = format!("{origin}/.well-known/sovret-skl.json");
         let (_s_hdrs, skl_bytes) = fetch_bounded(&skl_url, args.allow_insecure_http)?;
         let cp = match args.pinned_checkpoint {
             Some(ref p) => {
@@ -444,6 +454,10 @@ fn cmd_site(args: &SiteArgs) -> Result<(), VerifyError> {
             None => None,
         };
         let skl = verify_skl_document(tid, &skl_bytes, cp.as_ref())?;
+        if let Some(ref dom_cp_json) = site_report.html_skl_checkpoint_json {
+            let dom_cp = parse_checkpoint_json(dom_cp_json.as_bytes())?;
+            let _ = verify_skl_document(tid, &skl_bytes, Some(&dom_cp))?;
+        }
         println!(
             "OK: SKL chain verified (latest_seq={}, tip_hash={})",
             skl.latest_seq(),

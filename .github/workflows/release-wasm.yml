@@ -89,6 +89,51 @@ jobs:
             --mount "type=bind,source=${PWD}/dist,target=/out" \
             sovret-wasm-builder:release
 
+      - name: Verify buyer-only WASM exports and checked-in storefront-js parity
+        run: |
+          set -euo pipefail
+          FORBIDDEN_ADMIN_EXPORTS=(
+            "generate_recovery_mnemonic"
+            "generate_recovery_mnemonic_bytes"
+            "validate_recovery_mnemonic"
+            "split_recovery_mnemonic_shamir_json"
+            "combine_shamir_shares_to_mnemonic"
+            "combine_shamir_shares_to_mnemonic_bytes"
+            "generate_staff_keypair_json"
+            "decrypt_rcenc_org_key"
+            "decrypt_rcstr_org_key"
+            "encrypt_rcstr_private_media"
+            "encrypt_private_product_password_js"
+            "encrypt_private_product_vip_js"
+            "sign_skl_entry_json"
+            "wrap_staff_org_key_json"
+            "unwrap_staff_org_key_json"
+            "wrap_recovery_backup_json"
+            "unwrap_recovery_backup_json"
+            "wrap_vip_group_key_json"
+          )
+          for sym in "${FORBIDDEN_ADMIN_EXPORTS[@]}"; do
+            if grep -Eq "(^|[^A-Za-z0-9_])${sym}([^A-Za-z0-9_]|$)" dist/sovret_crypto_wasm.js; then
+              echo "ERROR: forbidden admin-tools export '${sym}' found in dist/sovret_crypto_wasm.js" >&2
+              exit 1
+            fi
+          done
+          if ! grep -Eq '^export function unwrap_vip_group_key_strict_customer\(' dist/sovret_crypto_wasm.js; then
+            echo "ERROR: required buyer export unwrap_vip_group_key_strict_customer missing from dist/sovret_crypto_wasm.js" >&2
+            exit 1
+          fi
+          tmp_js="$(mktemp)"
+          trap 'rm -f "${tmp_js}"' EXIT
+          tr -d '\r' < storefront-js/sovret_crypto_wasm.js > "${tmp_js}"
+          cmp -s "${tmp_js}" dist/sovret_crypto_wasm.js || {
+            echo "ERROR: checked-in storefront-js/sovret_crypto_wasm.js does not match deterministic build" >&2
+            exit 1
+          }
+          cmp -s storefront-js/sovret_crypto_wasm_bg.wasm dist/sovret_crypto_wasm_bg.wasm || {
+            echo "ERROR: checked-in storefront-js/sovret_crypto_wasm_bg.wasm does not match deterministic build" >&2
+            exit 1
+          }
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: deterministic-wasm-dist
@@ -162,6 +207,51 @@ jobs:
               exit 1
             fi
           done
+          FORBIDDEN_ADMIN_EXPORTS=(
+            "generate_recovery_mnemonic"
+            "generate_recovery_mnemonic_bytes"
+            "validate_recovery_mnemonic"
+            "split_recovery_mnemonic_shamir_json"
+            "combine_shamir_shares_to_mnemonic"
+            "combine_shamir_shares_to_mnemonic_bytes"
+            "generate_staff_keypair_json"
+            "decrypt_rcenc_org_key"
+            "decrypt_rcstr_org_key"
+            "encrypt_rcstr_private_media"
+            "encrypt_private_product_password_js"
+            "encrypt_private_product_vip_js"
+            "sign_skl_entry_json"
+            "wrap_staff_org_key_json"
+            "unwrap_staff_org_key_json"
+            "wrap_recovery_backup_json"
+            "unwrap_recovery_backup_json"
+            "wrap_vip_group_key_json"
+          )
+          for sym in "${FORBIDDEN_ADMIN_EXPORTS[@]}"; do
+            if grep -Eq "(^|[^A-Za-z0-9_])${sym}([^A-Za-z0-9_]|$)" dist/sovret_crypto_wasm.js; then
+              echo "ERROR: forbidden admin-tools export '${sym}' found in dist/sovret_crypto_wasm.js" >&2
+              exit 1
+            fi
+          done
+
+      - name: Verify required buyer exports and checked-in storefront-js parity before signing
+        run: |
+          set -euo pipefail
+          if ! grep -Eq '^export function unwrap_vip_group_key_strict_customer\(' dist/sovret_crypto_wasm.js; then
+            echo "ERROR: required buyer export unwrap_vip_group_key_strict_customer missing from dist/sovret_crypto_wasm.js" >&2
+            exit 1
+          fi
+          tmp_js="$(mktemp)"
+          trap 'rm -f "${tmp_js}"' EXIT
+          tr -d '\r' < storefront-js/sovret_crypto_wasm.js > "${tmp_js}"
+          cmp -s "${tmp_js}" dist/sovret_crypto_wasm.js || {
+            echo "ERROR: checked-in storefront-js/sovret_crypto_wasm.js does not match signed dist artifact" >&2
+            exit 1
+          }
+          cmp -s storefront-js/sovret_crypto_wasm_bg.wasm dist/sovret_crypto_wasm_bg.wasm || {
+            echo "ERROR: checked-in storefront-js/sovret_crypto_wasm_bg.wasm does not match signed dist artifact" >&2
+            exit 1
+          }
 
       - name: Install pinned Sigstore Cosign v3 (Rekor v2 + RFC 3161 TSA v0.3 bundle)
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1

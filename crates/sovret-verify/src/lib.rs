@@ -130,9 +130,10 @@ pub use sigstore::{
     verify_sigstore_bundle,
 };
 pub use site_audit::{
-    HeaderMap, MAX_AUDIT_BODY_LEN, SiteAuditReport, VerifiedScriptTag, audit_csp_header,
-    audit_csp_headers, audit_html_scripts, audit_live_site, audit_page_content_type,
-    extract_origin, fetch_bounded, verify_served_artifact,
+    HeaderMap, HtmlAuditReport, MAX_AUDIT_BODY_LEN, SiteAuditReport, VerifiedScriptTag,
+    audit_csp_header, audit_csp_headers, audit_html_page, audit_html_scripts, audit_live_site,
+    audit_page_content_type, audit_page_forbidden_headers, extract_origin, fetch_bounded,
+    validate_site_crypto_config, verify_served_artifact,
 };
 pub use skl_verify::{
     MAX_CHECKPOINT_JSON_LEN, MAX_SKL_JSON_LEN, SklCheckpointJson, SklDocumentJson, SklEntryJson,

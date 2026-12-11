@@ -37,14 +37,15 @@ pub use private_product::{
     decrypt_private_product_vip_fragment, derive_password_kek, encrypt_private_product_password,
     encrypt_private_product_password_with_rng, encrypt_private_product_vip,
     encrypt_private_product_vip_with_rng, extract_password_slot, unwrap_vip_group_key,
-    wrap_vip_group_key, wrap_vip_group_key_with_rng,
+    unwrap_vip_group_key_versioned, wrap_vip_group_key, wrap_vip_group_key_with_rng,
 };
 pub use rcenc::{
-    AEAD_TAG_LEN, CIPHER_SUITE_XWING_XCHACHA20_POLY1305, DecryptedEnvelope, EnvelopeHeader,
-    MAX_RCENC_PAYLOAD_CIPHERTEXT_LEN, MAX_RECIPIENTS, ParsedEnvelope, ParsedRecipientSlot,
-    RCENC_FORMAT_VERSION_V1, RCENC_HEADER_LEN, RCENC_MAGIC, RecipientCredential, RecipientSpec,
-    WRAPPED_DEK_LEN, XCHACHA_NONCE_LEN, build_canonical_aad, decrypt, encrypt, encrypt_with_rng,
-    parse_envelope, parse_envelope_prefix,
+    AEAD_TAG_LEN, CIPHER_SUITE_XWING_XCHACHA20_POLY1305, DEK_COMMIT_LEN, DecryptedEnvelope,
+    EnvelopeHeader, MAX_RCENC_PAYLOAD_CIPHERTEXT_LEN, MAX_RECIPIENTS, ParsedEnvelope,
+    ParsedRecipientSlot, RCENC_FORMAT_VERSION_V1, RCENC_FORMAT_VERSION_V2, RCENC_HEADER_LEN,
+    RCENC_MAGIC, RecipientCredential, RecipientSpec, WRAPPED_DEK_LEN, XCHACHA_NONCE_LEN,
+    build_canonical_aad, build_canonical_aad_v2, decrypt, encrypt, encrypt_v1_with_rng,
+    encrypt_with_rng, is_reserved_key_wrap_domain, parse_envelope, parse_envelope_prefix,
 };
 pub use rcstr::{
     DEFAULT_CHUNK_SIZE, FILE_NONCE_PREFIX_LEN, MAX_CHUNK_INDEX, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE,

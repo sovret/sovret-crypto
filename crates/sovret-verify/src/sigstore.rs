@@ -40,6 +40,13 @@ pub const DEFAULT_SOVRET_SAN_PREFIX: &str =
 const MAX_TRUST_ROOT_JSON_LEN: usize = 2 * 1024 * 1024;
 const MAX_BUNDLE_JSON_LEN: usize = 4 * 1024 * 1024;
 const MAX_MERKLE_PROOF_HASHES: usize = 64;
+const MAX_RFC3161_TIMESTAMPS: usize = 8;
+const MAX_TLOG_ENTRIES: usize = 8;
+const MAX_CMS_CERTS: usize = 16;
+const MAX_CMS_SIGNER_INFOS: usize = 8;
+const MAX_C2SP_ENVELOPE_LEN: usize = 16 * 1024;
+const MAX_C2SP_BODY_LEN: usize = 4 * 1024;
+const MAX_C2SP_SIG_LINES: usize = 16;
 
 const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
@@ -951,12 +958,16 @@ pub fn verify_merkle_inclusion_proof(
 
 /// Strictly verifies a C2SP Signed Note checkpoint against `tlog.origin_host`,
 /// `expected_tree_size`, `expected_root_hash`, 4-byte `tlog.key_id[..4]` hint, and `tlog.public_key`.
+#[allow(clippy::too_many_lines)]
 fn verify_c2sp_checkpoint(
     envelope: &str,
     expected_tree_size: u64,
     expected_root_hash: &[u8; 32],
     tlog: &ParsedTlog,
 ) -> Result<(), VerifyError> {
+    if envelope.len() > MAX_C2SP_ENVELOPE_LEN {
+        return Err(VerifyError::InputTooLarge("C2SP checkpoint envelope"));
+    }
     if envelope.contains('\r') {
         return Err(VerifyError::RekorProofFailed(
             "C2SP checkpoint must use LF line endings (CR forbidden)".to_owned(),
@@ -965,6 +976,9 @@ fn verify_c2sp_checkpoint(
     let (body, sig_block) = envelope.split_once("\n\n").ok_or_else(|| {
         VerifyError::RekorProofFailed("C2SP checkpoint missing blank-line separator".to_owned())
     })?;
+    if body.len() > MAX_C2SP_BODY_LEN {
+        return Err(VerifyError::InputTooLarge("C2SP checkpoint body"));
+    }
     let mut lines = body.split('\n');
     let origin = lines.next().ok_or_else(|| {
         VerifyError::RekorProofFailed("C2SP checkpoint missing origin line".to_owned())
@@ -998,6 +1012,25 @@ fn verify_c2sp_checkpoint(
         return Err(VerifyError::RekorProofFailed(
             "C2SP checkpoint root hash does not match inclusion proof root".to_owned(),
         ));
+    }
+
+    let mut non_empty_sig_lines = 0_usize;
+    let mut total_sig_lines = 0_usize;
+    for raw_sig_line in sig_block.split('\n') {
+        total_sig_lines += 1;
+        if total_sig_lines > MAX_C2SP_SIG_LINES + 2 {
+            return Err(VerifyError::InputTooLarge(
+                "C2SP checkpoint signature block",
+            ));
+        }
+        if !raw_sig_line.is_empty() {
+            non_empty_sig_lines += 1;
+            if non_empty_sig_lines > MAX_C2SP_SIG_LINES {
+                return Err(VerifyError::InputTooLarge(
+                    "C2SP checkpoint signature lines",
+                ));
+            }
+        }
     }
 
     let signed_note_bytes = format!("{body}\n");
@@ -1246,6 +1279,50 @@ fn validate_leaf_constraints(
         )));
     }
     Ok(())
+}
+
+fn verify_ca_chain_structure(ca_chain: &[Certificate]) -> Result<(), VerifyError> {
+    for (idx, ca_cert) in ca_chain.iter().enumerate() {
+        let _ = cert_validity_unix(ca_cert)?;
+        if let Some(parent) = ca_chain.get(idx + 1) {
+            verify_cert_issued_by(ca_cert, parent, idx + 1)?;
+        } else {
+            // Self-signed root CA.
+            verify_cert_issued_by(ca_cert, ca_cert, idx)?;
+        }
+    }
+    Ok(())
+}
+
+/// Cryptographically pre-validates that `leaf` satisfies leaf constraints and chains to a trusted
+/// CA in `cas` (deferring only time-window checks until an authenticated timestamp is established),
+/// blocking forged self-signed leaves from triggering pre-authentication TSA/Rekor work.
+fn prevalidate_leaf_against_cas(
+    leaf: &Certificate,
+    cas: &[ParsedCa],
+    required_eku: ObjectIdentifier,
+    label: &str,
+) -> Result<(), VerifyError> {
+    validate_leaf_constraints(leaf, required_eku, label)?;
+    let _ = cert_validity_unix(leaf)?;
+
+    let mut last_err = format!("no matching {label} CA chain in trust root");
+    for ca in cas {
+        let Some(first_ca) = ca.chain.first() else {
+            continue;
+        };
+        if let Err(e) = verify_cert_issued_by(leaf, first_ca, 0) {
+            last_err = e.to_string();
+            continue;
+        }
+        if let Err(e) = verify_ca_chain_structure(&ca.chain) {
+            last_err = e.to_string();
+            continue;
+        }
+        return Ok(());
+    }
+
+    Err(VerifyError::SigstoreVerificationFailed(last_err))
 }
 
 fn verify_ca_chain_validity(ca_chain: &[Certificate], ts: i64) -> Result<(), VerifyError> {
@@ -2126,22 +2203,37 @@ fn verify_rfc3161_timestamp(
     }
     let mut sd_reader = SliceReader::new(content_info.content.value())
         .map_err(|e| VerifyError::SigstoreVerificationFailed(format!("invalid SignedData: {e}")))?;
-    let (tst_info_der, embedded_certs, signer_infos_raw) = (|| -> Result<_, der::Error> {
-        let _version: u8 = sd_reader.decode()?;
-        let _digest_algs: Any = sd_reader.decode()?;
-        let encap: EncapsulatedContentInfo = sd_reader.decode()?;
+    let (tst_info_der, embedded_certs, signer_infos_raw) = (|| -> Result<_, VerifyError> {
+        let _version: u8 = sd_reader.decode().map_err(|e: der::Error| {
+            VerifyError::SigstoreVerificationFailed(format!("invalid CMS SignedData DER: {e}"))
+        })?;
+        let _digest_algs: Any = sd_reader.decode().map_err(|e: der::Error| {
+            VerifyError::SigstoreVerificationFailed(format!("invalid CMS SignedData DER: {e}"))
+        })?;
+        let encap: EncapsulatedContentInfo = sd_reader.decode().map_err(|e: der::Error| {
+            VerifyError::SigstoreVerificationFailed(format!("invalid CMS SignedData DER: {e}"))
+        })?;
         let mut certs = Vec::new();
         let mut signer_infos_any: Option<Any> = None;
         while !sd_reader.is_finished() {
-            let item: Any = sd_reader.decode()?;
+            let item: Any = sd_reader.decode().map_err(|e: der::Error| {
+                VerifyError::SigstoreVerificationFailed(format!("invalid CMS SignedData DER: {e}"))
+            })?;
             if item.tag()
                 == (Tag::ContextSpecific {
                     constructed: true,
                     number: TagNumber(0),
                 })
             {
-                let mut cert_reader = SliceReader::new(item.value())?;
+                let mut cert_reader = SliceReader::new(item.value()).map_err(|e: der::Error| {
+                    VerifyError::SigstoreVerificationFailed(format!(
+                        "invalid CMS SignedData DER: {e}"
+                    ))
+                })?;
                 while !cert_reader.is_finished() {
+                    if certs.len() >= MAX_CMS_CERTS {
+                        return Err(VerifyError::InputTooLarge("CMS embedded certificates"));
+                    }
                     if let Ok(c) = cert_reader.decode::<Certificate>() {
                         certs.push(c);
                     } else {
@@ -2152,12 +2244,6 @@ fn verify_rfc3161_timestamp(
                 signer_infos_any = Some(item);
             }
         }
-        Ok((encap, certs, signer_infos_any))
-    })()
-    .map_err(|e: der::Error| {
-        VerifyError::SigstoreVerificationFailed(format!("invalid CMS SignedData DER: {e}"))
-    })
-    .and_then(|(encap, certs, si_any)| {
         if encap.e_content_type != OID_ID_CT_TST_INFO {
             return Err(VerifyError::SigstoreVerificationFailed(
                 "SignedData eContentType is not id-ct-TSTInfo".to_owned(),
@@ -2166,11 +2252,11 @@ fn verify_rfc3161_timestamp(
         let e_content = encap.e_content.ok_or_else(|| {
             VerifyError::SigstoreVerificationFailed("SignedData missing TSTInfo".to_owned())
         })?;
-        let si = si_any.ok_or_else(|| {
+        let si = signer_infos_any.ok_or_else(|| {
             VerifyError::SigstoreVerificationFailed("SignedData missing signerInfos".to_owned())
         })?;
         Ok((e_content.as_bytes().to_vec(), certs, si.value().to_vec()))
-    })?;
+    })()?;
 
     let tst = parse_tst_info(&tst_info_der)?;
     let expected_sig_hash = hash_with_oid(tst.imprint.hash_algorithm.oid, artifact_signature)?;
@@ -2185,46 +2271,72 @@ fn verify_rfc3161_timestamp(
         ));
     }
 
-    // Collect candidate TSA signer certs: embedded CMS certs + trusted TSA leaf certs.
-    let mut candidate_signers: Vec<Certificate> = embedded_certs;
-    for tsa in &trust_root.tsas {
-        if let Some(leaf) = tsa.chain.first() {
-            candidate_signers.push(leaf.clone());
-        }
-    }
-
+    // Parse and bound CMS SignerInfos BEFORE running any asymmetric signature verification.
     let mut signer_reader = SliceReader::new(&signer_infos_raw).map_err(|e| {
         VerifyError::SigstoreVerificationFailed(format!("invalid signerInfos: {e}"))
     })?;
+    let mut parsed_signer_infos = Vec::new();
     while !signer_reader.is_finished() {
+        if parsed_signer_infos.len() >= MAX_CMS_SIGNER_INFOS {
+            return Err(VerifyError::InputTooLarge("CMS SignerInfo entries"));
+        }
         let si_any: Any = signer_reader.decode().map_err(|e| {
             VerifyError::SigstoreVerificationFailed(format!("invalid SignerInfo entry: {e}"))
         })?;
         let si_der = si_any
             .to_der()
             .map_err(|e| VerifyError::SigstoreVerificationFailed(e.to_string()))?;
-        let si = parse_signer_info(&si_der)?;
+        parsed_signer_infos.push(parse_signer_info(&si_der)?);
+    }
+    if parsed_signer_infos.is_empty() {
+        return Err(VerifyError::SigstoreVerificationFailed(
+            "CMS SignedData contains zero SignerInfo entries".to_owned(),
+        ));
+    }
+
+    // Pre-validate candidate TSA signer certificates against trusted TSAs and parse their SPKIs
+    // ONCE BEFORE the SignerInfo loop so untrusted embedded certs never trigger ECDSA verifies.
+    let mut seen_cert_ders: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut verified_signer_keys: Vec<ParsedPublicKey> = Vec::new();
+    for cand in embedded_certs
+        .iter()
+        .chain(trust_root.tsas.iter().filter_map(|tsa| tsa.chain.first()))
+    {
+        let Ok(cand_der) = cand.to_der() else {
+            continue;
+        };
+        if !seen_cert_ders.insert(cand_der) {
+            continue;
+        }
+        if verify_tsa_signer_chain(cand, tst.gen_time, trust_root).is_ok()
+            && let Ok(pk) =
+                ParsedPublicKey::from_spki(cand.tbs_certificate().subject_public_key_info())
+        {
+            verified_signer_keys.push(pk);
+        }
+    }
+    if verified_signer_keys.is_empty() {
+        return Err(VerifyError::SigstoreVerificationFailed(
+            "RFC 3161 TSA certificate does not chain to any trusted timestampAuthority".to_owned(),
+        ));
+    }
+
+    for si in &parsed_signer_infos {
         let signed_attrs_set = verify_signed_attrs_and_encode_set(
             &si.signed_attrs_raw_value,
             si.digest_alg.oid,
             &tst_info_der,
         )?;
 
-        for cand in &candidate_signers {
-            let Ok(pk) =
-                ParsedPublicKey::from_spki(cand.tbs_certificate().subject_public_key_info())
-            else {
-                continue;
-            };
+        for pk in &verified_signer_keys {
             if verify_cms_signer_signature(
-                &pk,
+                pk,
                 si.digest_alg.oid,
                 si.sig_alg.oid,
                 &signed_attrs_set,
                 &si.signature,
             )
             .is_ok()
-                && verify_tsa_signer_chain(cand, tst.gen_time, trust_root).is_ok()
             {
                 return Ok(tst.gen_time);
             }
@@ -2663,6 +2775,15 @@ pub fn verify_sigstore_bundle(
     let bundle: SigstoreBundleJson =
         serde_json::from_slice(bundle_json).map_err(|e| VerifyError::InvalidJson(e.to_string()))?;
 
+    if let Some(ref tvd) = bundle.verification_material.timestamp_verification_data
+        && tvd.rfc3161_timestamps.len() > MAX_RFC3161_TIMESTAMPS
+    {
+        return Err(VerifyError::InputTooLarge("Sigstore rfc3161Timestamps"));
+    }
+    if bundle.verification_material.tlog_entries.len() > MAX_TLOG_ENTRIES {
+        return Err(VerifyError::InputTooLarge("Sigstore tlogEntries"));
+    }
+
     if !bundle
         .media_type
         .starts_with("application/vnd.dev.sigstore.bundle")
@@ -2754,6 +2875,10 @@ pub fn verify_sigstore_bundle(
         )));
     }
 
+    // Pre-validate leaf constraints and cryptographic Fulcio CA chain BEFORE touching untrusted
+    // RFC 3161 TSA tokens or Rekor transparency log entries (time window checked after timestamp).
+    prevalidate_leaf_against_cas(&leaf_cert, &trust_root.cas, OID_KP_CODE_SIGNING, "Fulcio")?;
+
     // Verify any RFC 3161 TSA timestamp(s) over `sig_bytes` against trusted TSAs.
     let mut verified_tsa_time: Option<i64> = None;
     if let Some(ref tvd) = bundle.verification_material.timestamp_verification_data {
@@ -2763,9 +2888,13 @@ pub fn verify_sigstore_bundle(
                     "invalid base64 in rfc3161Timestamps".to_owned(),
                 )
             })?;
-            if let Ok(gen_time) = verify_rfc3161_timestamp(&raw_ts, &sig_bytes, trust_root) {
-                verified_tsa_time = Some(gen_time);
-                break;
+            match verify_rfc3161_timestamp(&raw_ts, &sig_bytes, trust_root) {
+                Ok(gen_time) => {
+                    verified_tsa_time = Some(gen_time);
+                    break;
+                }
+                Err(err @ VerifyError::InputTooLarge(_)) => return Err(err),
+                Err(_) => {}
             }
         }
     }
@@ -2789,6 +2918,7 @@ pub fn verify_sigstore_bundle(
             trust_root,
         ) {
             Ok(att) => return Ok(att),
+            Err(err @ VerifyError::InputTooLarge(_)) => return Err(err),
             Err(e) => last_tlog_err = e,
         }
     }

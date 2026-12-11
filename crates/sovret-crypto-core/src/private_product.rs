@@ -841,16 +841,17 @@ pub fn wrap_vip_group_key_with_rng<R: CryptoRng + ?Sized>(
 }
 
 /// Authenticates and unwraps an `RCVIP` v1 VIP group key envelope, verifying exact length,
-/// magic, version, and bound `(tenant_id, vip_group_id, expected_group_key_version)` in constant time.
-pub fn unwrap_vip_group_key(
+/// magic, version, non-zero `group_key_version` (and optional `expected_group_key_version`),
+/// and bound `(tenant_id, vip_group_id)` in constant time.
+pub fn unwrap_vip_group_key_versioned(
     envelope_bytes: &[u8],
     tenant_id: [u8; 16],
     vip_group_id: [u8; 16],
-    expected_group_key_version: u32,
+    expected_group_key_version: Option<u32>,
     privacy_tier: PrivacyTier,
     credential: &RecipientCredential<'_>,
-) -> Result<(XWingSecretKey, XWingPublicKey), CryptoError> {
-    if expected_group_key_version == 0 {
+) -> Result<(u32, XWingSecretKey, XWingPublicKey), CryptoError> {
+    if let Some(0) = expected_group_key_version {
         return Err(CryptoError::InvalidKeyVersion(0));
     }
     let rtype = match credential {
@@ -885,16 +886,44 @@ pub fn unwrap_vip_group_key(
         return Err(CryptoError::InvalidVipKeyPayload);
     }
 
-    let ok = pt[0..5].ct_eq(VIP_KEY_WRAP_MAGIC)
+    let group_key_version = u32::from_be_bytes([pt[38], pt[39], pt[40], pt[41]]);
+    let mut ok = pt[0..5].ct_eq(VIP_KEY_WRAP_MAGIC)
         & pt[5].ct_eq(&VIP_KEY_WRAP_VERSION_V1)
         & pt[6..22].ct_eq(&tenant_id)
-        & pt[22..38].ct_eq(&vip_group_id)
-        & pt[38..42].ct_eq(&expected_group_key_version.to_be_bytes());
+        & pt[22..38].ct_eq(&vip_group_id);
+    if let Some(expected_ver) = expected_group_key_version {
+        ok &= pt[38..42].ct_eq(&expected_ver.to_be_bytes());
+    }
     if !bool::from(ok) {
         return Err(CryptoError::InvalidVipKeyPayload);
     }
+    if group_key_version == 0 {
+        return Err(CryptoError::InvalidKeyVersion(0));
+    }
 
-    XWingSecretKey::from_seed_slice(&pt[42..74])
+    let (sk, pk) = XWingSecretKey::from_seed_slice(&pt[42..74])?;
+    Ok((group_key_version, sk, pk))
+}
+
+/// Authenticates and unwraps an `RCVIP` v1 VIP group key envelope, verifying exact length,
+/// magic, version, and bound `(tenant_id, vip_group_id, expected_group_key_version)` in constant time.
+pub fn unwrap_vip_group_key(
+    envelope_bytes: &[u8],
+    tenant_id: [u8; 16],
+    vip_group_id: [u8; 16],
+    expected_group_key_version: u32,
+    privacy_tier: PrivacyTier,
+    credential: &RecipientCredential<'_>,
+) -> Result<(XWingSecretKey, XWingPublicKey), CryptoError> {
+    let (_ver, sk, pk) = unwrap_vip_group_key_versioned(
+        envelope_bytes,
+        tenant_id,
+        vip_group_id,
+        Some(expected_group_key_version),
+        privacy_tier,
+        credential,
+    )?;
+    Ok((sk, pk))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1021,4 +1050,122 @@ pub fn decrypt_private_product_vip_fragment(
         fragment.key_version(),
         &vip_sk,
     )
+}
+
+#[cfg(test)]
+mod rcvip_inner_tests {
+    use super::*;
+    use crate::StrictAccountId;
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn unwrap_vip_group_key_rejects_forged_inner_magic_version_and_flags() {
+        let tenant_id = [0x31_u8; 16];
+        let vip_group_id = [0x32_u8; 16];
+        let group_key_version = 3_u32;
+        let buyer_vault = StrictAccountId::from_bytes([0x44_u8; 16])
+            .derive_vault(&tenant_id)
+            .ok();
+        let Some(buyer_vault) = buyer_vault else {
+            return;
+        };
+        let wrap_ctx = build_vip_wrap_context(tenant_id, vip_group_id, PrivacyTier::Strict);
+
+        let compressed = encrypt_with_entropy(
+            &mut OsEntropy,
+            &[0x11_u8; VIP_KEY_WRAP_PAYLOAD_LEN],
+            &wrap_ctx,
+            EnvelopeFlags::new(true),
+            &[buyer_vault.recipient_spec(1)],
+        );
+        assert!(compressed.is_ok());
+        if let Ok(wire) = compressed {
+            assert_eq!(
+                unwrap_vip_group_key(
+                    &wire,
+                    tenant_id,
+                    vip_group_id,
+                    group_key_version,
+                    PrivacyTier::Strict,
+                    &buyer_vault.recipient_credential(1),
+                )
+                .err(),
+                Some(CryptoError::UnsupportedFlags(0x01))
+            );
+        }
+
+        let oversized = encrypt_with_entropy(
+            &mut OsEntropy,
+            &[0x11_u8; 200],
+            &wrap_ctx,
+            EnvelopeFlags::default(),
+            &[buyer_vault.recipient_spec(1)],
+        );
+        assert!(oversized.is_ok());
+        if let Ok(wire) = oversized {
+            assert_eq!(
+                unwrap_vip_group_key(
+                    &wire,
+                    tenant_id,
+                    vip_group_id,
+                    group_key_version,
+                    PrivacyTier::Strict,
+                    &buyer_vault.recipient_credential(1),
+                )
+                .err(),
+                Some(CryptoError::InvalidVipKeyPayload)
+            );
+        }
+
+        let mut bad_magic = [0_u8; VIP_KEY_WRAP_PAYLOAD_LEN];
+        bad_magic[0..5].copy_from_slice(b"BAD!!");
+        bad_magic[5] = VIP_KEY_WRAP_VERSION_V1;
+        bad_magic[6..22].copy_from_slice(&tenant_id);
+        bad_magic[22..38].copy_from_slice(&vip_group_id);
+        bad_magic[38..42].copy_from_slice(&group_key_version.to_be_bytes());
+        if let Ok(wire) = encrypt_with_entropy(
+            &mut OsEntropy,
+            &bad_magic,
+            &wrap_ctx,
+            EnvelopeFlags::default(),
+            &[buyer_vault.recipient_spec(1)],
+        ) {
+            assert_eq!(
+                unwrap_vip_group_key(
+                    &wire,
+                    tenant_id,
+                    vip_group_id,
+                    group_key_version,
+                    PrivacyTier::Strict,
+                    &buyer_vault.recipient_credential(1),
+                )
+                .err(),
+                Some(CryptoError::InvalidVipKeyPayload)
+            );
+        }
+
+        let mut bad_ver = bad_magic;
+        bad_ver[0..5].copy_from_slice(VIP_KEY_WRAP_MAGIC);
+        bad_ver[5] = 0x02;
+        if let Ok(wire) = encrypt_with_entropy(
+            &mut OsEntropy,
+            &bad_ver,
+            &wrap_ctx,
+            EnvelopeFlags::default(),
+            &[buyer_vault.recipient_spec(1)],
+        ) {
+            assert_eq!(
+                unwrap_vip_group_key(
+                    &wire,
+                    tenant_id,
+                    vip_group_id,
+                    group_key_version,
+                    PrivacyTier::Strict,
+                    &buyer_vault.recipient_credential(1),
+                )
+                .err(),
+                Some(CryptoError::InvalidVipKeyPayload)
+            );
+        }
+    }
 }

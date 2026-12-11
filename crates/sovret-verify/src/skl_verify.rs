@@ -4,6 +4,7 @@ use sovret_crypto_core::{
     SklCheckpoint, SklEntryV1, VaultRole, VerifiedSkl, XWING_PUBLIC_KEY_LEN, XWingPublicKey,
     verify_skl_chain,
 };
+use subtle::ConstantTimeEq;
 
 use crate::VerifyError;
 
@@ -17,6 +18,8 @@ pub const MAX_CHECKPOINT_JSON_LEN: usize = 16 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct SklDocumentJson {
     pub entries: Vec<SklEntryJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_checkpoint: Option<SklCheckpointJson>,
 }
 
 /// Single JSON-encoded entry in `/.well-known/sovret-skl.json`.
@@ -73,14 +76,7 @@ fn decode_hex_vec(input: &str, expected_bytes: usize, field: &str) -> Result<Vec
     })
 }
 
-/// Parses a JSON-encoded [`SklCheckpoint`], rejecting duplicate keys and unknown fields.
-pub fn parse_checkpoint_json(raw: &[u8]) -> Result<SklCheckpoint, VerifyError> {
-    if raw.len() > MAX_CHECKPOINT_JSON_LEN {
-        return Err(VerifyError::InputTooLarge("SKL checkpoint JSON"));
-    }
-    crate::reject_duplicate_json_keys(raw)?;
-    let parsed: SklCheckpointJson =
-        serde_json::from_slice(raw).map_err(|e| VerifyError::InvalidJson(e.to_string()))?;
+fn parse_checkpoint_struct(parsed: &SklCheckpointJson) -> Result<SklCheckpoint, VerifyError> {
     let entry_hash = decode_hex_exact::<32>(&parsed.entry_hash_hex, "entry_hash_hex")?;
     let id_bytes = decode_hex_exact::<ED25519_PUBLIC_KEY_LEN>(
         &parsed.identity_ed25519_pk_hex,
@@ -93,6 +89,17 @@ pub fn parse_checkpoint_json(raw: &[u8]) -> Result<SklCheckpoint, VerifyError> {
         entry_hash,
         identity_ed25519_pk,
     })
+}
+
+/// Parses a JSON-encoded [`SklCheckpoint`], rejecting duplicate keys and unknown fields.
+pub fn parse_checkpoint_json(raw: &[u8]) -> Result<SklCheckpoint, VerifyError> {
+    if raw.len() > MAX_CHECKPOINT_JSON_LEN {
+        return Err(VerifyError::InputTooLarge("SKL checkpoint JSON"));
+    }
+    crate::reject_duplicate_json_keys(raw)?;
+    let parsed: SklCheckpointJson =
+        serde_json::from_slice(raw).map_err(|e| VerifyError::InvalidJson(e.to_string()))?;
+    parse_checkpoint_struct(&parsed)
 }
 
 /// Parses and cryptographically verifies a `/.well-known/sovret-skl.json` document against
@@ -115,6 +122,11 @@ pub fn verify_skl_document(
             doc.entries.len()
         )));
     }
+
+    let advertised_checkpoint = match doc.latest_checkpoint {
+        Some(ref raw_cp) => Some(parse_checkpoint_struct(raw_cp)?),
+        None => None,
+    };
 
     let mut entries = Vec::with_capacity(doc.entries.len());
     for raw in doc.entries {
@@ -157,8 +169,28 @@ pub fn verify_skl_document(
         entries.push(entry);
     }
 
-    verify_skl_chain(&expected_tenant_id, &entries, pinned_checkpoint)
-        .map_err(|e| VerifyError::SklVerificationFailed(e.to_string()))
+    let verified = verify_skl_chain(&expected_tenant_id, &entries, pinned_checkpoint)
+        .map_err(|e| VerifyError::SklVerificationFailed(e.to_string()))?;
+
+    if let Some(advertised) = advertised_checkpoint {
+        let actual = verified.checkpoint();
+        let matches = advertised
+            .seq
+            .to_be_bytes()
+            .ct_eq(&actual.seq.to_be_bytes())
+            & advertised.entry_hash.ct_eq(&actual.entry_hash)
+            & advertised
+                .identity_ed25519_pk
+                .to_bytes()
+                .ct_eq(&actual.identity_ed25519_pk.to_bytes());
+        if !bool::from(matches) {
+            return Err(VerifyError::SklVerificationFailed(
+                "SKL latest_checkpoint does not match verified chain tip".to_owned(),
+            ));
+        }
+    }
+
+    Ok(verified)
 }
 
 /// Converts a verified [`SklEntryV1`] into its canonical JSON wire entry for fixtures & tooling.

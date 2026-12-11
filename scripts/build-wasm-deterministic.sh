@@ -137,6 +137,65 @@ for fname in "${ALL_ARTIFACTS[@]}"; do
   touch -d "@${SOURCE_DATE_EPOCH}" "${OUT_DIR}/${fname}"
 done
 
+echo "=== Buyer-Only WASM Export & Checked-In Parity Gate ==="
+FORBIDDEN_ADMIN_EXPORTS=(
+  "generate_recovery_mnemonic"
+  "generate_recovery_mnemonic_bytes"
+  "validate_recovery_mnemonic"
+  "split_recovery_mnemonic_shamir_json"
+  "combine_shamir_shares_to_mnemonic"
+  "combine_shamir_shares_to_mnemonic_bytes"
+  "generate_staff_keypair_json"
+  "decrypt_rcenc_org_key"
+  "decrypt_rcstr_org_key"
+  "encrypt_rcstr_private_media"
+  "encrypt_private_product_password_js"
+  "encrypt_private_product_vip_js"
+  "sign_skl_entry_json"
+  "wrap_staff_org_key_json"
+  "unwrap_staff_org_key_json"
+  "wrap_recovery_backup_json"
+  "unwrap_recovery_backup_json"
+  "wrap_vip_group_key_json"
+)
+for sym in "${FORBIDDEN_ADMIN_EXPORTS[@]}"; do
+  if grep -Eq "(^|[^A-Za-z0-9_])${sym}([^A-Za-z0-9_]|$)" "${OUT_DIR}/sovret_crypto_wasm.js"; then
+    echo "FATAL: forbidden admin-tools export '${sym}' leaked into storefront buyer sovret_crypto_wasm.js!" >&2
+    exit 1
+  fi
+done
+REQUIRED_BUYER_EXPORTS=(
+  "protocol_info_json"
+  "verify_skl_json"
+  "encrypt_rcenc_xwing"
+  "decrypt_rcenc_strict_customer"
+  "unwrap_vip_group_key_strict_customer"
+)
+for sym in "${REQUIRED_BUYER_EXPORTS[@]}"; do
+  if ! grep -Eq "^export function ${sym}\(" "${OUT_DIR}/sovret_crypto_wasm.js"; then
+    echo "FATAL: required buyer export '${sym}' missing from built sovret_crypto_wasm.js!" >&2
+    exit 1
+  fi
+done
+if [ "${ALLOW_CHECKED_IN_WASM_DRIFT:-0}" != "1" ]; then
+  if [ ! -f "${SRC_DIR}/storefront-js/sovret_crypto_wasm.js" ] || [ ! -f "${SRC_DIR}/storefront-js/sovret_crypto_wasm_bg.wasm" ]; then
+    echo "FATAL: checked-in storefront-js/sovret_crypto_wasm.{js,wasm} missing!" >&2
+    exit 1
+  fi
+  checked_in_js_norm="$(mktemp)"
+  tr -d '\r' < "${SRC_DIR}/storefront-js/sovret_crypto_wasm.js" > "${checked_in_js_norm}"
+  if ! cmp -s "${checked_in_js_norm}" "${OUT_DIR}/sovret_crypto_wasm.js"; then
+    rm -f "${checked_in_js_norm}"
+    echo "FATAL: checked-in storefront-js/sovret_crypto_wasm.js drifted from deterministic buyer build!" >&2
+    exit 1
+  fi
+  rm -f "${checked_in_js_norm}"
+  if ! cmp -s "${SRC_DIR}/storefront-js/sovret_crypto_wasm_bg.wasm" "${OUT_DIR}/sovret_crypto_wasm_bg.wasm"; then
+    echo "FATAL: checked-in storefront-js/sovret_crypto_wasm_bg.wasm drifted from deterministic buyer build!" >&2
+    exit 1
+  fi
+fi
+
 # Emit canonical sorted release-manifest.json matching `sovret-verify::ReleaseManifestV1`.
 {
   cat <<EOF

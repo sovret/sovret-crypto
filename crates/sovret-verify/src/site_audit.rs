@@ -17,6 +17,7 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const FORBIDDEN_ELEMENTS: &[&str] = &[
     "iframe",
+    "fencedframe",
     "object",
     "embed",
     "applet",
@@ -25,12 +26,38 @@ const FORBIDDEN_ELEMENTS: &[&str] = &[
     "portal",
     "frame",
     "frameset",
+    "template",
     "noscript",
     "noembed",
     "noframes",
     "noframe",
     "xmp",
     "plaintext",
+];
+
+const ALLOWED_CSP_DIRECTIVES: &[&str] = &[
+    "default-src",
+    "script-src",
+    "script-src-elem",
+    "script-src-attr",
+    "style-src",
+    "style-src-elem",
+    "style-src-attr",
+    "img-src",
+    "font-src",
+    "media-src",
+    "connect-src",
+    "object-src",
+    "frame-src",
+    "child-src",
+    "worker-src",
+    "manifest-src",
+    "fenced-frame-src",
+    "base-uri",
+    "form-action",
+    "frame-ancestors",
+    "upgrade-insecure-requests",
+    "block-all-mixed-content",
 ];
 
 const URI_ATTRS: &[&str] = &[
@@ -53,12 +80,28 @@ pub struct VerifiedScriptTag {
     pub integrity: String,
 }
 
+/// Detailed HTML audit report returned by [`audit_html_page`], including verified scripts and
+/// audited `<html>` cryptographic dataset configuration (`data-privacy-tier`, `data-tenant-id-hex`,
+/// `data-store-slug`, `data-skl-checkpoint-json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HtmlAuditReport {
+    pub scripts_verified: Vec<VerifiedScriptTag>,
+    pub html_privacy_tier: Option<String>,
+    pub html_tenant_id_hex: Option<String>,
+    pub html_store_slug: Option<String>,
+    pub html_skl_checkpoint_json: Option<String>,
+}
+
 /// Summary report returned after auditing a live checkout origin's CSP, HTML scripts, and served assets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteAuditReport {
     pub page_url: String,
     pub scripts_verified: Vec<VerifiedScriptTag>,
     pub artifacts_verified: usize,
+    pub html_privacy_tier: Option<String>,
+    pub html_tenant_id_hex: Option<String>,
+    pub html_store_slug: Option<String>,
+    pub html_skl_checkpoint_json: Option<String>,
 }
 
 fn is_allowed_script_src(tokens: &[String], allow_wasm_unsafe_eval: bool) -> bool {
@@ -138,7 +181,31 @@ fn parse_single_csp_policy(policy: &str) -> Result<BTreeMap<String, Vec<String>>
                 "invalid CSP directive name '{name}'"
             )));
         }
+        if matches!(name.as_str(), "report-uri" | "report-to") {
+            return Err(VerifyError::InvalidCsp(format!(
+                "forbidden CSP reporting directive '{name}'"
+            )));
+        }
+        if !ALLOWED_CSP_DIRECTIVES.contains(&name.as_str()) {
+            return Err(VerifyError::InvalidCsp(format!(
+                "unknown or disallowed CSP directive '{name}'"
+            )));
+        }
         let values: Vec<String> = tokens.map(str::to_ascii_lowercase).collect();
+        if matches!(
+            name.as_str(),
+            "upgrade-insecure-requests" | "block-all-mixed-content"
+        ) {
+            if !values.is_empty() {
+                return Err(VerifyError::InvalidCsp(format!(
+                    "valueless CSP directive '{name}' must not take arguments"
+                )));
+            }
+        } else if values.is_empty() {
+            return Err(VerifyError::InvalidCsp(format!(
+                "CSP directive '{name}' must specify at least one source expression"
+            )));
+        }
         if directives.insert(name.clone(), values).is_some() {
             return Err(VerifyError::InvalidCsp(format!(
                 "duplicate CSP directive '{name}' is forbidden"
@@ -156,6 +223,23 @@ fn parse_single_csp_policy(policy: &str) -> Result<BTreeMap<String, Vec<String>>
 /// Evaluates whether a single parsed CSP policy satisfies all strict JS-Proof allowlist invariants.
 #[allow(clippy::too_many_lines)]
 fn check_strict_csp_policy(directives: &BTreeMap<String, Vec<String>>) -> Result<(), VerifyError> {
+    if directives.get("default-src").map(Vec::as_slice) != Some(&["'none'".to_owned()]) {
+        return Err(VerifyError::InvalidCsp(
+            "CSP must explicitly declare default-src 'none'".to_owned(),
+        ));
+    }
+
+    for restricted in ["child-src", "manifest-src", "fenced-frame-src"] {
+        if let Some(vals) = directives.get(restricted)
+            && vals.as_slice() != ["'none'"]
+        {
+            return Err(VerifyError::InvalidCsp(format!(
+                "CSP {restricted} must be strictly 'none', got '{}'",
+                vals.join(" ")
+            )));
+        }
+    }
+
     let script_vals = directives
         .get("script-src")
         .or_else(|| directives.get("default-src"))
@@ -400,17 +484,239 @@ struct OpenRawElement {
     body_start: usize,
 }
 
+struct FormControlInfo {
+    tag: String,
+    input_type: Option<String>,
+    name: Option<String>,
+    has_sovret_field: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormRegion {
+    Header,
+    Footer,
+    Other,
+}
+
+struct ObservedForm {
+    region: FormRegion,
+    has_workflow_form: bool,
+    workflow_form_attr: Option<String>,
+    has_id: bool,
+    has_enctype_or_target: bool,
+    newsletter_attr: Option<String>,
+    role: Option<String>,
+    action: Option<String>,
+    method: Option<String>,
+    controls: Vec<FormControlInfo>,
+}
+
 #[derive(Default)]
 struct HtmlAuditState {
     html_tag_count: usize,
     in_select: bool,
     in_colgroup: bool,
+    header_depth: usize,
+    footer_depth: usize,
+    main_depth: usize,
+    has_private_e2ee_gate: bool,
     wasm_js_path: Option<String>,
     wasm_bin_path: Option<String>,
     wasm_js_integrity: Option<String>,
     wasm_bin_integrity: Option<String>,
+    html_privacy_tier: Option<String>,
+    html_privacy_tier_rank: u8,
+    html_tenant_id_hex: Option<String>,
+    html_store_slug: Option<String>,
+    html_skl_checkpoint_json: Option<String>,
     open_script: Option<OpenScriptTag>,
     open_raw_elem: Option<OpenRawElement>,
+    open_form: Option<ObservedForm>,
+    observed_forms: Vec<ObservedForm>,
+    wasm_form_violations: Vec<String>,
+}
+
+fn trim_ascii_ows(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t'))
+}
+
+fn is_forbidden_html_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0000}'..='\u{0008}'
+            | '\u{000B}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}'
+    )
+}
+
+fn parse_privacy_tier_exact(raw: &str) -> Option<(&'static str, u8)> {
+    if raw.eq_ignore_ascii_case("legacy") {
+        Some(("legacy", 1))
+    } else if raw.eq_ignore_ascii_case("enhanced") {
+        Some(("enhanced", 2))
+    } else if raw.eq_ignore_ascii_case("strict") {
+        Some(("strict", 3))
+    } else {
+        None
+    }
+}
+
+fn is_valid_hex_32(raw: &str) -> bool {
+    raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_store_slug(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_safe_search_action(action: &str) -> bool {
+    if action == "/search" {
+        return true;
+    }
+    let Some(rest) = action.strip_prefix('/') else {
+        return false;
+    };
+    let Some(locale) = rest.strip_suffix("/search") else {
+        return false;
+    };
+    if locale.is_empty() || locale.len() > 24 {
+        return false;
+    }
+    let mut segs = locale.split('-');
+    let Some(first) = segs.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&first.len()) || !first.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    segs.all(|seg| (2..=4).contains(&seg.len()) && seg.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn is_allowed_search_form(form: &ObservedForm, header_only: bool) -> bool {
+    if (header_only && form.region != FormRegion::Header)
+        || form.has_id
+        || form.has_workflow_form
+        || form.has_enctype_or_target
+    {
+        return false;
+    }
+    if form.role.as_deref() != Some("search") {
+        return false;
+    }
+    if !form
+        .method
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("get"))
+    {
+        return false;
+    }
+    if !form.action.as_deref().is_some_and(is_safe_search_action) {
+        return false;
+    }
+    form.controls.iter().all(|ctrl| {
+        if ctrl.has_sovret_field {
+            return false;
+        }
+        match ctrl.tag.as_str() {
+            "input" => match (ctrl.input_type.as_deref(), ctrl.name.as_deref()) {
+                (Some(t), Some("q")) if t.eq_ignore_ascii_case("search") => true,
+                (Some(t), Some(n))
+                    if t.eq_ignore_ascii_case("hidden")
+                        && matches!(n, "store" | "theme" | "theme_preview" | "currency") =>
+                {
+                    true
+                }
+                _ => false,
+            },
+            "button" => ctrl.name.is_none(),
+            _ => false,
+        }
+    })
+}
+
+fn is_allowed_browsing_workflow_form(form: &ObservedForm, html_privacy_tier: Option<&str>) -> bool {
+    if !matches!(html_privacy_tier, Some("enhanced" | "legacy")) {
+        return false;
+    }
+    if !form.has_workflow_form || form.has_id || form.has_enctype_or_target {
+        return false;
+    }
+    if !form
+        .method
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("post"))
+    {
+        return false;
+    }
+    let Some(key) = form.workflow_form_attr.as_deref() else {
+        return false;
+    };
+    if !(1..=64).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return false;
+    }
+    let expected_action = format!("/api/v1/store/actions/{key}");
+    form.action.as_deref() == Some(expected_action.as_str())
+}
+
+fn is_allowed_footer_newsletter_form(form: &ObservedForm, html_privacy_tier: Option<&str>) -> bool {
+    // Never allow cleartext newsletter HTTP forms on Strict (or unspecified) privacy tier pages.
+    if !matches!(html_privacy_tier, Some("enhanced" | "legacy")) {
+        return false;
+    }
+    if form.region != FormRegion::Footer
+        || form.has_id
+        || form.has_workflow_form
+        || form.newsletter_attr.as_deref() != Some("1")
+        || form.has_enctype_or_target
+    {
+        return false;
+    }
+    if !form
+        .method
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("post"))
+    {
+        return false;
+    }
+    if form.action.as_deref() != Some("/api/v1/store/newsletter/subscribe") {
+        return false;
+    }
+    let mut email_inputs = 0_usize;
+    for ctrl in &form.controls {
+        if ctrl.has_sovret_field {
+            return false;
+        }
+        match ctrl.tag.as_str() {
+            "input" => {
+                if ctrl
+                    .input_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("email"))
+                    && ctrl.name.as_deref() == Some("email")
+                {
+                    email_inputs += 1;
+                } else {
+                    return false;
+                }
+            }
+            "button" => {
+                if ctrl.name.is_some() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    email_inputs <= 1
 }
 
 fn check_html_parse_error(err: HtmlError) -> Result<(), VerifyError> {
@@ -429,6 +735,9 @@ fn check_html_parse_error(err: HtmlError) -> Result<(), VerifyError> {
             | HtmlError::EofInScriptHtmlCommentLikeText
             | HtmlError::UnexpectedSolidusInTag
             | HtmlError::UnexpectedNullCharacter
+            | HtmlError::ControlCharacterInInputStream
+            | HtmlError::ControlCharacterReference
+            | HtmlError::NullCharacterReference
     ) {
         return Err(VerifyError::HtmlScriptViolation(format!(
             "forbidden HTML5 tokenizer error (possible smuggling): {err:?}"
@@ -438,60 +747,49 @@ fn check_html_parse_error(err: HtmlError) -> Result<(), VerifyError> {
 }
 
 /// Validates that a checkout page's `Content-Type` header (or `<meta http-equiv="content-type">`)
-/// is strictly `text/html` WITH an explicit `charset=utf-8` parameter, preventing browsers from
-/// falling back to `windows-1252` or alternate charsets (`iso-2022-jp`/`utf-16`) and causing
-/// parser differentials against the verifier's UTF-8 decoder.
+/// is strictly canonical `text/html; charset=utf-8` (case-insensitive MIME/key/value, optional
+/// ASCII spaces/tabs around `;` and `=`, NO quotes, NO extra/unknown parameters, NO duplicate
+/// `charset` parameters), preventing browsers from falling back to `windows-1252` or stateful
+/// encodings (`iso-2022-jp`/`utf-16`) via quoted-parameter `;` smuggling.
 pub fn audit_page_content_type(content_type: Option<&str>) -> Result<(), VerifyError> {
     let ct = content_type.ok_or_else(|| {
         VerifyError::ServedAssetViolation(
             "checkout page missing required Content-Type header".to_owned(),
         )
     })?;
-    let mut parts = ct.split(';');
-    let mime = parts
-        .next()
-        .map(|m| m.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if mime != "text/html" {
+    let Some((raw_mime, raw_param)) = ct.split_once(';') else {
+        return Err(VerifyError::ServedAssetViolation(
+            "checkout page Content-Type must be strictly 'text/html; charset=utf-8'".to_owned(),
+        ));
+    };
+    if raw_param.contains(';') {
+        return Err(VerifyError::ServedAssetViolation(
+            "checkout page Content-Type must not contain extra or duplicate parameters".to_owned(),
+        ));
+    }
+    let mime = trim_ascii_ows(raw_mime);
+    if !mime.eq_ignore_ascii_case("text/html") {
         return Err(VerifyError::ServedAssetViolation(format!(
             "checkout page Content-Type MIME '{mime}' must be strictly 'text/html'"
         )));
     }
-    let mut saw_charset = false;
-    for param in parts {
-        let trimmed = param.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((k, v)) = trimmed.split_once('=') else {
-            return Err(VerifyError::ServedAssetViolation(format!(
-                "malformed Content-Type parameter '{trimmed}'"
-            )));
-        };
-        if k.trim().eq_ignore_ascii_case("charset") {
-            if saw_charset {
-                return Err(VerifyError::ServedAssetViolation(
-                    "duplicate charset parameter in Content-Type".to_owned(),
-                ));
-            }
-            saw_charset = true;
-            let raw_val = v.trim();
-            // Accept only RFC 9110 unquoted token or balanced double-quoted string (reject single quotes).
-            let val = raw_val
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(raw_val);
-            if !val.eq_ignore_ascii_case("utf-8") {
-                return Err(VerifyError::ServedAssetViolation(format!(
-                    "checkout page charset '{val}' must be UTF-8"
-                )));
-            }
-        }
+    let Some((raw_key, raw_val)) = raw_param.split_once('=') else {
+        return Err(VerifyError::ServedAssetViolation(format!(
+            "malformed Content-Type parameter '{}'",
+            trim_ascii_ows(raw_param)
+        )));
+    };
+    if !trim_ascii_ows(raw_key).eq_ignore_ascii_case("charset") {
+        return Err(VerifyError::ServedAssetViolation(format!(
+            "unexpected Content-Type parameter '{}' (only charset=utf-8 is allowed)",
+            trim_ascii_ows(raw_key)
+        )));
     }
-    if !saw_charset {
-        return Err(VerifyError::ServedAssetViolation(
-            "checkout page Content-Type must explicitly declare charset=utf-8".to_owned(),
-        ));
+    let val = trim_ascii_ows(raw_val);
+    if !val.eq_ignore_ascii_case("utf-8") {
+        return Err(VerifyError::ServedAssetViolation(format!(
+            "checkout page charset '{val}' must be unquoted UTF-8"
+        )));
     }
     Ok(())
 }
@@ -501,7 +799,11 @@ fn finalize_script_tag(
     manifest: &ReleaseManifestV1,
 ) -> Result<Option<VerifiedScriptTag>, VerifyError> {
     if let Some(src) = script.src {
-        if !script.body.trim().is_empty() {
+        if !script
+            .body
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C))
+        {
             return Err(VerifyError::HtmlScriptViolation(format!(
                 "<script src=\"{src}\"> must not contain inline body content"
             )));
@@ -525,19 +827,14 @@ fn finalize_script_tag(
                 "<script src=\"{src}\"> missing required SRI integrity attribute"
             ))
         })?;
-        if !bool::from(
-            integrity
-                .trim()
-                .as_bytes()
-                .ct_eq(artifact.sri_sha384.as_bytes()),
-        ) {
+        if !bool::from(integrity.as_bytes().ct_eq(artifact.sri_sha384.as_bytes())) {
             return Err(VerifyError::HtmlScriptViolation(format!(
                 "<script src=\"{src}\"> SRI integrity mismatch"
             )));
         }
         return Ok(Some(VerifiedScriptTag {
             src_path: src,
-            integrity: integrity.trim().to_owned(),
+            integrity,
         }));
     }
 
@@ -545,21 +842,20 @@ fn finalize_script_tag(
     let mime = script
         .script_type
         .as_deref()
-        .map(|t| t.split(';').next().unwrap_or(t).trim().to_ascii_lowercase())
+        .map(|t| {
+            t.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C'))
+                .to_ascii_lowercase()
+        })
         .unwrap_or_default();
     if mime != "application/ld+json" && mime != "application/json" {
         return Err(VerifyError::HtmlScriptViolation(format!(
             "forbidden inline executable <script> (type='{mime}')"
         )));
     }
-    let lower_body = script.body.to_ascii_lowercase();
-    if lower_body.contains("</script")
-        || lower_body.contains("<script")
-        || lower_body.contains("<!--")
-        || lower_body.contains("-->")
-    {
+    if script.body.as_bytes().contains(&b'<') || script.body.contains("-->") {
         return Err(VerifyError::HtmlScriptViolation(
-            "inline JSON script block contains forbidden script/comment delimiter".to_owned(),
+            "inline JSON script block must not contain raw '<' or '-->' (use \\u003c escaping)"
+                .to_owned(),
         ));
     }
     serde_json::from_str::<serde_json::Value>(&script.body).map_err(|_| {
@@ -568,6 +864,49 @@ fn finalize_script_tag(
         ))
     })?;
     Ok(None)
+}
+
+fn verify_wasm_forms(
+    state: &HtmlAuditState,
+    is_checkout_or_portal_page: bool,
+) -> Result<(), VerifyError> {
+    if let Some(first) = state.wasm_form_violations.first() {
+        return Err(VerifyError::HtmlScriptViolation(first.clone()));
+    }
+    let strict_e2ee_surface = is_checkout_or_portal_page || state.has_private_e2ee_gate;
+    for form in &state.observed_forms {
+        if form.has_enctype_or_target {
+            return Err(VerifyError::HtmlScriptViolation(
+                "forbidden enctype/target attribute on <form> on WASM/E2EE page".to_owned(),
+            ));
+        }
+        if form.has_workflow_form {
+            if !strict_e2ee_surface
+                && is_allowed_browsing_workflow_form(form, state.html_privacy_tier.as_deref())
+            {
+                continue;
+            }
+            return Err(VerifyError::HtmlScriptViolation(
+                "forbidden <form data-sovret-workflow-form> on WASM/E2EE page".to_owned(),
+            ));
+        }
+        let is_js_or_dialog_only = form.action.is_none()
+            && match form.method.as_deref() {
+                None => true,
+                Some(m) => m.eq_ignore_ascii_case("dialog"),
+            };
+        if is_js_or_dialog_only
+            || is_allowed_search_form(form, strict_e2ee_surface)
+            || is_allowed_footer_newsletter_form(form, state.html_privacy_tier.as_deref())
+        {
+            continue;
+        }
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "forbidden HTTP-submitting <form> on WASM/E2EE page (action={:?}, method={:?})",
+            form.action, form.method
+        )));
+    }
+    Ok(())
 }
 
 fn verify_wasm_html_dataset(
@@ -671,9 +1010,63 @@ fn verify_wasm_html_dataset(
         )));
     }
 
+    verify_wasm_forms(state, requires_wasm_attrs)?;
+
     Ok(())
 }
 
+fn is_strict_same_origin_relative_path(raw: &str) -> bool {
+    raw.starts_with('/')
+        && !raw.starts_with("//")
+        && !raw
+            .chars()
+            .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+}
+
+fn strip_css_comments(css: &str) -> Result<String, VerifyError> {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("*/") else {
+            return Err(VerifyError::HtmlScriptViolation(
+                "unterminated CSS comment '/*' is forbidden on JS-Proof page".to_owned(),
+            ));
+        };
+        rest = &after_open[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn audit_css_text(css: &str, context: &str) -> Result<(), VerifyError> {
+    if css.contains('\\') {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "forbidden CSS backslash escape inside {context}"
+        )));
+    }
+    let stripped = strip_css_comments(css)?;
+    let lower_raw = css.to_ascii_lowercase();
+    let lower_stripped = stripped.to_ascii_lowercase();
+    for forbidden in [
+        "@font-face",
+        "@import",
+        "url(",
+        "image-set(",
+        "-webkit-image-set(",
+        "expression(",
+    ] {
+        if lower_raw.contains(forbidden) || lower_stripped.contains(forbidden) {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "forbidden CSS exfiltration primitive '{forbidden}' inside {context}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 fn audit_link_tag(
     tag: &html5gum::StartTag<usize>,
     manifest: &ReleaseManifestV1,
@@ -687,22 +1080,119 @@ fn audit_link_tag(
         .split_ascii_whitespace()
         .map(str::to_ascii_lowercase)
         .collect();
-    if rel_tokens.iter().any(|r| r == "import") {
+    if rel_tokens.is_empty() {
         return Err(VerifyError::HtmlScriptViolation(
-            "forbidden <link rel=\"import\"> on JS-Proof page".to_owned(),
+            "<link> missing required rel attribute on JS-Proof page".to_owned(),
         ));
     }
-    let as_val = tag
+
+    let mut has_metadata_rel = false;
+    let mut has_fetch_rel = false;
+    let mut has_icon = false;
+    let mut has_shortcut = false;
+    for tok in &rel_tokens {
+        match tok.as_str() {
+            "canonical" | "alternate" | "prev" | "next" => has_metadata_rel = true,
+            "icon" => {
+                has_fetch_rel = true;
+                has_icon = true;
+            }
+            "shortcut" => {
+                has_fetch_rel = true;
+                has_shortcut = true;
+            }
+            "apple-touch-icon" | "stylesheet" | "preload" | "modulepreload" => {
+                has_fetch_rel = true;
+            }
+            _ => {
+                return Err(VerifyError::HtmlScriptViolation(format!(
+                    "forbidden <link rel=\"{rel_str}\"> relation token '{tok}' on JS-Proof page"
+                )));
+            }
+        }
+    }
+    if has_shortcut && !has_icon {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "forbidden <link rel=\"{rel_str}\"> ('shortcut' is only allowed paired with 'icon')"
+        )));
+    }
+    if has_metadata_rel && has_fetch_rel {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "forbidden mixed metadata and fetch <link rel=\"{rel_str}\"> on JS-Proof page"
+        )));
+    }
+
+    let href_opt = tag
+        .attributes
+        .get(b"href".as_slice())
+        .map(|v| String::from_utf8_lossy(&v.value.0).into_owned())
+        .filter(|s| !s.is_empty());
+
+    if let Some(srcset_v) = tag.attributes.get(b"imagesrcset".as_slice()) {
+        if !has_fetch_rel {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "forbidden imagesrcset attribute on metadata <link rel=\"{rel_str}\">"
+            )));
+        }
+        let srcset = String::from_utf8_lossy(&srcset_v.value.0);
+        let mut saw_candidate = false;
+        for candidate in srcset.split(',') {
+            let trimmed = candidate.trim_matches(|c: char| c.is_ascii_whitespace());
+            if trimmed.is_empty() {
+                return Err(VerifyError::HtmlScriptViolation(format!(
+                    "malformed empty candidate in <link rel=\"{rel_str}\" imagesrcset>"
+                )));
+            }
+            let Some(url_tok) = trimmed.split_ascii_whitespace().next() else {
+                return Err(VerifyError::HtmlScriptViolation(format!(
+                    "malformed candidate in <link rel=\"{rel_str}\" imagesrcset>"
+                )));
+            };
+            if !is_strict_same_origin_relative_path(url_tok) {
+                return Err(VerifyError::HtmlScriptViolation(format!(
+                    "forbidden non-relative URL '{url_tok}' in <link rel=\"{rel_str}\" imagesrcset>"
+                )));
+            }
+            saw_candidate = true;
+        }
+        if !saw_candidate {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "empty imagesrcset attribute on <link rel=\"{rel_str}\">"
+            )));
+        }
+    }
+
+    if has_fetch_rel {
+        let Some(ref href) = href_opt else {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "<link rel=\"{rel_str}\"> missing required href attribute"
+            )));
+        };
+        if !is_strict_same_origin_relative_path(href) {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "forbidden non-relative <link rel=\"{rel_str}\" href=\"{href}\"> (must be same-origin '/...' path)"
+            )));
+        }
+    }
+
+    let as_raw = tag
         .attributes
         .get(b"as".as_slice())
-        .map(|v| {
-            String::from_utf8_lossy(&v.value.0)
-                .trim()
-                .to_ascii_lowercase()
-        })
+        .map(|v| String::from_utf8_lossy(&v.value.0).into_owned());
+    let as_val = as_raw
+        .as_deref()
+        .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let is_modulepreload = rel_tokens.iter().any(|r| r == "modulepreload");
     let is_preload = rel_tokens.iter().any(|r| r == "preload");
+    if (is_modulepreload || is_preload)
+        && let Some(ref raw_as) = as_raw
+        && raw_as.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "forbidden whitespace/control characters in <link rel=\"{rel_str}\" as=\"{raw_as}\">"
+        )));
+    }
     if (is_modulepreload || is_preload)
         && matches!(as_val.as_str(), "worker" | "sharedworker" | "serviceworker")
     {
@@ -716,16 +1206,11 @@ fn audit_link_tag(
         )));
     }
     if is_modulepreload || (is_preload && as_val == "script") {
-        let href = tag
-            .attributes
-            .get(b"href".as_slice())
-            .map(|v| String::from_utf8_lossy(&v.value.0).trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                VerifyError::HtmlScriptViolation(format!(
-                    "<link rel=\"{rel_str}\"> missing required href attribute"
-                ))
-            })?;
+        let href = href_opt.ok_or_else(|| {
+            VerifyError::HtmlScriptViolation(format!(
+                "<link rel=\"{rel_str}\"> missing required href attribute"
+            ))
+        })?;
         let artifact = manifest.find_artifact(&href).ok_or_else(|| {
             VerifyError::HtmlScriptViolation(format!(
                 "unlisted <link rel=\"{rel_str}\" href=\"{href}\"> not declared in release-manifest.json"
@@ -743,7 +1228,7 @@ fn audit_link_tag(
         let integrity = tag
             .attributes
             .get(b"integrity".as_slice())
-            .map(|v| String::from_utf8_lossy(&v.value.0).trim().to_owned())
+            .map(|v| String::from_utf8_lossy(&v.value.0).into_owned())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 VerifyError::HtmlScriptViolation(format!(
@@ -757,6 +1242,95 @@ fn audit_link_tag(
         }
     }
     Ok(())
+}
+
+fn record_form_or_control(
+    tag_name: &str,
+    tag: &html5gum::StartTag<usize>,
+    state: &mut HtmlAuditState,
+) {
+    let get_attr = |name: &[u8]| -> Option<String> {
+        tag.attributes
+            .get(name)
+            .map(|v| String::from_utf8_lossy(&v.value.0).into_owned())
+    };
+    if tag
+        .attributes
+        .contains_key(b"data-encrypted-envelope-hex".as_slice())
+        || tag
+            .attributes
+            .contains_key(b"data-private-envelope-hex".as_slice())
+        || get_attr(b"id").as_deref().is_some_and(|id| {
+            matches!(
+                id,
+                "sovret-private-product-gate" | "sovret-private-blog-gate"
+            )
+        })
+    {
+        state.has_private_e2ee_gate = true;
+    }
+    if tag_name == "form" {
+        if state.open_form.is_some() {
+            state
+                .wasm_form_violations
+                .push("nested <form> element is forbidden on WASM/E2EE page".to_owned());
+            return;
+        }
+        let workflow_form_attr = get_attr(b"data-sovret-workflow-form");
+        let has_workflow_form = workflow_form_attr.is_some();
+        let has_id = tag.attributes.contains_key(b"id".as_slice());
+        let newsletter_attr = get_attr(b"data-sovret-newsletter-form");
+        let has_enctype_or_target = tag.attributes.contains_key(b"enctype".as_slice())
+            || tag.attributes.contains_key(b"target".as_slice());
+        let region = if state.main_depth == 0 && state.header_depth > 0 && state.footer_depth == 0 {
+            FormRegion::Header
+        } else if state.main_depth == 0 && state.footer_depth > 0 && state.header_depth == 0 {
+            FormRegion::Footer
+        } else {
+            FormRegion::Other
+        };
+        let observed = ObservedForm {
+            region,
+            has_workflow_form,
+            workflow_form_attr,
+            has_id,
+            has_enctype_or_target,
+            newsletter_attr,
+            role: get_attr(b"role"),
+            action: get_attr(b"action"),
+            method: get_attr(b"method"),
+            controls: Vec::new(),
+        };
+        if tag.self_closing {
+            state.observed_forms.push(observed);
+        } else {
+            state.open_form = Some(observed);
+        }
+        return;
+    }
+
+    if matches!(tag_name, "input" | "textarea" | "select" | "button") {
+        let name = get_attr(b"name");
+        if matches!(tag_name, "input" | "textarea" | "select")
+            && let Some(ref field_name) = name
+            && matches!(
+                field_name.to_ascii_lowercase().as_str(),
+                "strict_account_id" | "unlock_password" | "portal_token"
+            )
+        {
+            state.wasm_form_violations.push(format!(
+                "forbidden cleartext form field name '{field_name}' on <{tag_name}> on WASM/E2EE page"
+            ));
+        }
+        if let Some(ref mut open_form) = state.open_form {
+            open_form.controls.push(FormControlInfo {
+                tag: tag_name.to_owned(),
+                input_type: get_attr(b"type"),
+                name,
+                has_sovret_field: tag.attributes.contains_key(b"data-sovret-field".as_slice()),
+            });
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -781,6 +1355,15 @@ fn audit_start_tag(
         }
     }
 
+    if !tag.self_closing {
+        match tag_name.as_str() {
+            "header" => state.header_depth = state.header_depth.saturating_add(1),
+            "footer" => state.footer_depth = state.footer_depth.saturating_add(1),
+            "main" => state.main_depth = state.main_depth.saturating_add(1),
+            _ => {}
+        }
+    }
+
     for (raw_k, raw_v) in &tag.attributes {
         let attr_name = String::from_utf8_lossy(&raw_k.0).to_ascii_lowercase();
         let attr_val = String::from_utf8_lossy(&raw_v.value.0);
@@ -790,9 +1373,20 @@ fn audit_start_tag(
                 "forbidden inline handler/srcdoc attribute '{attr_name}' on <{tag_name}>"
             )));
         }
+        if attr_name == "style" {
+            audit_css_text(&attr_val, &format!("<{tag_name} style=...>"))?;
+        }
         if attr_name == "data-sovret-dev-mode" {
             return Err(VerifyError::HtmlScriptViolation(
                 "forbidden data-sovret-dev-mode attribute on JS-Proof page".to_owned(),
+            ));
+        }
+        if matches!(
+            attr_name.as_str(),
+            "formaction" | "formmethod" | "formenctype" | "formtarget"
+        ) {
+            state.wasm_form_violations.push(format!(
+                "forbidden '{attr_name}' attribute on <{tag_name}> on WASM/E2EE page"
             ));
         }
         if attr_name.starts_with("data-wasm-") {
@@ -801,18 +1395,82 @@ fn audit_start_tag(
                     "forbidden '{attr_name}' attribute on non-<html> element <{tag_name}>"
                 )));
             }
-            let trimmed = attr_val.trim().to_owned();
+            let exact_val = attr_val.into_owned();
             match attr_name.as_str() {
-                "data-wasm-js-path" => state.wasm_js_path = Some(trimmed),
-                "data-wasm-bin-path" => state.wasm_bin_path = Some(trimmed),
-                "data-wasm-js-integrity" => state.wasm_js_integrity = Some(trimmed),
-                "data-wasm-bin-integrity" => state.wasm_bin_integrity = Some(trimmed),
+                "data-wasm-js-path" => state.wasm_js_path = Some(exact_val),
+                "data-wasm-bin-path" => state.wasm_bin_path = Some(exact_val),
+                "data-wasm-js-integrity" => state.wasm_js_integrity = Some(exact_val),
+                "data-wasm-bin-integrity" => state.wasm_bin_integrity = Some(exact_val),
                 _ => {
                     return Err(VerifyError::HtmlScriptViolation(format!(
                         "unrecognized WASM dataset attribute '{attr_name}' on <html>"
                     )));
                 }
             }
+            continue;
+        }
+        match attr_name.as_str() {
+            "data-privacy-tier" => {
+                let Some((tier_norm, rank)) = parse_privacy_tier_exact(&attr_val) else {
+                    return Err(VerifyError::HtmlScriptViolation(format!(
+                        "invalid data-privacy-tier=\"{attr_val}\" on <{tag_name}>"
+                    )));
+                };
+                if tag_name == "html" {
+                    state.html_privacy_tier = Some(tier_norm.to_owned());
+                    state.html_privacy_tier_rank = rank;
+                } else if state.html_privacy_tier_rank == 0 || rank < state.html_privacy_tier_rank {
+                    return Err(VerifyError::HtmlScriptViolation(format!(
+                        "conflicting or downgraded data-privacy-tier=\"{attr_val}\" on <{tag_name}>"
+                    )));
+                }
+            }
+            "data-tenant-id-hex" => {
+                if tag_name != "html" {
+                    return Err(VerifyError::HtmlScriptViolation(format!(
+                        "forbidden 'data-tenant-id-hex' attribute on non-<html> element <{tag_name}>"
+                    )));
+                }
+                if !is_valid_hex_32(&attr_val) {
+                    return Err(VerifyError::HtmlScriptViolation(format!(
+                        "invalid <html> data-tenant-id-hex=\"{attr_val}\" (expected 32 hex chars)"
+                    )));
+                }
+                state.html_tenant_id_hex = Some(attr_val.to_ascii_lowercase());
+            }
+            "data-store-slug" => {
+                if tag_name != "html" {
+                    return Err(VerifyError::HtmlScriptViolation(format!(
+                        "forbidden 'data-store-slug' attribute on non-<html> element <{tag_name}>"
+                    )));
+                }
+                if !attr_val.is_empty() {
+                    if !is_valid_store_slug(&attr_val) {
+                        return Err(VerifyError::HtmlScriptViolation(format!(
+                            "invalid <html> data-store-slug=\"{attr_val}\""
+                        )));
+                    }
+                    state.html_store_slug = Some(attr_val.into_owned());
+                }
+                continue;
+            }
+            "data-skl-checkpoint-json" => {
+                if tag_name != "html" {
+                    return Err(VerifyError::HtmlScriptViolation(format!(
+                        "forbidden 'data-skl-checkpoint-json' attribute on non-<html> element <{tag_name}>"
+                    )));
+                }
+                if !attr_val.is_empty() {
+                    crate::skl_verify::parse_checkpoint_json(attr_val.as_bytes()).map_err(|e| {
+                        VerifyError::HtmlScriptViolation(format!(
+                            "invalid <html> data-skl-checkpoint-json: {e}"
+                        ))
+                    })?;
+                    state.html_skl_checkpoint_json = Some(attr_val.into_owned());
+                }
+                continue;
+            }
+            _ => {}
         }
         if URI_ATTRS.contains(&attr_name.as_str()) {
             let norm: String = attr_val
@@ -831,11 +1489,13 @@ fn audit_start_tag(
         }
     }
 
+    record_form_or_control(&tag_name, tag, state);
+
     if tag_name == "base"
         && let Some(href_v) = tag.attributes.get(b"href".as_slice())
     {
         let href_str = String::from_utf8_lossy(&href_v.value.0);
-        if href_str.trim() != "/" {
+        if href_str != "/" {
             return Err(VerifyError::HtmlScriptViolation(format!(
                 "forbidden <base href=\"{href_str}\"> tag"
             )));
@@ -849,7 +1509,7 @@ fn audit_start_tag(
     if tag_name == "meta" {
         if let Some(charset_v) = tag.attributes.get(b"charset".as_slice()) {
             let cs = String::from_utf8_lossy(&charset_v.value.0);
-            if !cs.trim().eq_ignore_ascii_case("utf-8") {
+            if !cs.eq_ignore_ascii_case("utf-8") {
                 return Err(VerifyError::HtmlScriptViolation(format!(
                     "forbidden non-UTF-8 <meta charset=\"{cs}\">"
                 )));
@@ -872,6 +1532,20 @@ fn audit_start_tag(
                         "forbidden <meta http-equiv=\"content-type\">: {e}"
                     ))
                 })?;
+            }
+            if equiv.trim().eq_ignore_ascii_case("x-dns-prefetch-control") {
+                let content_str = tag
+                    .attributes
+                    .get(b"content".as_slice())
+                    .map(|v| String::from_utf8_lossy(&v.value.0).into_owned());
+                if !content_str
+                    .as_deref()
+                    .is_some_and(|c| trim_ascii_ows(c).eq_ignore_ascii_case("off"))
+                {
+                    return Err(VerifyError::HtmlScriptViolation(format!(
+                        "forbidden <meta http-equiv=\"x-dns-prefetch-control\" content={content_str:?}> (only 'off' is allowed)"
+                    )));
+                }
             }
         }
     }
@@ -946,33 +1620,76 @@ fn audit_start_tag(
     Ok(None)
 }
 
+fn audit_end_tag(
+    tag: &html5gum::EndTag<usize>,
+    html: &str,
+    state: &mut HtmlAuditState,
+    manifest: &ReleaseManifestV1,
+    verified_scripts: &mut Vec<VerifiedScriptTag>,
+) -> Result<(), VerifyError> {
+    let tag_name = String::from_utf8_lossy(&tag.name.0).to_ascii_lowercase();
+    match tag_name.as_str() {
+        "select" => state.in_select = false,
+        "colgroup" => state.in_colgroup = false,
+        "header" => state.header_depth = state.header_depth.saturating_sub(1),
+        "footer" => state.footer_depth = state.footer_depth.saturating_sub(1),
+        "main" => state.main_depth = state.main_depth.saturating_sub(1),
+        "form" => {
+            if let Some(form) = state.open_form.take() {
+                state.observed_forms.push(form);
+            }
+        }
+        _ => {}
+    }
+    if let Some(ref raw) = state.open_raw_elem
+        && raw.tag == tag_name
+    {
+        let raw_slice = html
+            .as_bytes()
+            .get(raw.body_start..tag.span.start)
+            .ok_or_else(|| {
+                VerifyError::HtmlScriptViolation(format!("invalid span inside <{}>", raw.tag))
+            })?;
+        if raw_slice.contains(&b'<') {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "forbidden raw '<' character inside <{}> (HTML5 parser differential)",
+                raw.tag
+            )));
+        }
+        if raw.tag == "style" {
+            let css_str = core::str::from_utf8(raw_slice).map_err(|_| {
+                VerifyError::HtmlScriptViolation("non-UTF-8 content inside <style>".to_owned())
+            })?;
+            audit_css_text(css_str, "<style>")?;
+        }
+        state.open_raw_elem = None;
+    }
+    if tag_name == "script"
+        && let Some(script) = state.open_script.take()
+        && let Some(verified) = finalize_script_tag(script, manifest)?
+    {
+        verified_scripts.push(verified);
+    }
+    Ok(())
+}
+
 /// Strictly audits checkout HTML against `manifest` using a context-aware WHATWG HTML5
 /// tokenizer (`html5gum` with explicit context-gated RCDATA/RAWTEXT/ScriptData switching,
-/// never `naively_switch_states(true)`):
-/// - Fails closed on smuggling-relevant HTML5 parse errors (duplicate attrs, abrupt/bang
-///   comments `<!-->`/`--!>`, non-minimal end tags `</script/>`, NUL bytes, EOF in tag/comment).
-/// - Forbids dangerous active and differential elements (`<iframe>`, `<object>`, `<embed>`,
-///   `<applet>`, `<svg>`, `<math>`, `<portal>`, `<frame>`, `<frameset>`, `<noscript>`,
-///   `<noembed>`, `<noframes>`, `<noframe>`, `<xmp>`, `<plaintext>`).
-/// - Rejects `<title>`, `<textarea>`, and `<style>` inside `<select>`/`<colgroup>`, forbids
-///   self-closing syntax on raw/rcdata/script elements, and fails closed if raw source inside
-///   `<title>`, `<textarea>`, or `<style>` contains `<` (eliminating RCDATA/RAWTEXT differentials).
-/// - Audits `<html>` `data-wasm-js-path`, `data-wasm-bin-path`, `data-wasm-js-integrity`, and
-///   `data-wasm-bin-integrity` against `manifest.artifacts` (mandatory when `checkout.js` or
-///   `portal.js` is present or whenever any `data-wasm-*` attribute appears) and forbids
-///   `data-sovret-dev-mode` and duplicate `<html>` tags.
-/// - Rejects ALL inline `on*=` event handlers, `srcdoc`, and `javascript:`/`vbscript:`/`data:`
-///   URI schemes (post-entity-decoding) on URI attributes (`href`, `src`, `action`, `formaction`,
-///   `xlink:href`, `data`, `poster`).
-/// - Rejects `<base href=...>` pointing outside `/` and `<meta http-equiv="refresh">`.
-/// - Enforces ZERO unlisted `<script src="...">` URLs, constant-time SRI match, empty src body,
-///   and strict `serde_json` validation on inline `application/json` / `application/ld+json` blocks.
-pub fn audit_html_scripts(
+/// never `naively_switch_states(true)`), returning verified `<script>` tags plus audited `<html>`
+/// cryptographic configuration (`data-privacy-tier`, `data-tenant-id-hex`, `data-store-slug`,
+/// `data-skl-checkpoint-json`).
+pub fn audit_html_page(
     html: &str,
     manifest: &ReleaseManifestV1,
-) -> Result<Vec<VerifiedScriptTag>, VerifyError> {
+) -> Result<HtmlAuditReport, VerifyError> {
     if html.len() > MAX_AUDIT_BODY_LEN {
         return Err(VerifyError::InputTooLarge("checkout HTML"));
+    }
+    if let Some(bad_ch) = html.chars().find(|&c| is_forbidden_html_control(c)) {
+        return Err(VerifyError::HtmlScriptViolation(format!(
+            "forbidden control character U+{:04X} in HTML input (possible charset/parser desync)",
+            u32::from(bad_ch)
+        )));
     }
     manifest.validate()?;
 
@@ -1005,38 +1722,7 @@ pub fn audit_html_scripts(
                 }
             }
             Token::EndTag(tag) => {
-                let tag_name = String::from_utf8_lossy(&tag.name.0).to_ascii_lowercase();
-                if tag_name == "select" {
-                    state.in_select = false;
-                } else if tag_name == "colgroup" {
-                    state.in_colgroup = false;
-                }
-                if let Some(ref raw) = state.open_raw_elem
-                    && raw.tag == tag_name
-                {
-                    let raw_slice = html
-                        .as_bytes()
-                        .get(raw.body_start..tag.span.start)
-                        .ok_or_else(|| {
-                            VerifyError::HtmlScriptViolation(format!(
-                                "invalid span inside <{}>",
-                                raw.tag
-                            ))
-                        })?;
-                    if raw_slice.contains(&b'<') {
-                        return Err(VerifyError::HtmlScriptViolation(format!(
-                            "forbidden raw '<' character inside <{}> (HTML5 parser differential)",
-                            raw.tag
-                        )));
-                    }
-                    state.open_raw_elem = None;
-                }
-                if tag_name == "script"
-                    && let Some(script) = state.open_script.take()
-                    && let Some(verified) = finalize_script_tag(script, manifest)?
-                {
-                    verified_scripts.push(verified);
-                }
+                audit_end_tag(&tag, html, &mut state, manifest, &mut verified_scripts)?;
             }
             Token::Comment(_) | Token::Doctype(_) | Token::ProcessingInstruction(_) => {}
         }
@@ -1053,10 +1739,27 @@ pub fn audit_html_scripts(
             raw.tag
         )));
     }
+    if let Some(form) = state.open_form.take() {
+        state.observed_forms.push(form);
+    }
 
     verify_wasm_html_dataset(&state, &verified_scripts, manifest)?;
 
-    Ok(verified_scripts)
+    Ok(HtmlAuditReport {
+        scripts_verified: verified_scripts,
+        html_privacy_tier: state.html_privacy_tier,
+        html_tenant_id_hex: state.html_tenant_id_hex,
+        html_store_slug: state.html_store_slug,
+        html_skl_checkpoint_json: state.html_skl_checkpoint_json,
+    })
+}
+
+/// Convenience wrapper over [`audit_html_page`] returning the verified `<script>` tags.
+pub fn audit_html_scripts(
+    html: &str,
+    manifest: &ReleaseManifestV1,
+) -> Result<Vec<VerifiedScriptTag>, VerifyError> {
+    audit_html_page(html, manifest).map(|r| r.scripts_verified)
 }
 
 /// Validates a served JS/WASM artifact's HTTP headers (`Content-Type`, `Cache-Control`) and
@@ -1149,7 +1852,17 @@ pub fn fetch_bounded(
         let name = k.as_str().to_ascii_lowercase();
         let is_security_critical = matches!(
             name.as_str(),
-            "content-type" | "content-security-policy" | "cache-control" | "location"
+            "content-type"
+                | "content-security-policy"
+                | "content-security-policy-report-only"
+                | "cache-control"
+                | "location"
+                | "refresh"
+                | "link"
+                | "speculation-rules"
+                | "reporting-endpoints"
+                | "x-content-type-options"
+                | "x-dns-prefetch-control"
         );
         match v.to_str() {
             Ok(val_str) if val_str.is_ascii() => {
@@ -1284,8 +1997,102 @@ fn single_header<'a>(
     }
 }
 
+/// Rejects dangerous navigation, preload, speculation, or report-only headers on `200 OK`
+/// audited pages (`Refresh`, `Location`, `Link`, `Speculation-Rules`, `Reporting-Endpoints`,
+/// `Content-Security-Policy-Report-Only`) and enforces `X-Content-Type-Options: nosniff` when
+/// that header is present.
+pub fn audit_page_forbidden_headers(headers: &HeaderMap) -> Result<(), VerifyError> {
+    const FORBIDDEN_PAGE_HEADERS: &[&str] = &[
+        "refresh",
+        "location",
+        "link",
+        "speculation-rules",
+        "reporting-endpoints",
+        "content-security-policy-report-only",
+    ];
+    for &forbidden in FORBIDDEN_PAGE_HEADERS {
+        if headers.get(forbidden).is_some_and(|vals| !vals.is_empty()) {
+            return Err(VerifyError::ServedAssetViolation(format!(
+                "audited page sent forbidden HTTP header '{forbidden}'"
+            )));
+        }
+    }
+    if let Some(xcto) = single_header(headers, "x-content-type-options", "checkout page")?
+        && !trim_ascii_ows(xcto).eq_ignore_ascii_case("nosniff")
+    {
+        return Err(VerifyError::ServedAssetViolation(format!(
+            "checkout page X-Content-Type-Options '{xcto}' must be 'nosniff'"
+        )));
+    }
+    if let Some(xdpc) = single_header(headers, "x-dns-prefetch-control", "checkout page")?
+        && !trim_ascii_ows(xdpc).eq_ignore_ascii_case("off")
+    {
+        return Err(VerifyError::ServedAssetViolation(format!(
+            "checkout page X-DNS-Prefetch-Control '{xdpc}' must be 'off'"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates audited `<html>` cryptographic dataset attributes (`data-privacy-tier`,
+/// `data-tenant-id-hex`, `data-store-slug`) against auditor expectations and returns the exact
+/// `/.well-known/sovret-skl.json[?store=<slug>]` URL that `checkout.js`/`portal.js` fetch.
+pub fn validate_site_crypto_config(
+    origin: &str,
+    report: &SiteAuditReport,
+    expected_tenant_id_hex: Option<&str>,
+    expected_privacy_tier: Option<&str>,
+) -> Result<String, VerifyError> {
+    if let Some(exp_tier_raw) = expected_privacy_tier {
+        let Some((exp_tier, _)) = parse_privacy_tier_exact(exp_tier_raw) else {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "invalid --expected-privacy-tier '{exp_tier_raw}' (expected strict, enhanced, or legacy)"
+            )));
+        };
+        let actual_tier = report.html_privacy_tier.as_deref().ok_or_else(|| {
+            VerifyError::HtmlScriptViolation(format!(
+                "audited page missing <html> data-privacy-tier (expected '{exp_tier}')"
+            ))
+        })?;
+        if !actual_tier.eq_ignore_ascii_case(exp_tier) {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "audited page <html> data-privacy-tier='{actual_tier}' does not match expected '{exp_tier}'"
+            )));
+        }
+    }
+
+    if let Some(exp_tid_raw) = expected_tenant_id_hex {
+        if !is_valid_hex_32(exp_tid_raw) {
+            return Err(VerifyError::SklVerificationFailed(
+                "expected tenant_id_hex must be 32 hex characters".to_owned(),
+            ));
+        }
+        if let Some(ref html_tid) = report.html_tenant_id_hex {
+            let exp_norm = exp_tid_raw.to_ascii_lowercase();
+            let actual_norm = html_tid.to_ascii_lowercase();
+            if !bool::from(actual_norm.as_bytes().ct_eq(exp_norm.as_bytes())) {
+                return Err(VerifyError::HtmlScriptViolation(format!(
+                    "audited page <html> data-tenant-id-hex='{actual_norm}' does not match --tenant-id='{exp_norm}'"
+                )));
+            }
+        }
+    }
+
+    if let Some(ref slug) = report.html_store_slug {
+        if !is_valid_store_slug(slug) {
+            return Err(VerifyError::HtmlScriptViolation(format!(
+                "invalid <html> data-store-slug='{slug}'"
+            )));
+        }
+        Ok(format!("{origin}/.well-known/sovret-skl.json?store={slug}"))
+    } else {
+        Ok(format!("{origin}/.well-known/sovret-skl.json"))
+    }
+}
+
 /// Performs a live JS-Proof audit against `page_url` using an already Sigstore-verified
-/// `manifest`: checks HTTP CSP headers, checkout HTML `<script>` tags + SRI, and downloads &
+/// `manifest`: checks HTTP headers (CSP, strict UTF-8 `Content-Type`, forbidden redirect/preload
+/// headers), checkout HTML `<script>` tags + SRI + DOM crypto configuration, and downloads &
 /// hashes every declared manifest artifact from the live origin.
 pub fn audit_live_site(
     page_url: &str,
@@ -1296,6 +2103,8 @@ pub fn audit_live_site(
     manifest.validate()?;
     let origin = extract_origin(page_url)?;
     let (page_headers, page_bytes) = fetch_bounded(page_url, allow_insecure_http)?;
+
+    audit_page_forbidden_headers(&page_headers)?;
 
     let page_ct = single_header(&page_headers, "content-type", "checkout page")?;
     audit_page_content_type(page_ct)?;
@@ -1309,7 +2118,7 @@ pub fn audit_live_site(
     let html = String::from_utf8(page_bytes).map_err(|_| {
         VerifyError::HtmlScriptViolation("checkout HTML response is not valid UTF-8".to_owned())
     })?;
-    let scripts_verified = audit_html_scripts(&html, manifest)?;
+    let html_report = audit_html_page(&html, manifest)?;
 
     for artifact in &manifest.artifacts {
         let asset_url = format!("{origin}{}", artifact.path);
@@ -1327,7 +2136,11 @@ pub fn audit_live_site(
 
     Ok(SiteAuditReport {
         page_url: page_url.to_owned(),
-        scripts_verified,
+        scripts_verified: html_report.scripts_verified,
         artifacts_verified: manifest.artifacts.len(),
+        html_privacy_tier: html_report.html_privacy_tier,
+        html_tenant_id_hex: html_report.html_tenant_id_hex,
+        html_store_slug: html_report.html_store_slug,
+        html_skl_checkpoint_json: html_report.html_skl_checkpoint_json,
     })
 }

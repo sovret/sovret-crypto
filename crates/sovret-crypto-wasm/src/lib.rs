@@ -45,9 +45,11 @@ pub mod api {
         MAX_SKL_ENTRIES, MIN_CHUNK_SIZE, PrivacyTier, RCENC_FORMAT_VERSION_V1,
         RCSTR_FORMAT_VERSION_V1, RcstrDecryptor, RecipientCredential, RecipientSpec, RecipientType,
         SHAMIR_SHARE_VERSION_V1, SKL_ENTRY_VERSION_V1, STAFF_GRANT_VERSION_V1, SklCheckpoint,
-        SklEntryV1, StrictAccountId, VaultRole, VipInviteFragment, XWING_PUBLIC_KEY_LEN,
+        SklEntryV1, StrictAccountId, VIP_KEY_WRAP_MAGIC, VIP_KEY_WRAP_PAYLOAD_LEN,
+        VIP_KEY_WRAP_VERSION_V1, VaultRole, VipInviteFragment, XWING_PUBLIC_KEY_LEN,
         XWingPublicKey, decrypt_private_product_password_with_budget,
-        decrypt_private_product_vip_fragment, encrypt, verify_skl_chain,
+        decrypt_private_product_vip_fragment, encrypt, is_reserved_key_wrap_domain,
+        unwrap_vip_group_key_versioned, verify_skl_chain,
     };
     #[cfg(feature = "admin-tools")]
     use sovret_crypto_core::{
@@ -60,6 +62,7 @@ pub mod api {
         parse_envelope, parse_envelope_prefix, split_recovery_secret, unwrap_recovery_backup,
         unwrap_staff_org_key, wrap_recovery_backup, wrap_staff_org_key, wrap_vip_group_key,
     };
+    use subtle::ConstantTimeEq;
     use zeroize::Zeroizing;
     #[cfg(feature = "admin-tools")]
     use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -203,6 +206,8 @@ pub mod api {
     #[serde(deny_unknown_fields)]
     struct SklDocumentJson {
         entries: Vec<SklEntryJson>,
+        #[serde(default)]
+        latest_checkpoint: Option<SklCheckpointJson>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -758,6 +763,21 @@ pub mod api {
         Ok(Zeroizing::new(keys.auth_secret().as_bytes().to_vec()))
     }
 
+    fn parse_skl_checkpoint_struct(cp: &SklCheckpointJson) -> Result<SklCheckpoint, String> {
+        let entry_hash = decode_hex_exact::<32>(&cp.entry_hash_hex, "entry_hash")?;
+        let id_bytes = decode_hex_exact::<ED25519_PUBLIC_KEY_LEN>(
+            &cp.identity_ed25519_pk_hex,
+            "identity_ed25519_pk",
+        )?;
+        let identity_ed25519_pk =
+            Ed25519VerifyingKey::from_bytes(&id_bytes).map_err(|e| e.to_string())?;
+        Ok(SklCheckpoint {
+            seq: cp.seq,
+            entry_hash,
+            identity_ed25519_pk,
+        })
+    }
+
     /// Verifies a store's `/.well-known/sovret-skl.json` chain and optional pinned checkpoint.
     pub fn verify_skl_json(
         tenant_id_hex: &str,
@@ -775,6 +795,11 @@ pub mod api {
             return Err(String::from("invalid SKL entry count"));
         }
 
+        let advertised_checkpoint = match doc.latest_checkpoint {
+            Some(ref raw_cp) => Some(parse_skl_checkpoint_struct(raw_cp)?),
+            None => None,
+        };
+
         let mut entries = Vec::with_capacity(doc.entries.len());
         for raw in &doc.entries {
             entries.push(parse_skl_entry_json(raw)?);
@@ -788,24 +813,31 @@ pub mod api {
                 reject_duplicate_json_keys(raw_cp)?;
                 let cp: SklCheckpointJson = serde_json::from_str(raw_cp)
                     .map_err(|_| String::from("invalid checkpoint JSON"))?;
-                let entry_hash = decode_hex_exact::<32>(&cp.entry_hash_hex, "entry_hash")?;
-                let id_bytes = decode_hex_exact::<ED25519_PUBLIC_KEY_LEN>(
-                    &cp.identity_ed25519_pk_hex,
-                    "identity_ed25519_pk",
-                )?;
-                let identity_ed25519_pk =
-                    Ed25519VerifyingKey::from_bytes(&id_bytes).map_err(|e| e.to_string())?;
-                Some(SklCheckpoint {
-                    seq: cp.seq,
-                    entry_hash,
-                    identity_ed25519_pk,
-                })
+                Some(parse_skl_checkpoint_struct(&cp)?)
             }
             None => None,
         };
 
         let verified = verify_skl_chain(&tenant_id, &entries, checkpoint.as_ref())
             .map_err(|e| e.to_string())?;
+
+        if let Some(advertised) = advertised_checkpoint {
+            let actual = verified.checkpoint();
+            let matches = advertised
+                .seq
+                .to_be_bytes()
+                .ct_eq(&actual.seq.to_be_bytes())
+                & advertised.entry_hash.ct_eq(&actual.entry_hash)
+                & advertised
+                    .identity_ed25519_pk
+                    .to_bytes()
+                    .ct_eq(&actual.identity_ed25519_pk.to_bytes());
+            if !bool::from(matches) {
+                return Err(String::from(
+                    "SKL latest_checkpoint does not match verified chain tip",
+                ));
+            }
+        }
 
         let map_role = |role: VaultRole| -> Option<ActiveRoleKeyJson> {
             verified
@@ -829,8 +861,8 @@ pub mod api {
         serde_json::to_string(&summary).map_err(|_| String::from("failed to encode SKL summary"))
     }
 
-    /// Encrypts plaintext into an `RCENC` v1 envelope for `1..=8` X-Wing recipients (checkout /
-    /// dual-wrapped Strict orders / portal messages).
+    /// Encrypts plaintext into an `RCENC` envelope for `1..=8` X-Wing recipients (checkout /
+    /// dual-wrapped Strict orders / portal messages). Rejects reserved internal key-wrap domains.
     #[allow(clippy::too_many_arguments)]
     pub fn encrypt_rcenc_xwing(
         plaintext: &[u8],
@@ -850,6 +882,12 @@ pub mod api {
             privacy_tier,
             schema_version,
         )?;
+        if is_reserved_key_wrap_domain(ctx.envelope_kind, ctx.schema_version) {
+            return Err(format!(
+                "reserved internal key-wrap domain ({:?}, 0x{:04x}) is forbidden in encrypt_rcenc_xwing",
+                ctx.envelope_kind, ctx.schema_version
+            ));
+        }
         let parsed_keys = parse_xwing_recipient_items(&raw_recipients, 1, MAX_RECIPIENTS)?;
         let specs = build_xwing_specs(&parsed_keys);
         encrypt(plaintext, &ctx, EnvelopeFlags::default(), &specs).map_err(|e| e.to_string())
@@ -947,7 +985,8 @@ pub mod api {
         decrypt_rcstr_with_credential(stream_bytes, &ctx, &cred)
     }
 
-    /// Decrypts a dual-wrapped Strict customer `RCENC` v1 envelope strictly inside WASM memory.
+    /// Decrypts a dual-wrapped Strict customer `RCENC` envelope strictly inside WASM memory.
+    /// Rejects reserved internal key-wrap domains (`RCVIP`, `RCSKW`, `RCARC`, `RCREC`).
     #[allow(clippy::too_many_arguments)]
     pub fn decrypt_rcenc_strict_customer(
         envelope: &[u8],
@@ -963,6 +1002,11 @@ pub mod api {
         let resource_id = decode_hex_exact::<16>(resource_id_hex, "resource_id")?;
         let kind = EnvelopeKind::from_u8(envelope_kind).map_err(|e| e.to_string())?;
         let tier = PrivacyTier::from_u8(privacy_tier).map_err(|e| e.to_string())?;
+        if is_reserved_key_wrap_domain(kind, schema_version) {
+            return Err(format!(
+                "reserved internal key-wrap domain ({kind:?}, 0x{schema_version:04x}) is forbidden in decrypt_rcenc_strict_customer"
+            ));
+        }
 
         let id = StrictAccountId::parse(account_id).map_err(|e| e.to_string())?;
         let vault = id.derive_vault(&tenant_id).map_err(|e| e.to_string())?;
@@ -977,6 +1021,47 @@ pub mod api {
         let decrypted =
             sovret_crypto_core::decrypt(envelope, &ctx, &cred).map_err(|e| e.to_string())?;
         Ok(decrypted.plaintext)
+    }
+
+    /// Authenticates and unwraps a domain-separated `RCVIP` v1 VIP group key envelope strictly
+    /// inside WASM memory for a Strict buyer account, verifying magic, version, `tenant_id`,
+    /// `vip_group_id`, `expected_privacy_tier`, `flags == 0`, exact length, and valid X-Wing
+    /// keypair derivation before returning the canonical 74-byte `RCVIP` payload as wipeable bytes.
+    pub fn unwrap_vip_group_key_strict_customer(
+        strict_account_id: &str,
+        tenant_id_hex: &str,
+        vip_group_id_hex: &str,
+        expected_privacy_tier: u8,
+        rcvip_envelope_bytes: &[u8],
+        customer_key_version: u32,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        if customer_key_version == 0 {
+            return Err(String::from("invalid customer_key_version: must be >= 1"));
+        }
+        let tenant_id = decode_hex_exact::<16>(tenant_id_hex, "tenant_id")?;
+        let vip_group_id = decode_hex_exact::<16>(vip_group_id_hex, "vip_group_id")?;
+        let tier = PrivacyTier::from_u8(expected_privacy_tier).map_err(|e| e.to_string())?;
+        let id = StrictAccountId::parse(strict_account_id).map_err(|e| e.to_string())?;
+        let vault = id.derive_vault(&tenant_id).map_err(|e| e.to_string())?;
+        let cred = vault.recipient_credential(customer_key_version);
+        let (group_key_version, vip_sk, _vip_pk) = unwrap_vip_group_key_versioned(
+            rcvip_envelope_bytes,
+            tenant_id,
+            vip_group_id,
+            None,
+            tier,
+            &cred,
+        )
+        .map_err(|e| e.to_string())?;
+        let seed = vip_sk.to_seed_bytes();
+        let mut out = Zeroizing::new(Vec::with_capacity(VIP_KEY_WRAP_PAYLOAD_LEN));
+        out.extend_from_slice(VIP_KEY_WRAP_MAGIC);
+        out.push(VIP_KEY_WRAP_VERSION_V1);
+        out.extend_from_slice(&tenant_id);
+        out.extend_from_slice(&vip_group_id);
+        out.extend_from_slice(&group_key_version.to_be_bytes());
+        out.extend_from_slice(seed.as_ref());
+        Ok(out)
     }
 
     /// Decrypts a password-protected Private Product `RCENC` envelope enforcing the stricter
@@ -1170,8 +1255,9 @@ pub mod api {
             .map_err(|_| String::from("failed to encode staff keypair json"))
     }
 
-    /// Decrypts a standalone `RCENC` v1 envelope strictly inside WASM using the store org X-Wing
-    /// private seed (`32 B` hex) and trusted `expected_context_json`.
+    /// Decrypts a standalone `RCENC` envelope strictly inside WASM using the store org X-Wing
+    /// private seed (`32 B` hex) and trusted `expected_context_json`. Rejects reserved internal
+    /// key-wrap domains (`RCVIP`, `RCSKW`, `RCARC`, `RCREC`).
     #[cfg(feature = "admin-tools")]
     pub fn decrypt_rcenc_org_key(
         envelope_bytes: &[u8],
@@ -1186,6 +1272,12 @@ pub mod api {
             raw_ctx.privacy_tier,
             raw_ctx.schema_version,
         )?;
+        if is_reserved_key_wrap_domain(ctx.envelope_kind, ctx.schema_version) {
+            return Err(format!(
+                "reserved internal key-wrap domain ({:?}, 0x{:04x}) is forbidden in decrypt_rcenc_org_key",
+                ctx.envelope_kind, ctx.schema_version
+            ));
+        }
         let org_seed = decode_hex_secret_exact::<XWING_SECRET_SEED_LEN>(org_seed_hex, "org_seed")?;
         let (org_secret, org_public) =
             XWingSecretKey::from_seed_slice(org_seed.as_ref()).map_err(|e| e.to_string())?;
@@ -1994,6 +2086,32 @@ pub fn decrypt_rcenc_strict_customer(
         envelope_kind,
         privacy_tier,
         schema_version,
+        customer_key_version,
+    )
+    .map(unwrap_zeroizing_vec)
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Unwraps a domain-separated `RCVIP` v1 VIP group key envelope for a Strict buyer account,
+/// returning the validated 74-byte `RCVIP` frame as a wipeable `Uint8Array`.
+/// Callers MUST wipe the returned buffer via [`wipe_bytes`] / `buf.fill(0)` immediately after use.
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn unwrap_vip_group_key_strict_customer(
+    strict_account_id: String,
+    tenant_id_hex: &str,
+    vip_group_id_hex: &str,
+    expected_privacy_tier: u8,
+    rcvip_envelope_bytes: &[u8],
+    customer_key_version: u32,
+) -> Result<Vec<u8>, JsValue> {
+    let strict_account_id = zeroize::Zeroizing::new(strict_account_id);
+    api::unwrap_vip_group_key_strict_customer(
+        &strict_account_id,
+        tenant_id_hex,
+        vip_group_id_hex,
+        expected_privacy_tier,
+        rcvip_envelope_bytes,
         customer_key_version,
     )
     .map(unwrap_zeroizing_vec)
@@ -3733,6 +3851,317 @@ mod tests {
         })
         .to_string();
         assert!(api::wrap_vip_group_key_json(&bad_zero_ver).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_skl_json_latest_checkpoint_matching_and_spoof_rejection() -> Result<(), String> {
+        let tenant_id = [0x95_u8; 16];
+        let tenant_hex = hex::encode(tenant_id);
+        let (signing_key, verifying_key) =
+            Ed25519SigningKey::generate().map_err(|e| e.to_string())?;
+        let (_, other_verifying_key) = Ed25519SigningKey::generate().map_err(|e| e.to_string())?;
+        let (_, org_pk) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let e0 = SklEntryV1::sign_genesis(
+            tenant_id,
+            VaultRole::OrgMaster,
+            org_pk,
+            &signing_key,
+            1_795_400_000,
+        )
+        .map_err(|e| e.to_string())?;
+        let entry_val = serde_json::json!({
+            "tenant_id_hex": tenant_hex,
+            "seq": e0.seq(),
+            "vault_role": e0.vault_role().as_u8(),
+            "key_version": e0.key_version(),
+            "xwing_pk_hex": hex::encode(e0.xwing_pk().to_bytes()),
+            "identity_ed25519_pk_hex": hex::encode(e0.identity_ed25519_pk().to_bytes()),
+            "issued_at_unix": e0.issued_at_unix(),
+            "prev_entry_hash_hex": hex::encode(e0.prev_entry_hash()),
+            "signature_hex": hex::encode(e0.signature()),
+            "rotation_cross_signature_hex": null
+        });
+        let tip_hash_hex = hex::encode(e0.entry_hash());
+        let id_pk_hex = hex::encode(verifying_key.to_bytes());
+
+        // (a) Valid SKL document without latest_checkpoint passes.
+        let without_cp = serde_json::json!({ "entries": [&entry_val] }).to_string();
+        assert!(api::verify_skl_json(&tenant_hex, &without_cp, None).is_ok());
+
+        // (b) Valid SKL document with matching latest_checkpoint passes.
+        let with_matching_cp = serde_json::json!({
+            "entries": [&entry_val],
+            "latest_checkpoint": {
+                "seq": 0,
+                "entry_hash_hex": &tip_hash_hex,
+                "identity_ed25519_pk_hex": &id_pk_hex,
+            }
+        })
+        .to_string();
+        assert!(api::verify_skl_json(&tenant_hex, &with_matching_cp, None).is_ok());
+
+        // (c) Spoofed seq, entry_hash_hex, or identity_ed25519_pk_hex in latest_checkpoint MUST FAIL.
+        let mut wrong_hash = e0.entry_hash();
+        wrong_hash[0] ^= 0x01;
+        for spoofed in [
+            serde_json::json!({
+                "entries": [&entry_val],
+                "latest_checkpoint": {
+                    "seq": 1,
+                    "entry_hash_hex": &tip_hash_hex,
+                    "identity_ed25519_pk_hex": &id_pk_hex,
+                }
+            }),
+            serde_json::json!({
+                "entries": [&entry_val],
+                "latest_checkpoint": {
+                    "seq": 0,
+                    "entry_hash_hex": hex::encode(wrong_hash),
+                    "identity_ed25519_pk_hex": &id_pk_hex,
+                }
+            }),
+            serde_json::json!({
+                "entries": [&entry_val],
+                "latest_checkpoint": {
+                    "seq": 0,
+                    "entry_hash_hex": &tip_hash_hex,
+                    "identity_ed25519_pk_hex": hex::encode(other_verifying_key.to_bytes()),
+                }
+            }),
+            serde_json::json!({
+                "entries": [&entry_val],
+                "unexpected_field": true
+            }),
+        ] {
+            assert!(
+                api::verify_skl_json(&tenant_hex, &spoofed.to_string(), None).is_err(),
+                "expected reject for spoofed/invalid SKL JSON: {spoofed}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn f18_wasm_rejects_reserved_key_wrap_domains_and_unwraps_rcvip_strict_customer()
+    -> Result<(), String> {
+        let tenant_id = [0xA1_u8; 16];
+        let tenant_hex = hex::encode(tenant_id);
+        let vip_group_id = [0xA2_u8; 16];
+        let vip_group_hex = hex::encode(vip_group_id);
+
+        let account_id = api::generate_strict_account_id()?;
+        let parsed_id = StrictAccountId::parse(&account_id).map_err(|e| e.to_string())?;
+        let vault = parsed_id
+            .derive_vault(&tenant_id)
+            .map_err(|e| e.to_string())?;
+        let customer_recipients_json = serde_json::json!([{
+            "recipient_type": RecipientType::XWingCustomerVault.as_u8(),
+            "key_id_hex": hex::encode(vault.xwing_public().key_id()),
+            "key_version": 1,
+            "xwing_public_key_hex": hex::encode(vault.xwing_public().to_bytes()),
+        }])
+        .to_string();
+
+        // 1. Generic encrypt_rcenc_xwing and decrypt_rcenc_strict_customer reject all reserved
+        //    key-wrap domains: (PrivateProduct, 0x8001), (StaffKeyWrap, 1|2), (RecoveryBackup, 1).
+        for (kind, sv) in [
+            (EnvelopeKind::PrivateProduct, 0x8001_u16),
+            (EnvelopeKind::StaffKeyWrap, 1_u16),
+            (EnvelopeKind::StaffKeyWrap, 2_u16),
+            (EnvelopeKind::RecoveryBackup, 1_u16),
+        ] {
+            assert!(
+                api::encrypt_rcenc_xwing(
+                    b"secret",
+                    &tenant_hex,
+                    &vip_group_hex,
+                    kind.as_u8(),
+                    PrivacyTier::Strict.as_u8(),
+                    sv,
+                    &customer_recipients_json,
+                )
+                .is_err(),
+                "encrypt_rcenc_xwing must reject reserved ({kind:?}, 0x{sv:04x})"
+            );
+            assert!(
+                api::decrypt_rcenc_strict_customer(
+                    b"not-even-parsed",
+                    &account_id,
+                    &tenant_hex,
+                    &vip_group_hex,
+                    kind.as_u8(),
+                    PrivacyTier::Strict.as_u8(),
+                    sv,
+                    1,
+                )
+                .is_err(),
+                "decrypt_rcenc_strict_customer must reject reserved ({kind:?}, 0x{sv:04x})"
+            );
+        }
+
+        // 2. (StaffKeyWrap, 3) MUST remain allowed (used for personal staff vault wraps).
+        let personal_ct = api::encrypt_rcenc_xwing(
+            b"personal-staff-wrap-v3",
+            &tenant_hex,
+            &vip_group_hex,
+            EnvelopeKind::StaffKeyWrap.as_u8(),
+            PrivacyTier::Strict.as_u8(),
+            3,
+            &customer_recipients_json,
+        )?;
+        let personal_decrypted = api::decrypt_rcenc_strict_customer(
+            &personal_ct,
+            &account_id,
+            &tenant_hex,
+            &vip_group_hex,
+            EnvelopeKind::StaffKeyWrap.as_u8(),
+            PrivacyTier::Strict.as_u8(),
+            3,
+            1,
+        )?;
+        assert_eq!(personal_decrypted.as_slice(), b"personal-staff-wrap-v3");
+
+        // 3. Dedicated buyer-surface unwrap_vip_group_key_strict_customer unwraps real RCVIP
+        //    envelopes and enforces tier, tenant, group, and version bindings.
+        let (vip_sk, _vip_pk) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+        let rcvip_wire = sovret_crypto_core::wrap_vip_group_key(
+            tenant_id,
+            vip_group_id,
+            5,
+            PrivacyTier::Strict,
+            &vip_sk,
+            &[vault.recipient_spec(1)],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Generic decrypt_rcenc_strict_customer refuses (PrivateProduct, 0x8001) on real RCVIP.
+        assert!(
+            api::decrypt_rcenc_strict_customer(
+                &rcvip_wire,
+                &account_id,
+                &tenant_hex,
+                &vip_group_hex,
+                EnvelopeKind::PrivateProduct.as_u8(),
+                PrivacyTier::Strict.as_u8(),
+                0x8001,
+                1,
+            )
+            .is_err()
+        );
+
+        let unwrapped = api::unwrap_vip_group_key_strict_customer(
+            &account_id,
+            &tenant_hex,
+            &vip_group_hex,
+            PrivacyTier::Strict.as_u8(),
+            &rcvip_wire,
+            1,
+        )?;
+        assert_eq!(
+            unwrapped.len(),
+            sovret_crypto_core::VIP_KEY_WRAP_PAYLOAD_LEN
+        );
+        assert_eq!(&unwrapped[0..5], sovret_crypto_core::VIP_KEY_WRAP_MAGIC);
+        assert_eq!(unwrapped[5], sovret_crypto_core::VIP_KEY_WRAP_VERSION_V1);
+        assert_eq!(&unwrapped[6..22], &tenant_id);
+        assert_eq!(&unwrapped[22..38], &vip_group_id);
+        assert_eq!(&unwrapped[38..42], &5_u32.to_be_bytes());
+        assert_eq!(&unwrapped[42..74], vip_sk.to_seed_bytes().as_ref());
+
+        // Wrong privacy tier, wrong vip_group_id, or zero customer_key_version MUST fail.
+        assert!(
+            api::unwrap_vip_group_key_strict_customer(
+                &account_id,
+                &tenant_hex,
+                &vip_group_hex,
+                PrivacyTier::Enhanced.as_u8(),
+                &rcvip_wire,
+                1,
+            )
+            .is_err()
+        );
+        assert!(
+            api::unwrap_vip_group_key_strict_customer(
+                &account_id,
+                &tenant_hex,
+                &hex::encode([0xFF_u8; 16]),
+                PrivacyTier::Strict.as_u8(),
+                &rcvip_wire,
+                1,
+            )
+            .is_err()
+        );
+        assert!(
+            api::unwrap_vip_group_key_strict_customer(
+                &account_id,
+                &tenant_hex,
+                &vip_group_hex,
+                PrivacyTier::Strict.as_u8(),
+                &rcvip_wire,
+                0,
+            )
+            .is_err()
+        );
+
+        #[cfg(feature = "admin-tools")]
+        {
+            let (org_sk, org_pk) = XWingSecretKey::generate().map_err(|e| e.to_string())?;
+            let org_seed_hex = hex::encode(org_sk.to_seed_bytes().as_ref());
+            for (kind, sv) in [
+                (EnvelopeKind::PrivateProduct, 0x8001_u16),
+                (EnvelopeKind::StaffKeyWrap, 1_u16),
+                (EnvelopeKind::StaffKeyWrap, 2_u16),
+                (EnvelopeKind::RecoveryBackup, 1_u16),
+            ] {
+                let ctx_json = serde_json::json!({
+                    "tenant_id_hex": tenant_hex,
+                    "resource_id_hex": vip_group_hex,
+                    "envelope_kind": kind.as_u8(),
+                    "privacy_tier": PrivacyTier::Strict.as_u8(),
+                    "schema_version": sv,
+                    "key_version": 1,
+                })
+                .to_string();
+                assert!(
+                    api::decrypt_rcenc_org_key(&rcvip_wire, &org_seed_hex, &ctx_json).is_err(),
+                    "decrypt_rcenc_org_key must reject reserved ({kind:?}, 0x{sv:04x})"
+                );
+            }
+
+            // (StaffKeyWrap, 3) still decrypts cleanly with decrypt_rcenc_org_key.
+            let org_recipients_json = serde_json::json!([{
+                "recipient_type": RecipientType::XWingOrgKey.as_u8(),
+                "key_id_hex": hex::encode(org_pk.key_id()),
+                "key_version": 1,
+                "xwing_public_key_hex": hex::encode(org_pk.to_bytes()),
+            }])
+            .to_string();
+            let staff_v3_ct = api::encrypt_rcenc_xwing(
+                b"org-staff-v3",
+                &tenant_hex,
+                &vip_group_hex,
+                EnvelopeKind::StaffKeyWrap.as_u8(),
+                PrivacyTier::Strict.as_u8(),
+                3,
+                &org_recipients_json,
+            )?;
+            let v3_ctx_json = serde_json::json!({
+                "tenant_id_hex": tenant_hex,
+                "resource_id_hex": vip_group_hex,
+                "envelope_kind": EnvelopeKind::StaffKeyWrap.as_u8(),
+                "privacy_tier": PrivacyTier::Strict.as_u8(),
+                "schema_version": 3,
+                "key_version": 1,
+            })
+            .to_string();
+            let staff_v3_pt =
+                api::decrypt_rcenc_org_key(&staff_v3_ct, &org_seed_hex, &v3_ctx_json)?;
+            assert_eq!(staff_v3_pt.as_slice(), b"org-staff-v3");
+        }
+
         Ok(())
     }
 }

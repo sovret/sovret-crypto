@@ -49,6 +49,19 @@ impl<R: CryptoRng + ?Sized> EntropySource for RngEntropy<'_, R> {
     }
 }
 
+/// Checks that a 32-byte little-endian Curve25519 u-coordinate is strictly canonical
+/// (`0 <= u < 2^255 - 19`, with bit 255 clear).
+///
+/// Rejects bit-255-flipped aliases and non-canonical `u >= 2^255 - 19` encodings that would
+/// otherwise hash to distinct `BLAKE3` `key_id` values while representing the same Curve25519
+/// point (and same X25519 shared secret).
+fn is_canonical_x25519_u(x_bytes: &[u8; 32]) -> bool {
+    if (x_bytes[31] & 0x80) != 0 {
+        return false;
+    }
+    !(x_bytes[31] == 0x7F && x_bytes[1..31] == [0xFF; 30] && x_bytes[0] >= 0xED)
+}
+
 /// Checks in constant time that a 32-byte Curve25519 u-coordinate is NOT a low-order point
 /// (order 1, 2, 4, or 8 on Curve25519 or its quadratic twist, including non-canonical `u >= p`).
 ///
@@ -70,7 +83,8 @@ pub struct XWingPublicKey {
 }
 
 impl XWingPublicKey {
-    /// Parses a 1,216-byte X-Wing encapsulation key, rejecting malformed ML-KEM keys and
+    /// Parses a 1,216-byte X-Wing encapsulation key, rejecting malformed ML-KEM keys,
+    /// non-canonical Curve25519 encodings (`bit 255 != 0` or `u >= 2^255 - 19`), and
     /// low-order / non-contributory Curve25519 public keys.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         let pk = EncapsulationKey::try_from(bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
@@ -78,7 +92,7 @@ impl XWingPublicKey {
             .get(XWING_X25519_PK_OFFSET..XWING_PUBLIC_KEY_LEN)
             .and_then(|s| s.try_into().ok())
             .ok_or(CryptoError::InvalidPublicKey)?;
-        if !is_contributory_x25519_pk(x_bytes) {
+        if !is_canonical_x25519_u(&x_bytes) || !is_contributory_x25519_pk(x_bytes) {
             return Err(CryptoError::InvalidPublicKey);
         }
         Ok(Self {

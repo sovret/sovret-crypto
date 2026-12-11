@@ -4,7 +4,7 @@ Repository: `sovret/sovret-crypto` (Public, AGPL-3.0, `#![forbid(unsafe_code)]`,
 
 ---
 
-## 1. Canonical Binary Envelope (`RCENC` v1)
+## 1. Canonical Binary Envelope (`RCENC` v1 / Key-Committing v2)
 
 Fixed big-endian binary framing eliminates JSON canonicalization bugs across native Rust and browser WASM.
 
@@ -12,7 +12,8 @@ Fixed big-endian binary framing eliminates JSON canonicalization bugs across nat
 +-------------------------------------------------------------------+
 | HEADER (10 bytes fixed)                                           |
 |   magic           [5B] : "RCENC" (0x52 0x43 0x45 0x4E 0x43)       |
-|   format_version  [1B] : 0x01                                     |
+|   format_version  [1B] : 0x01 = single-recipient / RCSTR / legacy |
+|                          0x02 = key-committing multi-recipient    |
 |   cipher_suite    [1B] : 0x01 = X-Wing(ML-KEM-768+X25519)         |
 |                                 + XChaCha20-Poly1305              |
 |   envelope_kind   [1B] : 0x01 = OrderFulfillment                  |
@@ -44,16 +45,25 @@ Fixed big-endian binary framing eliminates JSON canonicalization bugs across nat
 +-------------------------------------------------------------------+
 | PAYLOAD BLOCK                                                     |
 |   payload_nonce  [24B] : CSPRNG XChaCha20 nonce                   |
+|   dek_commit     [32B] : (v2 ONLY, format_version = 0x02)         |
+|                          HKDF-SHA256(DEK, payload_nonce,          |
+|                                      "sovret-v2-dek-commit")      |
 |   ciphertext_len  [4B] : u32 BE                                   |
-|   ciphertext      [MB] : AEAD(DEK[32], payload_nonce, plaintext,  |
-|                               canonical_aad) -> CT + 16B tag      |
+|   ciphertext      [MB] : v1: AEAD(DEK[32], payload_nonce, pt,     |
+|                                   canonical_aad) -> CT + 16B tag  |
+|                          v2: AEAD(payload_key[32], payload_nonce, |
+|                                   pt, canonical_aad || dek_commit)|
 +-------------------------------------------------------------------+
 ```
 
-### Key Derivation & Canonical AAD
+### Key Derivation, Key Commitment (`RCENC` v2) & Canonical AAD
 - `wrap_key = HKDF-SHA256(ikm = shared_secret_32B, salt = key_id || key_version, info = "sovret-v1-dek-wrap")`
 - `slot_aad = header[0..10] || recipient_type || key_id || key_version`
-- `canonical_aad` (recomputed independently on encrypt & decrypt; never trusted from wire):
+- **Multi-Recipient Key Commitment (`RCENC` v2, `format_version = 0x02`):** Standalone multi-recipient envelopes (`recipient_count > 1`, `flags.rcstr_header == false`) emit `format_version = 0x02` by default (while single-recipient envelopes, `RCSKW`/`RCARC`/`RCREC`, and `RCSTR` headers remain `0x01`, and decoders preserve read-only backward compatibility for `0x01`):
+  - `payload_key = HKDF-SHA256(ikm = DEK[32B], salt = payload_nonce[24B], info = "sovret-v2-payload-key")`
+  - `dek_commit  = HKDF-SHA256(ikm = DEK[32B], salt = payload_nonce[24B], info = "sovret-v2-dek-commit")`
+  - Decryption of `0x02` recomputes `(payload_key, expected_commit)` from `(unwrapped_DEK, payload_nonce)` and verifies `expected_commit.ct_eq(&wire_dek_commit)` in constant time BEFORE decrypting with `payload_key` and `canonical_aad_v2 = canonical_aad || dek_commit` (`113 B`), defeating Invisible Salamanders cross-recipient plaintext equivocation.
+- `canonical_aad` (`81 B` for v1; `113 B` with `|| dek_commit[32B]` for v2; recomputed independently on encrypt & decrypt; never trusted from wire):
   ```text
   "sovret-v1-aad"
   || envelope_kind [1B]
@@ -62,8 +72,11 @@ Fixed big-endian binary framing eliminates JSON canonicalization bugs across nat
   || privacy_tier  [1B: 1=Legacy, 2=Enhanced, 3=Strict]
   || schema_ver    [2B u16 BE]
   || BLAKE3(raw_header_and_all_recipient_slots) [32B]
+  [|| dek_commit   [32B]  (format_version = 0x02 ONLY)]
   ```
-- Binding `BLAKE3(header + all recipient slots)` into `canonical_aad` defeats recipient-slot stripping, cipher-suite downgrade, and cross-tenant/cross-order ciphertext replay.
+- Binding `BLAKE3(header + all recipient slots)` into `canonical_aad` defeats recipient-slot stripping, cipher-suite/version downgrade, and cross-tenant/cross-order ciphertext replay.
+- **Reserved Internal Key-Wrap Domain Separation:** Standalone `rcenc::encrypt` / `rcenc::decrypt` and generic WASM `encrypt_rcenc_xwing` / `decrypt_rcenc_strict_customer` / `decrypt_rcenc_org_key` reject reserved internal key-wrapping `(envelope_kind, schema_ver)` pairs: `(PrivateProduct=0x04, 0x8001)` (`RCVIP`), `(StaffKeyWrap=0x05, 1|2)` (`RCSKW`/`RCARC`), and `(RecoveryBackup=0x06, 1)` (`RCREC`), forcing callers to use dedicated domain-validating wrappers (`unwrap_vip_group_key*`, `unwrap_staff_org_key`, `unwrap_archived_org_key`, `unwrap_recovery_backup`). `(StaffKeyWrap=0x05, 3)` remains permitted for personal staff vault wraps.
+- **Canonical X25519 Key Validation:** `XWingPublicKey::from_bytes` rejects non-canonical Curve25519 u-coordinates (`bit 255 != 0` or `u >= 2^255 - 19`) in addition to low-order / non-contributory points, guaranteeing unique canonical `BLAKE3` `key_id` values.
 
 ---
 
@@ -158,7 +171,7 @@ Fixed big-endian binary framing eliminates JSON canonicalization bugs across nat
 
 ## 6. Deterministic WASM Build & Rekor v2 JS-Proof (`/.well-known/sovret-manifest.json`)
 
-- **Buyer vs. Admin WASM Feature Split (`sovret-crypto-wasm`):** Default buyer builds compile ONLY the 14 storefront/buyer exports (excluding `bip39_wordlist`, Shamir, and Ed25519 staff signing to keep Brotli browsing assets `<= 20 KB`); merchant/admin-only WASM exports sit behind `--features admin-tools` (+18 exports). All secret buffers are explicitly zeroized across the WASM FFI boundary.
+- **Buyer vs. Admin WASM Feature Split (`sovret-crypto-wasm`):** Default buyer builds compile ONLY the 15 storefront/buyer exports (including dedicated `unwrap_vip_group_key_strict_customer`, excluding `bip39_wordlist`, Shamir, and Ed25519 staff signing to keep Brotli browsing assets `<= 20 KB`); merchant/admin-only WASM exports sit behind `--features admin-tools` (+18 exports). All secret buffers are explicitly zeroized across the WASM FFI boundary.
 - **Digest-Pinned Builder (`builder/Dockerfile.wasm` + `scripts/build-wasm-deterministic.sh`):**
   - Non-root (`USER builder`) image pinned by exact SHA-256 digest (`rust:1.97.1-slim-bookworm@sha256:39f68a3e...46f1b`), pinned `rust-toolchain.toml` (`1.97.1`), `Cargo.lock` (`--locked`), SHA-256-verified `wasm-bindgen-cli` (`0.2.130`), and SHA-256-verified `binaryen` (`version_133`, `wasm-opt -Oz --strip-debug --strip-producers --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int`).
   - `RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$WORK=/src --remap-path-prefix=$CARGO_HOME=/cargo -C debuginfo=0 -C strip=none"` (keeping `target_features` intact for `wasm-bindgen`, with `wasm-opt` stripping debug and producer custom sections afterwards), fixed `SOURCE_DATE_EPOCH`, `TZ=UTC`, `LC_ALL=C.UTF-8`, `CARGO_INCREMENTAL=0`.

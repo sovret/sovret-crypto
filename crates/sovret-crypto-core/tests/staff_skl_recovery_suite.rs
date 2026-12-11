@@ -325,13 +325,37 @@ fn staff_grant_wrap_rotation_archive_and_tamper_defenses() -> Result<(), Box<dyn
         Some(CryptoError::InvalidStaffKeyPayload)
     );
 
-    // Attack 4: Multi-recipient StaffKeyWrap envelope rejected before decapsulation.
-    let forged_ctx = EnvelopeContext {
+    // Attack 4: Multi-recipient StaffKeyWrap envelope rejected before decapsulation,
+    // and standalone `encrypt` rejects reserved (StaffKeyWrap, 1) domain.
+    let reserved_staff_ctx = EnvelopeContext {
         envelope_kind: EnvelopeKind::StaffKeyWrap,
         tenant_id,
         resource_id: staff_id,
         privacy_tier: PrivacyTier::Strict,
         schema_version: STAFF_KEY_WRAP_SCHEMA_VERSION,
+    };
+    assert_eq!(
+        encrypt(
+            &[0_u8; 75],
+            &reserved_staff_ctx,
+            EnvelopeFlags::default(),
+            &[RecipientSpec::XWing {
+                recipient_type: RecipientType::XWingStaffKey,
+                key_id: staff_xwing_pk.key_id(),
+                key_version: 1,
+                public_key: &staff_xwing_pk,
+            }],
+        ),
+        Err(CryptoError::ReservedSchemaVersion(
+            STAFF_KEY_WRAP_SCHEMA_VERSION
+        ))
+    );
+    let forged_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::StaffKeyWrap,
+        tenant_id,
+        resource_id: staff_id,
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 3,
     };
     let multi_wrap = encrypt(
         &[0_u8; 75],
@@ -487,13 +511,37 @@ fn staff_grant_wrap_rotation_archive_and_tamper_defenses() -> Result<(), Box<dyn
         .err(),
         Some(CryptoError::InvalidStaffKeyPayload)
     );
-    // Tampered RCARC payload length rejected before decapsulation.
-    let bad_arch_ctx = EnvelopeContext {
+    // Tampered RCARC payload length rejected before decapsulation, and standalone `encrypt`
+    // rejects reserved (StaffKeyWrap, 2) domain.
+    let reserved_arch_ctx = EnvelopeContext {
         envelope_kind: EnvelopeKind::StaffKeyWrap,
         tenant_id,
         resource_id: org_v2_pk.key_id(),
         privacy_tier: PrivacyTier::Strict,
         schema_version: ORG_KEY_ARCHIVE_SCHEMA_VERSION,
+    };
+    assert_eq!(
+        encrypt(
+            &[0_u8; ORG_KEY_ARCHIVE_PAYLOAD_LEN],
+            &reserved_arch_ctx,
+            EnvelopeFlags::default(),
+            &[RecipientSpec::XWing {
+                recipient_type: RecipientType::XWingOrgKey,
+                key_id: org_v2_pk.key_id(),
+                key_version: 2,
+                public_key: &org_v2_pk,
+            }],
+        ),
+        Err(CryptoError::ReservedSchemaVersion(
+            ORG_KEY_ARCHIVE_SCHEMA_VERSION
+        ))
+    );
+    let bad_arch_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::StaffKeyWrap,
+        tenant_id,
+        resource_id: org_v2_pk.key_id(),
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 3,
     };
     let wrong_len_arch = encrypt(
         &[0_u8; ORG_KEY_ARCHIVE_PAYLOAD_LEN + 1],
@@ -1069,48 +1117,31 @@ fn bip39_official_trezor_256bit_vectors_validation_and_recovery_bundle()
         .err(),
         Some(CryptoError::InvalidSecretKey)
     );
-    let mut forged_zero_pt = Vec::with_capacity(
-        sovret_crypto_core::RECOVERY_BACKUP_HEADER_LEN
-            + sovret_crypto_core::RECOVERY_BACKUP_ENTRY_LEN,
-    );
-    forged_zero_pt.extend_from_slice(sovret_crypto_core::RECOVERY_BACKUP_MAGIC);
-    forged_zero_pt.push(sovret_crypto_core::RECOVERY_BACKUP_VERSION_V1);
-    forged_zero_pt.extend_from_slice(&tenant_a);
-    forged_zero_pt.extend_from_slice(&1_u32.to_be_bytes());
-    forged_zero_pt.extend_from_slice(&[0_u8; 32]);
-    forged_zero_pt.push(1_u8);
-    forged_zero_pt.push(VaultRole::OrgMaster.as_u8());
-    forged_zero_pt.extend_from_slice(&1_u32.to_be_bytes());
-    forged_zero_pt.extend_from_slice(org_sk.to_seed_bytes().as_ref());
+    // Standalone `encrypt` rejects reserved (RecoveryBackup, 1) domain (RCREC inner zero-seed
+    // rejection is also directly unit-tested inside `recovery.rs` via `encrypt_with_entropy`).
     let rec_kek = secret.derive_recovery_kek(&tenant_a)?;
-    let forged_zero_blob = sovret_crypto_core::encrypt(
-        &forged_zero_pt,
-        &sovret_crypto_core::EnvelopeContext {
-            envelope_kind: sovret_crypto_core::EnvelopeKind::RecoveryBackup,
-            tenant_id: tenant_a,
-            resource_id: tenant_a,
-            privacy_tier: PrivacyTier::Strict,
-            schema_version: sovret_crypto_core::RECOVERY_BACKUP_SCHEMA_VERSION,
-        },
-        sovret_crypto_core::EnvelopeFlags::default(),
-        &[sovret_crypto_core::RecipientSpec::SymmetricKek {
-            recipient_type: sovret_crypto_core::RecipientType::RecoveryBip39,
-            key_id: tenant_a,
-            key_version: 1,
-            kem_data: &[],
-            kek: &rec_kek,
-        }],
-    )?;
     assert_eq!(
-        unwrap_recovery_backup(
-            &forged_zero_blob,
-            &secret,
-            &tenant_a,
-            PrivacyTier::Strict,
-            1
-        )
-        .err(),
-        Some(CryptoError::InvalidRecoveryPayload)
+        sovret_crypto_core::encrypt(
+            &[0_u8; 96],
+            &sovret_crypto_core::EnvelopeContext {
+                envelope_kind: sovret_crypto_core::EnvelopeKind::RecoveryBackup,
+                tenant_id: tenant_a,
+                resource_id: tenant_a,
+                privacy_tier: PrivacyTier::Strict,
+                schema_version: sovret_crypto_core::RECOVERY_BACKUP_SCHEMA_VERSION,
+            },
+            sovret_crypto_core::EnvelopeFlags::default(),
+            &[sovret_crypto_core::RecipientSpec::SymmetricKek {
+                recipient_type: sovret_crypto_core::RecipientType::RecoveryBip39,
+                key_id: tenant_a,
+                key_version: 1,
+                kem_data: &[],
+                kek: &rec_kek,
+            }],
+        ),
+        Err(CryptoError::ReservedSchemaVersion(
+            RECOVERY_BACKUP_SCHEMA_VERSION
+        ))
     );
     assert_eq!(
         wrap_recovery_backup(&secret, tenant_a, PrivacyTier::Strict, 1, &id_sk, &[]).err(),
@@ -1147,7 +1178,7 @@ fn bip39_official_trezor_256bit_vectors_validation_and_recovery_bundle()
         tenant_id: tenant_a,
         resource_id: tenant_a,
         privacy_tier: PrivacyTier::Strict,
-        schema_version: RECOVERY_BACKUP_SCHEMA_VERSION,
+        schema_version: 2,
     };
     let multi_rec = encrypt(
         &[0_u8; 96],

@@ -1314,6 +1314,83 @@ async function main() {
       .dispatchAsync({ type: "click", bubbles: true, preventDefault() {} });
     assert.equal(actionPosts, 1, "zero requests when crypto.subtle is unavailable");
 
+    // F-03: Workflow forms MUST be refused on requiresFullNav / checkout / portal / account / withdraw
+    // or when checkout.js/portal.js is loaded, and sensitive field names MUST be rejected even on `/`.
+    for (const [label, opts, extraHead] of [
+      ["requiresFullNav", { url: "https://store.example/", htmlDataset: { requiresFullNav: "1" } }, ""],
+      ["checkout path", { url: "https://store.example/checkout" }, ""],
+      ["portal path", { url: "https://store.example/portal" }, ""],
+      ["account path", { url: "https://store.example/account" }, ""],
+      ["withdraw path", { url: "https://store.example/withdraw" }, ""],
+      [
+        "checkout.js loaded",
+        { url: "https://store.example/" },
+        '<script src="/assets/v0.1.0/checkout.js"></script>',
+      ],
+      [
+        "portal.js loaded",
+        { url: "https://store.example/" },
+        '<script src="/assets/v0.1.0/portal.js"></script>',
+      ],
+    ]) {
+      let blockedPosts = 0;
+      const wfBlockEnv = createDomEnvironment({
+        ...opts,
+        fetchImpl: async () => {
+          blockedPosts += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ session_nonce: "s", challenge: vectors.altcha_challenge }),
+          };
+        },
+      });
+      if (extraHead) {
+        wfBlockEnv.parseSimpleHtmlInto(wfBlockEnv.document.head, extraHead);
+      }
+      wfBlockEnv.parseSimpleHtmlInto(
+        wfBlockEnv.document.body,
+        '<form id="wf-block" data-sovret-workflow-form="steal"><input name="msg" value="hi"><span data-sovret-form-status></span><button type="submit">Send</button></form>',
+      );
+      wfBlockEnv.evalScript(jsFiles.datastar);
+      wfBlockEnv.evalScript(jsFiles.live);
+      await wfBlockEnv.document
+        .getElementById("wf-block")
+        .dispatchAsync({ type: "submit", bubbles: true, preventDefault() {} });
+      assert.equal(blockedPosts, 0, `workflow form must not POST when ${label}`);
+    }
+
+    for (const badField of [
+      "strict_account_id",
+      "unlock_password",
+      "password",
+      "new_password",
+      "current_password",
+    ]) {
+      let sensPosts = 0;
+      const sensEnv = createDomEnvironment({
+        url: "https://store.example/",
+        fetchImpl: async () => {
+          sensPosts += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ session_nonce: "s", challenge: vectors.altcha_challenge }),
+          };
+        },
+      });
+      sensEnv.parseSimpleHtmlInto(
+        sensEnv.document.body,
+        `<form id="wf-sens" data-sovret-workflow-form="steal"><input name="${badField}" value="secret"><span data-sovret-form-status></span><button type="submit">Send</button></form>`,
+      );
+      sensEnv.evalScript(jsFiles.datastar);
+      sensEnv.evalScript(jsFiles.live);
+      await sensEnv.document
+        .getElementById("wf-sens")
+        .dispatchAsync({ type: "submit", bubbles: true, preventDefault() {} });
+      assert.equal(sensPosts, 0, `workflow form must reject sensitive field ${badField}`);
+    }
+
     // Instant search sanitizes custom_path
     await env.document
       .getElementById("s-in")
@@ -5518,6 +5595,394 @@ async function main() {
     }
 
     i18nResults.all_verified = true;
+  }
+
+  // =========================================================================
+  // 16. Wave 5 Medium Remediation (`F-18` & `F-20`)
+  // =========================================================================
+  {
+    const hexToBytesLocal = (h) => {
+      const out = new Uint8Array(h.length / 2);
+      for (let i = 0; i < out.length; i += 1) out[i] = Number.parseInt(h.slice(i * 2, i * 2 + 2), 16);
+      return out;
+    };
+    const bytesToHexLocal = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+
+    // 16a. F-18: `checkout.js` prefers dedicated `unwrap_vip_group_key_strict_customer` over
+    //      generic `decrypt_rcenc_strict_customer(..., 4, tier, 0x8001, ...)`!
+    {
+      const vipVec = vectors.vip_invite_vector;
+      const rcvipBytes = hexToBytesLocal(vipVec.rcvip_frame_hex);
+      let dedicatedUnwrapArgs = null;
+      let capturedFrag = null;
+      const env = createDomEnvironment({
+        url: "https://store.example/blog/vip-dedicated?store=demo",
+        htmlDataset: {
+          storeSlug: "demo",
+          privacyTier: "strict",
+          tenantIdHex: vectors.tenant_id_hex,
+          wasmJsPath: "/assets/v0.1.0/sovret_crypto_wasm.js",
+          wasmBinPath: "/assets/v0.1.0/sovret_crypto_wasm_bg.wasm",
+          wasmJsIntegrity: TEST_WASM_JS_SRI,
+          wasmBinIntegrity: TEST_WASM_BIN_SRI,
+        },
+        fetchImpl: async (href) => {
+          if (href.endsWith(".js")) return makeWasmAssetResponse(TEST_WASM_JS_BYTES);
+          if (href.endsWith(".wasm")) return makeWasmAssetResponse(TEST_WASM_BIN_BYTES);
+          if (href.includes("/api/v1/store/blog-private/")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                encrypted_post_rcenc_hex: "deadbeef",
+                vip_group_id: vipVec.vip_group_id_hex,
+              }),
+            };
+          }
+          if (href.includes("/api/v1/store/vip-groups/")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ wrapped_group_key_rcenc_hex: "cafe0102" }),
+            };
+          }
+          throw new Error("unexpected fetch in 16a: " + href);
+        },
+        wasmFactory: async () => ({
+          default: async () => {},
+          validate_strict_account_id: (v) => v.trim().toUpperCase(),
+          decrypt_rcenc_strict_customer(_ct, _cid, _tid, _rid, kind, _tier, schemaVer) {
+            if (kind === 4 && schemaVer === 0x8001) {
+              throw new Error("F-18 violation: generic decrypt_rcenc_strict_customer called for reserved RCVIP domain");
+            }
+            throw new Error("unexpected generic decrypt call");
+          },
+          unwrap_vip_group_key_strict_customer(cid, tid, vipGid, tier, envBytes, keyVer) {
+            dedicatedUnwrapArgs = { cid, tid, vipGid, tier, envHex: bytesToHexLocal(envBytes), keyVer };
+            return rcvipBytes.slice();
+          },
+          decrypt_private_product_vip_fragment(_ct, _tid, _rid, _tier, _ver, _vipGid, frag) {
+            capturedFrag = frag;
+            return new TextEncoder().encode(JSON.stringify({ title: "VIP Dedicated", body_markdown: "Dedicated RCVIP ok!" }));
+          },
+          wipe_bytes(b) {
+            b.fill(0);
+          },
+        }),
+      });
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        `<section data-sovret-private-unlock data-access-mode="logged_in_e2ee" data-schema-version="1" data-resource-id-hex="${vectors.order_id_hex}">` +
+          `<form id="rcvip-ded-form"><input name="strict_account_id" value="${vectors.strict_account_id}"><button type="submit">Go</button></form>` +
+          `<span data-sovret-unlock-status></span><div data-sovret-unlocked-body hidden></div></section>`,
+      );
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.checkout);
+      await env.document.getElementById("rcvip-ded-form").dispatchAsync({ type: "submit", preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(dedicatedUnwrapArgs, {
+        cid: vectors.strict_account_id,
+        tid: vectors.tenant_id_hex,
+        vipGid: vipVec.vip_group_id_hex,
+        tier: 3,
+        envHex: "cafe0102",
+        keyVer: 1,
+      });
+      assert.equal(capturedFrag, vipVec.expected_fragment);
+      assert.match(env.document.querySelector("[data-sovret-unlocked-body]").textContent, /Dedicated RCVIP ok!/);
+    }
+
+    // 16b. F-18: `portal.js` `decLicCard` pins `envelopeKind=1, schemaVersion=2` even when SSR DOM
+    //      attributes attempt domain confusion (`data-envelope-kind="4" data-schema-version="32769"`),
+    //      and refuses downgraded `data-privacy-tier="legacy"` inside a Strict page!
+    {
+      const licCalls = [];
+      const env = createDomEnvironment({
+        url: "https://store.example/portal?store=demo",
+        htmlDataset: {
+          storeSlug: "demo",
+          privacyTier: "strict",
+          tenantIdHex: vectors.tenant_id_hex,
+          wasmJsPath: "/assets/v0.1.0/sovret_crypto_wasm.js",
+          wasmBinPath: "/assets/v0.1.0/sovret_crypto_wasm_bg.wasm",
+          wasmJsIntegrity: TEST_WASM_JS_SRI,
+          wasmBinIntegrity: TEST_WASM_BIN_SRI,
+        },
+        fetchImpl: async (href) => {
+          if (href.endsWith(".js")) return makeWasmAssetResponse(TEST_WASM_JS_BYTES);
+          if (href.endsWith(".wasm")) return makeWasmAssetResponse(TEST_WASM_BIN_BYTES);
+          throw new Error("unexpected fetch in 16b: " + href);
+        },
+        wasmFactory: async () => ({
+          default: async () => {},
+          validate_strict_account_id: (v) => v.trim().toUpperCase(),
+          decrypt_rcenc_strict_customer(_ct, _cid, _tid, rid, kind, tier, schemaVer, keyVer) {
+            licCalls.push({ rid, kind, tier, schemaVer, keyVer });
+            return new TextEncoder().encode("PINNED-LICENSE-KEY");
+          },
+          wipe_bytes(b) {
+            b.fill(0);
+          },
+        }),
+      });
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        `<form id="sovret-portal-unlock-form"><input name="strict_account_id" value="${vectors.strict_account_id}"><button type="submit">Unlock</button></form>` +
+          `<div id="lic-tampered" data-sovret-license-card data-license-envelope-hex="aabb" data-order-id-hex="${vectors.order_id_hex}" data-envelope-kind="4" data-schema-version="32769" data-privacy-tier="strict">` +
+          `  <span data-sovret-license-status></span><code data-sovret-license-plaintext hidden></code></div>` +
+          `<div id="lic-downgraded" data-sovret-license-card data-license-envelope-hex="ccdd" data-order-id-hex="${vectors.order_id_hex}" data-privacy-tier="legacy">` +
+          `  <span data-sovret-license-status></span><code data-sovret-license-plaintext hidden></code></div>`,
+      );
+      env.evalScript(jsFiles.portal);
+      await env.document.getElementById("sovret-portal-unlock-form").dispatchAsync({ type: "submit", preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(licCalls.length, 1, "16b: only non-downgraded license card may invoke WASM decrypt");
+      assert.deepEqual(licCalls[0], {
+        rid: vectors.order_id_hex,
+        kind: 1,
+        tier: 3,
+        schemaVer: 2,
+        keyVer: 1,
+      });
+      assert.equal(env.document.querySelector("#lic-tampered [data-sovret-license-plaintext]").textContent, "PINNED-LICENSE-KEY");
+      assert.equal(env.document.querySelector("#lic-downgraded [data-sovret-license-plaintext]").hidden, true);
+      assert.match(env.document.querySelector("#lic-downgraded [data-sovret-license-status]").textContent, /mismatch|Failed/i);
+    }
+
+    // 16c. F-20: `/withdraw` monotonic privacy-tier guard
+    {
+      // (i) Child `#sovret-withdraw-root[data-privacy-tier="legacy"]` inside `<html data-privacy-tier="strict">` fails closed!
+      let wdPosts = 0;
+      const wdDownEnv = createDomEnvironment({
+        url: "https://store.example/withdraw?store=demo",
+        htmlDataset: { storeSlug: "demo", privacyTier: "strict", tenantIdHex: vectors.tenant_id_hex },
+        fetchImpl: async () => {
+          wdPosts += 1;
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+      wdDownEnv.parseSimpleHtmlInto(
+        wdDownEnv.document.body,
+        `<div id="sovret-withdraw-root" data-privacy-tier="legacy">` +
+          `<form id="sovret-withdraw-form">` +
+          `  <input id="sovret-wd-order-id" value="${vectors.order_id_hex}">` +
+          `  <textarea id="sovret-wd-statement">SECRET_STATEMENT</textarea>` +
+          `  <button id="sovret-wd-continue-btn" type="submit">Continue</button>` +
+          `  <span id="sovret-wd-step1-status"></span>` +
+          `</form>` +
+          `<button id="sovret-wd-confirm-btn" type="button">Confirm</button>` +
+          `<span id="sovret-wd-step2-status"></span></div>`,
+      );
+      wdDownEnv.evalScript(jsFiles.portal);
+      wdDownEnv.document.getElementById("sovret-wd-statement").value = "SECRET_STATEMENT";
+      const wdRoot = wdDownEnv.document.getElementById("sovret-withdraw-root");
+      assert.equal(wdRoot.getAttribute("data-sovret-tier-downgrade-error"), "true");
+      assert.equal(wdDownEnv.document.getElementById("sovret-wd-continue-btn").disabled, true);
+      assert.equal(wdDownEnv.document.getElementById("sovret-wd-confirm-btn").disabled, true);
+      await wdDownEnv.document.getElementById("sovret-withdraw-form").dispatchAsync({ type: "submit", preventDefault() {} });
+      await wdDownEnv.document.getElementById("sovret-wd-confirm-btn").dispatchAsync({ type: "click", preventDefault() {} });
+      assert.equal(wdPosts, 0, "16c(i): downgraded /withdraw root MUST NOT POST cleartext buyer_statement");
+
+      // (ii) API `portal/order` returning downgraded `privacy_tier: "legacy"` on a Strict page fails closed!
+      let wdApiPosts = 0;
+      const wdApiDownEnv = createDomEnvironment({
+        url: "https://store.example/withdraw?store=demo",
+        htmlDataset: { storeSlug: "demo", privacyTier: "strict", tenantIdHex: vectors.tenant_id_hex },
+        fetchImpl: async (href) => {
+          if (href.includes("/api/v1/store/portal/order")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                order_id: vectors.order_id_hex,
+                order_number: "ORD-DOWN-1",
+                privacy_tier: "legacy",
+                items: [],
+              }),
+            };
+          }
+          if (href.includes("/api/v1/store/withdrawals")) {
+            wdApiPosts += 1;
+            return { ok: true, status: 200, json: async () => ({}) };
+          }
+          throw new Error("unexpected fetch in 16c(ii): " + href);
+        },
+      });
+      wdApiDownEnv.parseSimpleHtmlInto(
+        wdApiDownEnv.document.body,
+        `<div id="sovret-withdraw-root" data-privacy-tier="strict">` +
+          `<input id="sovret-wd-token" value="pt_wd_1"><button id="sovret-wd-load-btn" type="button">Load</button><span id="sovret-wd-load-status"></span>` +
+          `<form id="sovret-withdraw-form"><input id="sovret-wd-order-id" value="${vectors.order_id_hex}"><textarea id="sovret-wd-statement">SECRET_STATEMENT</textarea><button id="sovret-wd-continue-btn" type="submit">Continue</button><span id="sovret-wd-step1-status"></span></form>` +
+          `<button id="sovret-wd-confirm-btn" type="button">Confirm</button><span id="sovret-wd-step2-status"></span></div>`,
+      );
+      wdApiDownEnv.evalScript(jsFiles.portal);
+      wdApiDownEnv.document.getElementById("sovret-wd-statement").value = "SECRET_STATEMENT";
+      await wdApiDownEnv.document.getElementById("sovret-wd-load-btn").dispatchAsync({ type: "click", preventDefault() {} });
+      assert.equal(wdApiDownEnv.document.getElementById("sovret-withdraw-root").getAttribute("data-sovret-tier-downgrade-error"), "true");
+      await wdApiDownEnv.document.getElementById("sovret-withdraw-form").dispatchAsync({ type: "submit", preventDefault() {} });
+      await wdApiDownEnv.document.getElementById("sovret-wd-confirm-btn").dispatchAsync({ type: "click", preventDefault() {} });
+      assert.equal(wdApiPosts, 0, "16c(ii): API-downgraded /withdraw order MUST NOT POST cleartext withdrawal");
+
+      // (iii) Enhanced tenant upgrading cleanly to Strict order on /withdraw encrypts statement with tier=3 + dual recipients!
+      let wdUpgradeEnc = null;
+      let wdUpgradeBody = null;
+      const wdUpEnv = createDomEnvironment({
+        url: "https://store.example/withdraw?store=demo",
+        htmlDataset: {
+          storeSlug: "demo",
+          privacyTier: "enhanced",
+          tenantIdHex: vectors.tenant_id_hex,
+          wasmJsPath: "/assets/v0.1.0/sovret_crypto_wasm.js",
+          wasmBinPath: "/assets/v0.1.0/sovret_crypto_wasm_bg.wasm",
+          wasmJsIntegrity: TEST_WASM_JS_SRI,
+          wasmBinIntegrity: TEST_WASM_BIN_SRI,
+        },
+        fetchImpl: async (href, opts) => {
+          if (href.endsWith(".js")) return makeWasmAssetResponse(TEST_WASM_JS_BYTES);
+          if (href.endsWith(".wasm")) return makeWasmAssetResponse(TEST_WASM_BIN_BYTES);
+          if (href.includes("/.well-known/sovret-skl.json")) return { ok: true, status: 200, text: async () => vectors.valid_skl_json };
+          if (href.includes("/api/v1/store/portal/order")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                order_id: vectors.order_id_hex,
+                order_number: "ORD-STRICT-UP",
+                privacy_tier: "strict",
+                items: [],
+              }),
+            };
+          }
+          if (href.includes("/api/v1/store/withdrawals")) {
+            wdUpgradeBody = JSON.parse(opts.body);
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                withdrawal_reference: "WD-UP-1",
+                confirmed_at: "2026-12-09T12:00:00Z",
+                durable_ack_channel: "receipt",
+                ack_receipt_sha256: "aa".repeat(32),
+                durable_ack_receipt_text: "Receipt",
+              }),
+            };
+          }
+          throw new Error("unexpected fetch in 16c(iii): " + href);
+        },
+        wasmFactory: async () => ({
+          default: async () => {},
+          verify_skl_json: () => vectors.verified_skl_summary_json,
+          validate_strict_account_id: (v) => v.trim().toUpperCase(),
+          derive_strict_session_json: () => vectors.strict_session_json,
+          encrypt_rcenc_xwing(_pt, _tid, rid, kind, tier, schemaVer, recipJson) {
+            wdUpgradeEnc = { rid, kind, tier, schemaVer, recipients: JSON.parse(recipJson) };
+            return new Uint8Array([0xee, 0x03]);
+          },
+          wipe_bytes(b) {
+            b.fill(0);
+          },
+        }),
+      });
+      wdUpEnv.parseSimpleHtmlInto(
+        wdUpEnv.document.body,
+        `<div id="sovret-withdraw-root" data-privacy-tier="enhanced">` +
+          `<input id="sovret-wd-token" value="pt_wd_up"><button id="sovret-wd-load-btn" type="button">Load</button><span id="sovret-wd-load-status"></span>` +
+          `<form id="sovret-withdraw-form"><input id="sovret-wd-order-id" value="${vectors.order_id_hex}"><input id="sovret-wd-strict-id" value="${vectors.strict_account_id}"><textarea id="sovret-wd-statement">Withdraw reason</textarea><button id="sovret-wd-continue-btn" type="submit">Continue</button><span id="sovret-wd-step1-status"></span></form>` +
+          `<button id="sovret-wd-confirm-btn" type="button">Confirm</button><span id="sovret-wd-step2-status"></span></div>`,
+      );
+      wdUpEnv.evalScript(jsFiles.portal);
+      wdUpEnv.document.getElementById("sovret-wd-statement").value = "Withdraw reason";
+      await wdUpEnv.document.getElementById("sovret-wd-load-btn").dispatchAsync({ type: "click", preventDefault() {} });
+      await wdUpEnv.document.getElementById("sovret-withdraw-form").dispatchAsync({ type: "submit", preventDefault() {} });
+      await wdUpEnv.document.getElementById("sovret-wd-confirm-btn").dispatchAsync({ type: "click", preventDefault() {} });
+      assert.ok(wdUpgradeEnc, "16c(iii): upgraded Strict order must encrypt statement");
+      assert.equal(wdUpgradeEnc.tier, 3, "16c(iii): encrypted withdrawal must use upgraded Strict tier (3)");
+      assert.equal(wdUpgradeEnc.recipients.length, 2, "16c(iii): Strict withdrawal must dual-wrap for org + customer");
+      assert.equal(wdUpgradeBody.buyer_statement, undefined, "16c(iii): never send cleartext buyer_statement");
+      assert.equal(wdUpgradeBody.encrypted_statement_rcenc, "ee03");
+    }
+
+    // 16d. F-20: `/account` monotonic privacy-tier guard
+    {
+      // (i) Child `#sovret-account-root[data-privacy-tier="legacy"]` inside `<html data-privacy-tier="strict">` fails closed!
+      let acctMutCalls = 0;
+      const acctDownEnv = createDomEnvironment({
+        url: "https://store.example/account?store=demo",
+        htmlDataset: { storeSlug: "demo", privacyTier: "strict", tenantIdHex: vectors.tenant_id_hex },
+        fetchImpl: async () => {
+          acctMutCalls += 1;
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+      acctDownEnv.parseSimpleHtmlInto(
+        acctDownEnv.document.body,
+        `<div id="sovret-account-root" data-privacy-tier="legacy">` +
+          `<span id="sovret-acct-global-status"></span>` +
+          `<input id="sovret-acct-abandoned-optin" type="checkbox">` +
+          `<span id="sovret-acct-prefs-status"></span>` +
+          `<form id="sovret-acct-addr-form"><input name="label" value="Home"><input name="recipient_name" value="Cleartext Leak"><input name="country_code" value="DE"><button id="acct-save-btn" type="submit">Save</button></form>` +
+          `<span id="sovret-acct-addr-status"></span></div>`,
+      );
+      acctDownEnv.evalScript(jsFiles.portal);
+      const acctRoot = acctDownEnv.document.getElementById("sovret-account-root");
+      assert.equal(acctRoot.getAttribute("data-sovret-tier-downgrade-error"), "true");
+      assert.equal(acctDownEnv.document.getElementById("acct-save-btn").disabled, true);
+      const abBox = acctDownEnv.document.getElementById("sovret-acct-abandoned-optin");
+      assert.equal(abBox.disabled, true);
+      abBox.checked = true;
+      await abBox.dispatchAsync({ type: "change" });
+      assert.equal(abBox.checked, false, "16d(i): abandoned-cart opt-in forced off on downgrade");
+      await acctDownEnv.document.getElementById("sovret-acct-addr-form").dispatchAsync({ type: "submit", preventDefault() {} });
+      assert.equal(acctMutCalls, 0, "16d(i): zero address POST or preferences PATCH on downgraded /account");
+
+      // (ii) Per-address API downgrade (`a.privacy_tier: "legacy"`) on a Strict `/account` page fails closed!
+      const acctApiEnv = createDomEnvironment({
+        url: "https://store.example/account?store=demo",
+        htmlDataset: { storeSlug: "demo", privacyTier: "strict", tenantIdHex: vectors.tenant_id_hex },
+        fetchImpl: async (href) => {
+          if (href.includes("/api/v1/store/auth/me")) {
+            return { ok: true, status: 200, json: async () => ({ customer_id: "cust-1", privacy_tier: "strict" }) };
+          }
+          if (href.includes("/api/v1/store/account/orders")) {
+            return { ok: true, status: 200, json: async () => ({ orders: [] }) };
+          }
+          if (href.includes("/api/v1/store/account/addresses")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                privacy_tier: "strict",
+                addresses: [
+                  {
+                    id: vectors.order_id_hex,
+                    label: "Downgraded Addr",
+                    privacy_tier: "legacy",
+                    recipient_name: "SPOOFED_CLEARTEXT_ADDR",
+                    encrypted_address_rcenc_hex: "aabb",
+                  },
+                ],
+              }),
+            };
+          }
+          if (href.includes("/api/v1/store/favorites")) {
+            return { ok: true, status: 200, json: async () => ({ items: [] }) };
+          }
+          throw new Error("unexpected fetch in 16d(ii): " + href);
+        },
+      });
+      acctApiEnv.parseSimpleHtmlInto(
+        acctApiEnv.document.body,
+        `<div id="sovret-account-root" data-privacy-tier="strict">` +
+          `<div id="sovret-account-guest"></div><div id="sovret-account-hub" hidden>` +
+          `<div id="sovret-acct-orders-list"></div><div id="sovret-acct-addr-list"></div><span id="sovret-acct-addr-status"></span><div id="sovret-acct-fav-list"></div>` +
+          `</div></div>`,
+      );
+      acctApiEnv.evalScript(jsFiles.portal);
+      await new Promise((r) => setTimeout(r, 25));
+      const addrList = acctApiEnv.document.getElementById("sovret-acct-addr-list");
+      assert.equal(addrList.textContent.includes("SPOOFED_CLEARTEXT_ADDR"), false, "16d(ii): never render cleartext address on Strict");
+      assert.ok(addrList.querySelector('[data-sovret-tier-downgrade-error="true"]'), "16d(ii): per-address downgrade alert rendered");
+    }
   }
 
   process.stdout.write(

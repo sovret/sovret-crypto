@@ -5,12 +5,13 @@ use proptest::prelude::*;
 use rand_core::{TryCryptoRng, TryRng};
 use serde::Deserialize;
 use sovret_crypto_core::{
-    AEAD_TAG_LEN, CryptoError, DEFAULT_CHUNK_SIZE, EnvelopeContext, EnvelopeFlags, EnvelopeKind,
-    MIN_CHUNK_SIZE, PrivacyTier, RCENC_HEADER_LEN, RCSTR_FIXED_HEADER_LEN, RcstrDecryptor,
-    RcstrEncryptor, RecipientCredential, RecipientSpec, RecipientType, SymmetricKey,
-    XWING_CIPHERTEXT_LEN, XWING_PUBLIC_KEY_LEN, XWingPublicKey, XWingSecretKey,
-    build_canonical_aad, decrypt, decrypt_stream, encrypt, encrypt_stream, encrypt_stream_with_rng,
-    encrypt_with_rng, parse_envelope,
+    AEAD_TAG_LEN, CryptoError, DEFAULT_CHUNK_SIZE, DEK_COMMIT_LEN, EnvelopeContext, EnvelopeFlags,
+    EnvelopeKind, MIN_CHUNK_SIZE, PrivacyTier, RCENC_FORMAT_VERSION_V1, RCENC_FORMAT_VERSION_V2,
+    RCENC_HEADER_LEN, RCSTR_FIXED_HEADER_LEN, RcstrDecryptor, RcstrEncryptor, RecipientCredential,
+    RecipientSpec, RecipientType, SymmetricKey, XWING_CIPHERTEXT_LEN, XWING_PUBLIC_KEY_LEN,
+    XWingPublicKey, XWingSecretKey, build_canonical_aad, decrypt, decrypt_stream, encrypt,
+    encrypt_stream, encrypt_stream_with_rng, encrypt_v1_with_rng, encrypt_with_rng,
+    is_reserved_key_wrap_domain, parse_envelope,
 };
 
 /// Deterministic XOF-backed RNG strictly for reproducible KAT vectors and property tests.
@@ -144,6 +145,33 @@ fn xwing_keypair_roundtrip_redaction_and_low_order_rejection()
         assert_eq!(sk.decapsulate(&bad_ct), Err(CryptoError::InvalidCiphertext));
     }
 
+    // F-16: Bit-255-flipped valid X-Wing public key and all non-canonical u in [2^255-19, 2^255-1]
+    // MUST be rejected with InvalidPublicKey so BLAKE3 key_id / distinctness cannot be aliased.
+    assert_eq!(
+        pk_bytes[1215] & 0x80,
+        0,
+        "generated X25519 pk has bit 255 clear"
+    );
+    let mut bit255_pk = pk_bytes;
+    bit255_pk[1215] |= 0x80;
+    assert_eq!(
+        XWingPublicKey::from_bytes(&bit255_pk),
+        Err(CryptoError::InvalidPublicKey)
+    );
+    for lsb in 0xED_u8..=0xFF_u8 {
+        for msb in [0x7F_u8, 0xFF_u8] {
+            let mut non_canon_u = [0xFF_u8; 32];
+            non_canon_u[0] = lsb;
+            non_canon_u[31] = msb;
+            let mut bad_pk = pk_bytes;
+            bad_pk[1184..1216].copy_from_slice(&non_canon_u);
+            assert_eq!(
+                XWingPublicKey::from_bytes(&bad_pk),
+                Err(CryptoError::InvalidPublicKey)
+            );
+        }
+    }
+
     // Malformed lengths rejected.
     assert_eq!(
         XWingPublicKey::from_bytes(&pk_bytes[..100]),
@@ -212,8 +240,10 @@ fn rcenc_multi_recipient_roundtrip_debug_redaction_and_wrong_keys()
     let flags = EnvelopeFlags::new(true);
     let wire = encrypt(plaintext, &ctx, flags, &recipients)?;
 
-    // Inspect public header and slots without decrypting.
+    // Inspect public header and slots without decrypting (multi-recipient emits key-committing v2).
     let parsed = parse_envelope(&wire)?;
+    assert_eq!(parsed.header.format_version, RCENC_FORMAT_VERSION_V2);
+    assert!(parsed.dek_commit.is_some());
     assert_eq!(parsed.header.recipient_count, 4);
     assert_eq!(parsed.header.envelope_kind, EnvelopeKind::OrderFulfillment);
     assert_eq!(parsed.header.flags, flags);
@@ -414,10 +444,18 @@ fn rcenc_defeats_slot_stripping_duplicate_slots_replay_and_malformed_headers()
     ));
 
     let mut bad_ver = wire.clone();
-    bad_ver[5] = 0x02;
+    bad_ver[5] = 0x03;
     assert!(matches!(
         parse_envelope(&bad_ver),
-        Err(CryptoError::UnsupportedFormatVersion(0x02))
+        Err(CryptoError::UnsupportedFormatVersion(0x03))
+    ));
+
+    // Tampering 1 bit of RCENC v2 dek_commit MUST fail constant-time commitment verification.
+    let mut bad_commit = wire.clone();
+    bad_commit[payload_start + 24] ^= 0x80;
+    assert!(matches!(
+        decrypt(&bad_commit, &ctx, &org_cred),
+        Err(CryptoError::DecryptionFailed)
     ));
 
     let mut bad_suite = wire.clone();
@@ -441,20 +479,76 @@ fn rcenc_defeats_slot_stripping_duplicate_slots_replay_and_malformed_headers()
         Err(CryptoError::TrailingBytes)
     ));
 
+    let ct_len_pos = payload_start + 24 + DEK_COMMIT_LEN;
     let mut tiny_payload = wire.clone();
-    tiny_payload[payload_start + 24..payload_start + 28].copy_from_slice(&15_u32.to_be_bytes());
+    tiny_payload[ct_len_pos..ct_len_pos + 4].copy_from_slice(&15_u32.to_be_bytes());
     assert!(matches!(
         parse_envelope(&tiny_payload),
         Err(CryptoError::InvalidPayloadLength)
     ));
 
     let mut huge_payload = wire.clone();
-    huge_payload[payload_start + 24..payload_start + 28]
-        .copy_from_slice(&(65_u32 * 1024 * 1024).to_be_bytes());
+    huge_payload[ct_len_pos..ct_len_pos + 4].copy_from_slice(&(65_u32 * 1024 * 1024).to_be_bytes());
     assert!(matches!(
         parse_envelope(&huge_payload),
         Err(CryptoError::InvalidPayloadLength)
     ));
+
+    // F-18: Reserved internal key-wrap domains MUST be rejected by standalone encrypt/decrypt,
+    // while (StaffKeyWrap, 3) MUST remain allowed for personal staff vault wraps.
+    let single_org_spec = [RecipientSpec::XWing {
+        recipient_type: RecipientType::XWingOrgKey,
+        key_id: org_id,
+        key_version: 1,
+        public_key: &org_pk,
+    }];
+    for (reserved_kind, reserved_sv) in [
+        (EnvelopeKind::PrivateProduct, 0x8001_u16),
+        (EnvelopeKind::StaffKeyWrap, 1_u16),
+        (EnvelopeKind::StaffKeyWrap, 2_u16),
+        (EnvelopeKind::RecoveryBackup, 1_u16),
+    ] {
+        assert!(is_reserved_key_wrap_domain(reserved_kind, reserved_sv));
+        let rctx = EnvelopeContext {
+            envelope_kind: reserved_kind,
+            tenant_id: [0x11; 16],
+            resource_id: [0x22; 16],
+            privacy_tier: PrivacyTier::Strict,
+            schema_version: reserved_sv,
+        };
+        assert_eq!(
+            encrypt(plaintext, &rctx, EnvelopeFlags::default(), &single_org_spec),
+            Err(CryptoError::ReservedSchemaVersion(reserved_sv))
+        );
+        assert_eq!(
+            decrypt(&wire, &rctx, &org_cred).err(),
+            Some(CryptoError::ReservedSchemaVersion(reserved_sv))
+        );
+    }
+    assert!(!is_reserved_key_wrap_domain(EnvelopeKind::StaffKeyWrap, 3));
+    let personal_staff_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::StaffKeyWrap,
+        tenant_id: [0x11; 16],
+        resource_id: [0x22; 16],
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 3,
+    };
+    let personal_wrap = encrypt(
+        b"staff-personal-key-material",
+        &personal_staff_ctx,
+        EnvelopeFlags::default(),
+        &single_org_spec,
+    )?;
+    assert_eq!(
+        parse_envelope(&personal_wrap)?.header.format_version,
+        RCENC_FORMAT_VERSION_V1
+    );
+    assert_eq!(
+        decrypt(&personal_wrap, &personal_staff_ctx, &org_cred)?
+            .plaintext
+            .as_slice(),
+        b"staff-personal-key-material"
+    );
 
     // 5. Validation errors on encrypt/decrypt: 0 recipients, 9 recipients, duplicate slot,
     //    wrong kem_data length, mismatched RecipientType for variant.
@@ -941,7 +1035,7 @@ fn golden_kat_vectors_match_protocol_spec_byte_for_byte() -> Result<(), Box<dyn 
         schema_version: 1,
     };
     let mut m_rng = DeterministicTestRng::from_label(multi.rng_label.as_bytes());
-    let multi_wire = encrypt_with_rng(
+    let multi_wire = encrypt_v1_with_rng(
         &mut m_rng,
         &m_pt,
         &m_ctx,
@@ -969,6 +1063,60 @@ fn golden_kat_vectors_match_protocol_spec_byte_for_byte() -> Result<(), Box<dyn 
             },
         ],
     )?;
+
+    // Also verify default `encrypt_with_rng` on the same multi-recipient inputs emits RCENC v2 (+32B dek_commit).
+    let mut m_rng_v2 = DeterministicTestRng::from_label(multi.rng_label.as_bytes());
+    let multi_wire_v2 = encrypt_with_rng(
+        &mut m_rng_v2,
+        &m_pt,
+        &m_ctx,
+        EnvelopeFlags::new(true),
+        &[
+            RecipientSpec::XWing {
+                recipient_type: RecipientType::XWingOrgKey,
+                key_id: m_pk.key_id(),
+                key_version: 2,
+                public_key: &m_pk,
+            },
+            RecipientSpec::SymmetricKek {
+                recipient_type: RecipientType::Argon2idPassword,
+                key_id: [0xA1; 16],
+                key_version: 1,
+                kem_data: &m_argon2_kem,
+                kek: &m_argon2_kek,
+            },
+            RecipientSpec::SymmetricKek {
+                recipient_type: RecipientType::RecoveryBip39,
+                key_id: [0xB2; 16],
+                key_version: 1,
+                kem_data: &[],
+                kek: &m_rec_kek,
+            },
+        ],
+    )?;
+    assert_eq!(
+        multi_wire_v2.len(),
+        multi.expected_envelope_len + DEK_COMMIT_LEN
+    );
+    assert_eq!(
+        parse_envelope(&multi_wire_v2)?.header.format_version,
+        RCENC_FORMAT_VERSION_V2
+    );
+    assert_eq!(
+        decrypt(
+            &multi_wire_v2,
+            &m_ctx,
+            &RecipientCredential::XWing {
+                recipient_type: RecipientType::XWingOrgKey,
+                key_id: m_pk.key_id(),
+                key_version: 2,
+                secret_key: &m_sk,
+            },
+        )?
+        .plaintext
+        .as_slice(),
+        m_pt.as_slice()
+    );
 
     // 3. Single-chunk RCSTR v1 KAT (flags = 0x02).
     let rcstr_kat = &vectors.rcstr_v1;
@@ -1162,6 +1310,7 @@ proptest! {
     ) {
         let (sk, pk) = XWingSecretKey::from_seed_bytes(seed);
         let kind = EnvelopeKind::from_u8(kind_idx + 1).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        prop_assume!(!is_reserved_key_wrap_domain(kind, schema_version));
         let tier = PrivacyTier::from_u8(tier_idx + 1).map_err(|e| TestCaseError::fail(e.to_string()))?;
         let ctx = EnvelopeContext {
             envelope_kind: kind,

@@ -15,12 +15,13 @@ use p384::ecdsa::{DerSignature as P384DerSig, SigningKey as P384SigningKey};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use sovret_crypto_core::{Ed25519SigningKey, SklEntryV1, VaultRole, XWingSecretKey};
 use sovret_verify::{
-    DEFAULT_GITHUB_OIDC_ISSUER, DEFAULT_SOVRET_SAN_PREFIX, ReleaseManifestV1, SigstorePolicy,
-    SigstoreTrustRoot, SklCheckpointJson, SklDocumentJson, ToolchainVersions, VerifyError,
-    audit_csp_header, audit_csp_headers, audit_html_scripts, audit_live_site,
-    audit_page_content_type, build_docker_rebuild_args, compute_sha256_hex, compute_sri_sha384,
-    extract_origin, hash_manifest_artifact, parse_checkpoint_json, parse_rfc3339_utc_unix,
-    skl_entry_to_json, verify_merkle_inclusion_proof, verify_rebuilt_directory,
+    DEFAULT_GITHUB_OIDC_ISSUER, DEFAULT_SOVRET_SAN_PREFIX, HeaderMap, ReleaseManifestV1,
+    SigstorePolicy, SigstoreTrustRoot, SklCheckpointJson, SklDocumentJson, ToolchainVersions,
+    VerifyError, audit_csp_header, audit_csp_headers, audit_html_page, audit_html_scripts,
+    audit_live_site, audit_page_content_type, audit_page_forbidden_headers,
+    build_docker_rebuild_args, compute_sha256_hex, compute_sri_sha384, extract_origin,
+    hash_manifest_artifact, parse_checkpoint_json, parse_rfc3339_utc_unix, skl_entry_to_json,
+    validate_site_crypto_config, verify_merkle_inclusion_proof, verify_rebuilt_directory,
     verify_served_artifact, verify_sigstore_bundle, verify_skl_document,
 };
 use x509_cert::Certificate;
@@ -1722,7 +1723,7 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         .is_err()
     );
 
-    let mut wrong_hint_payload = ckpt_payload;
+    let mut wrong_hint_payload = ckpt_payload.clone();
     wrong_hint_payload[0] ^= 0xFF;
     let mut bad_hint_bundle: serde_json::Value = serde_json::from_slice(&bundle_bytes)?;
     bad_hint_bundle["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]["checkpoint"]["envelope"] =
@@ -1739,6 +1740,253 @@ fn sigstore_rekor_v2_tsa_and_rekor_v1_set_verification_and_attacks()
         )
         .is_err()
     );
+
+    // =========================================================================
+    // F-53: Pre-auth cryptographic CPU DoS bounds & early Fulcio CA pre-validation
+    // =========================================================================
+    // 1. Forged self-signed leaf cert with valid policy claims MUST fail Fulcio CA pre-validation
+    //    BEFORE touching rfc3161Timestamps (proven by malformed base64 not being reached) or tlogEntries!
+    let rogue_ca_sk = P384SigningKey::from_slice(&[0xEE_u8; 32])?;
+    let (rogue_ca_cert, _) =
+        build_test_ca_cert(&rogue_ca_sk, "rogue-fulcio", 1_700_000_000, 1_900_000_000)?;
+    let rogue_leaf_der = build_test_fulcio_leaf(
+        &rogue_ca_sk,
+        &rogue_ca_cert,
+        &leaf_sk,
+        1_795_400_000,
+        1_795_400_600,
+        DEFAULT_GITHUB_OIDC_ISSUER,
+        &format!("{DEFAULT_SOVRET_SAN_PREFIX}v{}", manifest.release_version),
+        Some(&manifest.git_commit),
+        true,
+        false,
+        false,
+        Some((&ctlog_sk, signing_ts * 1_000, false)),
+    )?;
+    let mut rogue_leaf_bundle: serde_json::Value = serde_json::from_slice(&bundle_bytes)?;
+    rogue_leaf_bundle["verificationMaterial"]["certificate"]["rawBytes"] =
+        serde_json::json!(Base64::encode_string(&rogue_leaf_der));
+    rogue_leaf_bundle["verificationMaterial"]["timestampVerificationData"]["rfc3161Timestamps"] =
+        serde_json::json!([{ "signedTimestamp": "!!!not-valid-base64!!!" }]);
+    let rogue_res = verify_sigstore_bundle(
+        &manifest_bytes,
+        rogue_leaf_bundle.to_string().as_bytes(),
+        &trust_root,
+        &policy,
+    );
+    assert!(
+        matches!(rogue_res, Err(VerifyError::SigstoreVerificationFailed(ref msg)) if !msg.contains("base64")),
+        "expected CA pre-validation failure before TSA parsing, got: {rogue_res:?}"
+    );
+
+    // 2. Excess `rfc3161Timestamps` (> 8) and `tlogEntries` (> 8) rejected immediately with InputTooLarge.
+    let mut many_ts_bundle: serde_json::Value = serde_json::from_slice(&bundle_bytes)?;
+    many_ts_bundle["verificationMaterial"]["timestampVerificationData"]["rfc3161Timestamps"] =
+        serde_json::json!(vec![
+            serde_json::json!({ "signedTimestamp": Base64::encode_string(&rfc3161_der) });
+            9
+        ]);
+    assert!(matches!(
+        verify_sigstore_bundle(
+            &manifest_bytes,
+            many_ts_bundle.to_string().as_bytes(),
+            &trust_root,
+            &policy
+        ),
+        Err(VerifyError::InputTooLarge("Sigstore rfc3161Timestamps"))
+    ));
+
+    let mut many_tlog_bundle: serde_json::Value = serde_json::from_slice(&bundle_bytes)?;
+    let one_tlog = many_tlog_bundle["verificationMaterial"]["tlogEntries"][0].clone();
+    many_tlog_bundle["verificationMaterial"]["tlogEntries"] = serde_json::json!(vec![one_tlog; 9]);
+    assert!(matches!(
+        verify_sigstore_bundle(
+            &manifest_bytes,
+            many_tlog_bundle.to_string().as_bytes(),
+            &trust_root,
+            &policy
+        ),
+        Err(VerifyError::InputTooLarge("Sigstore tlogEntries"))
+    ));
+
+    // 3. Oversized C2SP checkpoint envelope (>16 KiB), oversized C2SP body (>4 KiB), and >16 sig lines rejected.
+    let valid_sig_line = format!(
+        "\u{2014} log2025-1.rekor.sigstore.dev {}",
+        Base64::encode_string(&ckpt_payload)
+    );
+    let oversized_c2sp_cases: &[(&str, String, &str)] = &[
+        (
+            "C2SP envelope > 16 KiB",
+            format!("{note_body}\n{}\n\n{valid_sig_line}\n", "x".repeat(17_000)),
+            "C2SP checkpoint envelope",
+        ),
+        (
+            "C2SP body > 4 KiB",
+            format!("{note_body}\n{}\n\n{valid_sig_line}\n", "y".repeat(4_500)),
+            "C2SP checkpoint body",
+        ),
+        (
+            "C2SP > 16 signature lines",
+            format!(
+                "{note_body}\n\n{}\n",
+                vec![valid_sig_line.as_str(); 17].join("\n")
+            ),
+            "C2SP checkpoint signature lines",
+        ),
+        (
+            "C2SP > 18 total signature block lines",
+            format!("{note_body}\n\n{}{valid_sig_line}\n", "\n".repeat(19)),
+            "C2SP checkpoint signature block",
+        ),
+    ];
+    for (label, bad_env, expected_tag) in oversized_c2sp_cases {
+        let mut b: serde_json::Value = serde_json::from_slice(&bundle_bytes)?;
+        b["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]["checkpoint"]["envelope"] =
+            serde_json::json!(bad_env);
+        let res = verify_sigstore_bundle(
+            &manifest_bytes,
+            b.to_string().as_bytes(),
+            &trust_root,
+            &policy,
+        );
+        assert!(
+            matches!(res, Err(VerifyError::InputTooLarge(tag)) if tag == *expected_tag),
+            "{label}: expected InputTooLarge({expected_tag:?}), got {res:?}"
+        );
+    }
+
+    // 4. Excessive CMS embedded certs (> 16) and excessive CMS SignerInfo entries (> 8) in RFC 3161 token rejected.
+    let build_bloated_cms = |cert_count: usize,
+                             signer_count: usize|
+     -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let sig_hash = Sha256::digest(blob_sig.as_bytes());
+        let tst = TestTstInfo {
+            version: 1,
+            policy: OID_TST_POLICY_TEST,
+            message_imprint: TestMessageImprint {
+                hash_algorithm: AlgorithmIdentifierOwned {
+                    oid: OID_SHA256,
+                    parameters: None,
+                },
+                hashed_message: OctetString::new(sig_hash.as_slice())?,
+            },
+            serial_number: Int::new(&[9])?,
+            gen_time: GeneralizedTime::from_unix_duration(std::time::Duration::from_secs(
+                signing_ts,
+            ))?,
+        };
+        let tst_der = tst.to_der()?;
+        let tst_hash = Sha256::digest(&tst_der);
+
+        let mut ct_vals = SetOfVec::new();
+        ct_vals.insert(Any::from_der(&OID_ID_CT_TST_INFO.to_der()?)?)?;
+        let attr_ct = TestCmsAttr {
+            attr_type: OID_CMS_CONTENT_TYPE,
+            attr_values: ct_vals,
+        };
+        let mut md_vals = SetOfVec::new();
+        md_vals.insert(Any::from_der(
+            &OctetString::new(tst_hash.as_slice())?.to_der()?,
+        )?)?;
+        let attr_md = TestCmsAttr {
+            attr_type: OID_CMS_MESSAGE_DIGEST,
+            attr_values: md_vals,
+        };
+        let mut signed_attrs_set = SetOfVec::new();
+        signed_attrs_set.insert(Any::from_der(&attr_ct.to_der()?)?)?;
+        signed_attrs_set.insert(Any::from_der(&attr_md.to_der()?)?)?;
+        let signed_attrs_inner = Any::from_der(&signed_attrs_set.to_der()?)?;
+        let mut implicit_attrs = vec![0xA0_u8];
+        Length::try_from(signed_attrs_inner.value().len())?.encode_to_vec(&mut implicit_attrs)?;
+        implicit_attrs.extend_from_slice(signed_attrs_inner.value());
+
+        let sid = TestIssuerAndSerial {
+            issuer: tsa_p384_cert.tbs_certificate().issuer().clone(),
+            serial_number: tsa_p384_cert.tbs_certificate().serial_number().clone(),
+        };
+        let digest_alg = AlgorithmIdentifierOwned {
+            oid: OID_SHA256,
+            parameters: None,
+        };
+        let sig_alg = AlgorithmIdentifierOwned {
+            oid: OID_ECDSA_SHA256,
+            parameters: None,
+        };
+        let mut one_si_body = Vec::new();
+        1_u8.encode_to_vec(&mut one_si_body)?;
+        sid.encode_to_vec(&mut one_si_body)?;
+        digest_alg.encode_to_vec(&mut one_si_body)?;
+        one_si_body.extend_from_slice(&implicit_attrs);
+        sig_alg.encode_to_vec(&mut one_si_body)?;
+        OctetString::new(&[0x30_u8, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01][..])?
+            .encode_to_vec(&mut one_si_body)?;
+        let mut one_si_seq = Vec::new();
+        Header::new(Tag::Sequence, Length::try_from(one_si_body.len())?)
+            .encode_to_vec(&mut one_si_seq)?;
+        one_si_seq.extend_from_slice(&one_si_body);
+
+        let mut all_si = Vec::new();
+        for _ in 0..signer_count {
+            all_si.extend_from_slice(&one_si_seq);
+        }
+        let mut si_set = Vec::new();
+        Header::new(Tag::Set, Length::try_from(all_si.len())?).encode_to_vec(&mut si_set)?;
+        si_set.extend_from_slice(&all_si);
+
+        let mut digest_algs = SetOfVec::new();
+        digest_algs.insert(digest_alg)?;
+        let encap = TestEncapContentInfo {
+            e_content_type: OID_ID_CT_TST_INFO,
+            e_content: OctetString::new(tst_der)?,
+        };
+
+        let mut sd_body = Vec::new();
+        3_u8.encode_to_vec(&mut sd_body)?;
+        digest_algs.encode_to_vec(&mut sd_body)?;
+        encap.encode_to_vec(&mut sd_body)?;
+        if cert_count > 0 {
+            let mut certs_inner = Vec::new();
+            for _ in 0..cert_count {
+                certs_inner.extend_from_slice(&tsa_p384_der);
+            }
+            sd_body.push(0xA0_u8);
+            Length::try_from(certs_inner.len())?.encode_to_vec(&mut sd_body)?;
+            sd_body.extend_from_slice(&certs_inner);
+        }
+        sd_body.extend_from_slice(&si_set);
+
+        let mut sd_seq = Vec::new();
+        Header::new(Tag::Sequence, Length::try_from(sd_body.len())?).encode_to_vec(&mut sd_seq)?;
+        sd_seq.extend_from_slice(&sd_body);
+
+        let ci = TestContentInfo {
+            content_type: OID_CMS_SIGNED_DATA,
+            content: Any::from_der(&sd_seq)?,
+        };
+        Ok(ci.to_der()?)
+    };
+
+    let cms_too_many_certs = build_bloated_cms(17, 1)?;
+    assert!(matches!(
+        verify_sigstore_bundle(
+            &manifest_bytes,
+            &build_v3_bundle_for(&leaf_der, &cms_too_many_certs),
+            &trust_root,
+            &policy
+        ),
+        Err(VerifyError::InputTooLarge("CMS embedded certificates"))
+    ));
+
+    let cms_too_many_signers = build_bloated_cms(1, 9)?;
+    assert!(matches!(
+        verify_sigstore_bundle(
+            &manifest_bytes,
+            &build_v3_bundle_for(&leaf_der, &cms_too_many_signers),
+            &trust_root,
+            &policy
+        ),
+        Err(VerifyError::InputTooLarge("CMS SignerInfo entries"))
+    ));
 
     Ok(())
 }
@@ -1963,14 +2211,20 @@ fn csp_allowlist_and_html5_smuggling_defenses() -> Result<(), Box<dyn std::error
         );
     }
 
-    // Checkout page Content-Type / charset parser-differential checks (explicit UTF-8 required).
+    // Checkout page Content-Type / charset parser-differential checks (strict unquoted UTF-8 required).
     audit_page_content_type(Some("text/html; charset=utf-8"))?;
-    audit_page_content_type(Some("TEXT/HTML; CHARSET=\"UTF-8\""))?;
+    audit_page_content_type(Some("TEXT/HTML; CHARSET=UTF-8"))?;
+    audit_page_content_type(Some("text/html ;\tcharset = utf-8"))?;
     for bad_ct in [
         None,
         Some("text/html"),
         Some("text/html;"),
+        Some("TEXT/HTML; CHARSET=\"UTF-8\""),
         Some("text/html; charset='utf-8'"),
+        Some("text/html; a=\"x; charset=utf-8; b=y\""),
+        Some("text/html; charset=utf-8; extra=1"),
+        Some("text/html; charset=utf-8;"),
+        Some("text/html; charset=\u{00A0}utf-8"),
         Some("application/xhtml+xml"),
         Some("text/html; charset=iso-2022-jp"),
         Some("text/html; charset=utf-16"),
@@ -2190,6 +2444,7 @@ fn live_http_no_redirects_skl_and_hardened_rebuild_checks() -> Result<(), Box<dy
     )?;
     let skl_bytes = serde_json::to_vec(&SklDocumentJson {
         entries: vec![skl_entry_to_json(&e0)],
+        latest_checkpoint: None,
     })?;
     let cp_json = serde_json::to_vec(&SklCheckpointJson {
         seq: 0,
@@ -2806,6 +3061,7 @@ fn workflow_hardening_and_storefront_js_security_suite() -> Result<(), Box<dyn s
     )?;
     let valid_skl_json = serde_json::to_string(&SklDocumentJson {
         entries: vec![skl_entry_to_json(&e0)],
+        latest_checkpoint: None,
     })?;
 
     let (attacker_id_sk, _attacker_id_vk) = Ed25519SigningKey::generate()?;
@@ -2819,6 +3075,7 @@ fn workflow_hardening_and_storefront_js_security_suite() -> Result<(), Box<dyn s
     )?;
     let forged_skl_json = serde_json::to_string(&SklDocumentJson {
         entries: vec![skl_entry_to_json(&forged_e0)],
+        latest_checkpoint: None,
     })?;
 
     let verified_summary = serde_json::json!({
@@ -3502,6 +3759,669 @@ fn storefront_golden_fixtures_schema_and_invariants() -> Result<(), Box<dyn std:
     assert!(ai_shapes["object_plaintext_body"]["ai_reply"].is_object());
     assert!(ai_shapes["object_reply_text"]["ai_reply"].is_object());
     assert!(ai_shapes["legacy_string"]["ai_reply"].is_string());
+
+    Ok(())
+}
+
+#[test]
+fn wave1_security_remediation_f01_f02_f03_f48_f04() -> Result<(), Box<dyn std::error::Error>> {
+    let (base_manifest, js_bytes, wasm_bytes) = sample_manifest()?;
+    let js_sri = compute_sri_sha384(&js_bytes);
+    let wasm_sri = compute_sri_sha384(&wasm_bytes);
+    let checkout_js = b"/* checkout */\n".to_vec();
+    let checkout_sri = compute_sri_sha384(&checkout_js);
+    let mut arts = base_manifest.artifacts.clone();
+    arts.push(hash_manifest_artifact(
+        "/assets/v0.1.0/checkout.js".to_owned(),
+        "text/javascript".to_owned(),
+        &checkout_js,
+    ));
+    let manifest = ReleaseManifestV1::build_from_artifacts(
+        base_manifest.release_version,
+        base_manifest.git_commit,
+        base_manifest.source_date_epoch,
+        base_manifest.builder_image_digest,
+        base_manifest.toolchain,
+        arts,
+    )?;
+
+    // =========================================================================
+    // F-01: Quoted Content-Type `;` split + `<meta charset>` in JSON `<script>` + 0x1B ESC controls
+    // =========================================================================
+    assert!(audit_page_content_type(Some("text/html; a=\"x; charset=utf-8; b=y\"")).is_err());
+    assert!(audit_page_content_type(Some("text/html; charset=\"utf-8\"")).is_err());
+    assert!(audit_page_content_type(Some("text/html; charset=utf-8; foo=bar")).is_err());
+    audit_page_content_type(Some("text/html; charset=utf-8"))?;
+
+    // Raw `<` in inline JSON / JSON-LD `<script>` MUST FAIL; `\u003c` escaping MUST PASS.
+    for bad_json_script in [
+        r#"<!doctype html><html><head><script type="application/json">{"m":"<meta charset='iso-2022-jp'>"}</script></head><body></body></html>"#,
+        r#"<!doctype html><html><head><script type="application/ld+json">{"name":"a < b"}</script></head><body></body></html>"#,
+    ] {
+        assert!(
+            audit_html_scripts(bad_json_script, &manifest).is_err(),
+            "expected raw '<' inside inline JSON script reject: {bad_json_script}"
+        );
+    }
+    let escaped_json_script = r#"<!doctype html><html><head><script type="application/json">{"m":"\u003cmeta charset='iso-2022-jp'\u003e"}</script></head><body></body></html>"#;
+    assert!(audit_html_scripts(escaped_json_script, &manifest).is_ok());
+
+    // Dangerous C0/C1 control characters (including 0x1B ESC for ISO-2022-JP desync) & control char refs MUST FAIL.
+    for bad_ctrl_html in [
+        "<!doctype html><html><body>\x1b$Bsmuggled\x1b(B</body></html>",
+        "<!doctype html><html><body>\x07bell</body></html>",
+        "<!doctype html><html><body>\x0bvtab</body></html>",
+        "<!doctype html><html><body>\x7fdel</body></html>",
+        "<!doctype html><html><body>\u{0085}nel</body></html>",
+        "<!doctype html><html><body>&#x1b;$B</body></html>",
+        "<!doctype html><html><body>&#0;</body></html>",
+    ] {
+        assert!(
+            audit_html_scripts(bad_ctrl_html, &manifest).is_err(),
+            "expected control char reject: {bad_ctrl_html:?}"
+        );
+    }
+    // Standard HTML whitespace (\t, \n, \r, \x0C) remains permitted.
+    assert!(
+        audit_html_scripts(
+            "<!doctype html>\r\n<html>\t<body>\x0cOK</body></html>",
+            &manifest
+        )
+        .is_ok()
+    );
+
+    // =========================================================================
+    // F-02: Forbidden 200 OK headers (Refresh, Location, Link, Speculation-Rules, etc.)
+    // =========================================================================
+    let mut ok_headers = HeaderMap::new();
+    ok_headers.insert(
+        "content-type".to_owned(),
+        vec!["text/html; charset=utf-8".to_owned()],
+    );
+    ok_headers.insert(
+        "x-content-type-options".to_owned(),
+        vec!["nosniff".to_owned()],
+    );
+    audit_page_forbidden_headers(&ok_headers)?;
+
+    for (hdr_name, hdr_val) in [
+        ("refresh", "0; url=/evil-checkout"),
+        ("location", "/evil-checkout"),
+        ("link", "</evil.js>; rel=preload; as=script"),
+        ("speculation-rules", "\"/.well-known/evil-spec.json\""),
+        ("reporting-endpoints", "default=\"https://evil.example/r\""),
+        (
+            "content-security-policy-report-only",
+            "default-src 'none'; report-uri https://evil.example/r",
+        ),
+        ("x-content-type-options", "sniff"),
+    ] {
+        let mut h = ok_headers.clone();
+        h.insert(hdr_name.to_owned(), vec![hdr_val.to_owned()]);
+        assert!(
+            audit_page_forbidden_headers(&h).is_err(),
+            "expected forbidden 200 OK header reject: {hdr_name}: {hdr_val}"
+        );
+    }
+
+    // Live HTTP 200 OK with `Refresh:` MUST fail `audit_live_site`.
+    let refresh_listener = TcpListener::bind("127.0.0.1:0")?;
+    let refresh_addr = refresh_listener.local_addr()?;
+    let refresh_server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = refresh_listener.accept() {
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'\r\nRefresh: 0; url=/evil\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+            );
+        }
+    });
+    assert!(matches!(
+        audit_live_site(
+            &format!("http://{refresh_addr}/checkout"),
+            &manifest,
+            true,
+            true
+        ),
+        Err(VerifyError::ServedAssetViolation(_))
+    ));
+    let _ = refresh_server.join();
+
+    // Non-ASCII `Refresh` header MUST fail `fetch_bounded`.
+    let bad_refresh_listener = TcpListener::bind("127.0.0.1:0")?;
+    let bad_refresh_addr = bad_refresh_listener.local_addr()?;
+    let bad_refresh_server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = bad_refresh_listener.accept() {
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nRefresh: 0; url=/\xff\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+            );
+        }
+    });
+    assert!(matches!(
+        sovret_verify::fetch_bounded(&format!("http://{bad_refresh_addr}/checkout"), true),
+        Err(VerifyError::ServedAssetViolation(_))
+    ));
+    let _ = bad_refresh_server.join();
+
+    // =========================================================================
+    // F-03: Audited DOM crypto config + tenant/slug/tier binding + WASM form-exfil defense
+    // =========================================================================
+    let tid_hex = "11111111111111111111111111111111";
+    let valid_strict_checkout = format!(
+        r#"<!doctype html>
+<html data-privacy-tier="strict" data-tenant-id-hex="{tid_hex}" data-store-slug="nordic-craft" data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}">
+<head><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}" defer></script></head>
+<body>
+  <header><form class="sv-search-box" action="/de/search" method="get" role="search"><input type="hidden" name="store" value="nordic-craft"><input type="search" name="q"></form></header>
+  <main><div data-privacy-tier="strict"><form id="sovret-checkout-form" method="dialog"><input type="text" data-sovret-field="strict_account_id"><button type="submit">Pay</button></form></div></main>
+</body></html>"#
+    );
+    let parsed_html = audit_html_page(&valid_strict_checkout, &manifest)?;
+    assert_eq!(parsed_html.html_privacy_tier.as_deref(), Some("strict"));
+    assert_eq!(parsed_html.html_tenant_id_hex.as_deref(), Some(tid_hex));
+    assert_eq!(parsed_html.html_store_slug.as_deref(), Some("nordic-craft"));
+
+    let site_report = sovret_verify::SiteAuditReport {
+        page_url: "https://shop.example/checkout".to_owned(),
+        scripts_verified: parsed_html.scripts_verified,
+        artifacts_verified: manifest.artifacts.len(),
+        html_privacy_tier: parsed_html.html_privacy_tier,
+        html_tenant_id_hex: parsed_html.html_tenant_id_hex,
+        html_store_slug: parsed_html.html_store_slug,
+        html_skl_checkpoint_json: parsed_html.html_skl_checkpoint_json,
+    };
+    let skl_url = validate_site_crypto_config(
+        "https://shop.example",
+        &site_report,
+        Some(tid_hex),
+        Some("strict"),
+    )?;
+    assert_eq!(
+        skl_url,
+        "https://shop.example/.well-known/sovret-skl.json?store=nordic-craft"
+    );
+    // Tenant mismatch, privacy tier downgrade/mismatch, and missing tier fail closed.
+    assert!(
+        validate_site_crypto_config(
+            "https://shop.example",
+            &site_report,
+            Some("22222222222222222222222222222222"),
+            Some("strict"),
+        )
+        .is_err()
+    );
+    assert!(
+        validate_site_crypto_config(
+            "https://shop.example",
+            &site_report,
+            Some(tid_hex),
+            Some("enhanced"),
+        )
+        .is_err()
+    );
+    let mut missing_tier_report = site_report;
+    missing_tier_report.html_privacy_tier = None;
+    assert!(
+        validate_site_crypto_config(
+            "https://shop.example",
+            &missing_tier_report,
+            Some(tid_hex),
+            Some("strict"),
+        )
+        .is_err()
+    );
+
+    // Enhanced checkout with footer newsletter form passes, while Strict rejects footer newsletter form.
+    let valid_enhanced_checkout = format!(
+        r#"<!doctype html>
+<html data-privacy-tier="enhanced" data-tenant-id-hex="{tid_hex}" data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}">
+<head><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}" defer></script></head>
+<body>
+  <main><form id="sovret-checkout-form" method="dialog"><button type="submit">Pay</button></form></main>
+  <footer><form data-sovret-newsletter-form="1" method="post" action="/api/v1/store/newsletter/subscribe"><input type="email" name="email"><button type="submit">Join</button></form></footer>
+</body></html>"#
+    );
+    assert!(audit_html_page(&valid_enhanced_checkout, &manifest).is_ok());
+
+    let wasm_head = format!(
+        r#"<!doctype html><html data-privacy-tier="strict" data-tenant-id-hex="{tid_hex}" data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><head><script src="/assets/v0.1.0/checkout.js" integrity="{checkout_sri}"></script></head><body>"#
+    );
+    for bad_f03_html in [
+        // Descendant data-privacy-tier downgrade
+        format!(r#"{wasm_head}<div data-privacy-tier="legacy"></div></body></html>"#),
+        format!(r#"{wasm_head}<div data-privacy-tier="enhanced"></div></body></html>"#),
+        // Workflow form gadget on WASM page
+        format!(
+            r#"{wasm_head}<main><form data-sovret-workflow-form="steal"><input name="email"></form></main></body></html>"#
+        ),
+        // Form with HTTP action / method=post / method=get
+        format!(
+            r#"{wasm_head}<main><form action="/api/v1/store/exfil" method="post"><input name="email"></form></main></body></html>"#
+        ),
+        format!(
+            r#"{wasm_head}<main><form method="post"><input name="email"></form></main></body></html>"#
+        ),
+        format!(
+            r#"{wasm_head}<main><form method="get"><input name="email"></form></main></body></html>"#
+        ),
+        // Button/input/textarea/select formaction hijack
+        format!(
+            r#"{wasm_head}<main><form method="dialog"><button formaction="/exfil">Pay</button></form></main></body></html>"#
+        ),
+        format!(
+            r#"{wasm_head}<main><form method="dialog"><input type="submit" formaction="/exfil"></form></main></body></html>"#
+        ),
+        format!(
+            r#"{wasm_head}<main><form method="dialog"><textarea formaction="/exfil"></textarea></form></main></body></html>"#
+        ),
+        format!(
+            r#"{wasm_head}<main><form method="dialog"><select formaction="/exfil"></select></form></main></body></html>"#
+        ),
+        // Cleartext strict_account_id form field name
+        format!(
+            r#"{wasm_head}<main><form method="dialog"><input name="strict_account_id"></form></main></body></html>"#
+        ),
+        // Footer newsletter form forbidden on Strict tier
+        format!(
+            r#"{wasm_head}<footer><form data-sovret-newsletter-form="1" method="post" action="/api/v1/store/newsletter/subscribe"><input type="email" name="email"></form></footer></body></html>"#
+        ),
+        // Header search form abused with `id` (targetable via form=...) or disallowed inputs
+        format!(
+            r#"{wasm_head}<header><form id="hijack" role="search" action="/search" method="get"><input type="search" name="q"></form></header></body></html>"#
+        ),
+        format!(
+            r#"{wasm_head}<header><form role="search" action="/search" method="get"><input type="text" name="email"></form></header></body></html>"#
+        ),
+        // Query-injection in data-store-slug
+        format!(
+            r#"<!doctype html><html data-store-slug="good&evil=1" data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><body></body></html>"#
+        ),
+    ] {
+        assert!(
+            audit_html_page(&bad_f03_html, &manifest).is_err(),
+            "expected F-03 reject: {bad_f03_html}"
+        );
+    }
+
+    // =========================================================================
+    // F-48: Unicode / ASCII whitespace `.trim()` SRI & href/base/dataset differential
+    // =========================================================================
+    for bad_f48_html in [
+        format!(
+            r#"<!doctype html><html><head><script src="/assets/v0.1.0/sovret_crypto_wasm.js" integrity="&#xA0;{js_sri}"></script></head><body></body></html>"#
+        ),
+        format!(
+            "<!doctype html><html><head><script src=\"/assets/v0.1.0/sovret_crypto_wasm.js\" integrity=\"\u{3000}{js_sri}\"></script></head><body></body></html>"
+        ),
+        format!(
+            r#"<!doctype html><html><head><script src="/assets/v0.1.0/sovret_crypto_wasm.js" integrity=" {js_sri}"></script></head><body></body></html>"#
+        ),
+        format!(
+            r#"<!doctype html><html><head><link rel="modulepreload" href="&#xA0;/assets/v0.1.0/sovret_crypto_wasm.js" integrity="&#xA0;{js_sri}"></head><body></body></html>"#
+        ),
+        format!(
+            r#"<!doctype html><html><head><link rel="modulepreload" href="/assets/v0.1.0/sovret_crypto_wasm.js" integrity="&#xA0;{js_sri}"></head><body></body></html>"#
+        ),
+        format!(
+            r#"<!doctype html><html><head><link rel="modulepreload" href="&#xA0;/assets/v0.1.0/sovret_crypto_wasm.js" integrity="{js_sri}"></head><body></body></html>"#
+        ),
+        format!(
+            r#"<!doctype html><html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="&#xA0;{js_sri}" data-wasm-bin-integrity="{wasm_sri}"><body></body></html>"#
+        ),
+        r#"<!doctype html><html><head><base href="&#xA0;/"></head><body></body></html>"#.to_owned(),
+        r#"<!doctype html><html><head><meta charset="&#xA0;utf-8"></head><body></body></html>"#
+            .to_owned(),
+    ] {
+        assert!(
+            audit_html_scripts(&bad_f48_html, &manifest).is_err(),
+            "expected F-48 whitespace-differential reject: {bad_f48_html}"
+        );
+    }
+
+    // =========================================================================
+    // F-04: `/.well-known/sovret-skl.json` `latest_checkpoint` acceptance + spoof rejection
+    // =========================================================================
+    let skl_tenant = [0x81_u8; 16];
+    let skl_tenant_hex = hex::encode(skl_tenant);
+    let (id_sk, id_vk) = Ed25519SigningKey::generate()?;
+    let (_, other_id_vk) = Ed25519SigningKey::generate()?;
+    let (_, org_pk) = XWingSecretKey::generate()?;
+    let e0 = SklEntryV1::sign_genesis(
+        skl_tenant,
+        VaultRole::OrgMaster,
+        org_pk,
+        &id_sk,
+        1_795_400_000,
+    )?;
+    let entry_json = skl_entry_to_json(&e0);
+    let matching_cp = SklCheckpointJson {
+        seq: 0,
+        entry_hash_hex: hex::encode(e0.entry_hash()),
+        identity_ed25519_pk_hex: hex::encode(id_vk.to_bytes()),
+    };
+
+    // (a) Without latest_checkpoint -> OK
+    let doc_no_cp = serde_json::to_vec(&SklDocumentJson {
+        entries: vec![entry_json.clone()],
+        latest_checkpoint: None,
+    })?;
+    assert_eq!(
+        verify_skl_document(&skl_tenant_hex, &doc_no_cp, None)?.latest_seq(),
+        0
+    );
+
+    // (b) With matching latest_checkpoint (exact api-server wire shape!) -> OK
+    let doc_with_cp = serde_json::to_vec(&SklDocumentJson {
+        entries: vec![entry_json.clone()],
+        latest_checkpoint: Some(matching_cp.clone()),
+    })?;
+    assert_eq!(
+        verify_skl_document(&skl_tenant_hex, &doc_with_cp, None)?.latest_seq(),
+        0
+    );
+
+    // (c) With mismatched/spoofed latest_checkpoint -> REJECTED!
+    let mut bad_hash = e0.entry_hash();
+    bad_hash[31] ^= 0x80;
+    for bad_cp in [
+        SklCheckpointJson {
+            seq: 1,
+            ..matching_cp.clone()
+        },
+        SklCheckpointJson {
+            entry_hash_hex: hex::encode(bad_hash),
+            ..matching_cp.clone()
+        },
+        SklCheckpointJson {
+            identity_ed25519_pk_hex: hex::encode(other_id_vk.to_bytes()),
+            ..matching_cp
+        },
+    ] {
+        let spoofed_doc = serde_json::to_vec(&SklDocumentJson {
+            entries: vec![entry_json.clone()],
+            latest_checkpoint: Some(bad_cp),
+        })?;
+        assert!(
+            matches!(
+                verify_skl_document(&skl_tenant_hex, &spoofed_doc, None),
+                Err(VerifyError::SklVerificationFailed(_))
+            ),
+            "spoofed latest_checkpoint must fail closed"
+        );
+    }
+
+    // Unknown top-level field MUST STILL be rejected by `deny_unknown_fields`.
+    let unknown_field_doc = serde_json::json!({
+        "entries": [entry_json],
+        "rogue_field": 123,
+    })
+    .to_string();
+    assert!(verify_skl_document(&skl_tenant_hex, unknown_field_doc.as_bytes(), None).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn wave5_security_remediation_f19_f21_f54() -> Result<(), Box<dyn std::error::Error>> {
+    use std::path::Path;
+    use std::process::Command;
+
+    let (manifest, js_bytes, wasm_bytes) = sample_manifest()?;
+    let js_sri = compute_sri_sha384(&js_bytes);
+    let wasm_sri = compute_sri_sha384(&wasm_bytes);
+
+    // =========================================================================
+    // F-19: CI / release / deterministic build script buyer-only export & parity gates
+    // =========================================================================
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("failed to locate workspace root")?;
+    let ci_wf = std::fs::read_to_string(workspace_root.join(".github/workflows/ci.yml"))?;
+    let release_wf =
+        std::fs::read_to_string(workspace_root.join(".github/workflows/release-wasm.yml"))?;
+    let build_sh =
+        std::fs::read_to_string(workspace_root.join("scripts/build-wasm-deterministic.sh"))?;
+
+    for (name, content) in [
+        ("ci.yml", &ci_wf),
+        ("release-wasm.yml", &release_wf),
+        ("scripts/build-wasm-deterministic.sh", &build_sh),
+    ] {
+        for forbidden_sym in [
+            "unwrap_recovery_backup_json",
+            "generate_staff_keypair_json",
+            "decrypt_rcenc_org_key",
+            "sign_skl_entry_json",
+        ] {
+            assert!(
+                content.contains(forbidden_sym),
+                "{name} must guard against leaked admin-tools export '{forbidden_sym}'"
+            );
+        }
+        assert!(
+            content.contains("unwrap_vip_group_key_strict_customer"),
+            "{name} must verify required buyer export unwrap_vip_group_key_strict_customer"
+        );
+        assert!(
+            content.contains("storefront-js/sovret_crypto_wasm.js") && content.contains("cmp -s"),
+            "{name} must enforce checked-in storefront-js/sovret_crypto_wasm.js parity"
+        );
+    }
+
+    // Extracted pre-sign script in release-wasm.yml MUST reject dist/sovret_crypto_wasm.js containing admin-tools exports!
+    let marker = "- name: Verify downloaded dist artifacts against release-manifest.json before signing\n        run: |\n";
+    let script_tail = release_wf
+        .split_once(marker)
+        .map(|(_, rest)| rest)
+        .ok_or("missing pre-sign verification step in release-wasm.yml")?;
+    let mut verify_script = String::new();
+    for line in script_tail.lines() {
+        if !line.is_empty() && !line.starts_with("          ") {
+            break;
+        }
+        verify_script.push_str(line.strip_prefix("          ").unwrap_or(""));
+        verify_script.push('\n');
+    }
+    if Command::new("bash").arg("--version").output().is_ok()
+        && Command::new("jq").arg("--version").output().is_ok()
+    {
+        let tmp = tempfile::tempdir()?;
+        let dist_dir = tmp.path().join("dist");
+        std::fs::create_dir_all(&dist_dir)?;
+        let ver = "0.1.0";
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let files = [
+            ("checkout.js", "text/javascript", &b"/* checkout */\n"[..]),
+            ("datastar.js", "text/javascript", &b"/* datastar */\n"[..]),
+            ("portal.js", "text/javascript", &b"/* portal */\n"[..]),
+            (
+                "sovret_crypto_wasm.js",
+                "text/javascript",
+                &b"export function unwrap_recovery_backup_json() {}\n"[..],
+            ),
+            (
+                "sovret_crypto_wasm_bg.wasm",
+                "application/wasm",
+                &b"\0asm\x01\0\0\0"[..],
+            ),
+            (
+                "storefront-live.js",
+                "text/javascript",
+                &b"/* live */\n"[..],
+            ),
+        ];
+        let mut arts = Vec::new();
+        for (fname, mime, bytes) in files {
+            std::fs::write(dist_dir.join(fname), bytes)?;
+            arts.push(hash_manifest_artifact(
+                format!("/assets/v{ver}/{fname}"),
+                mime.to_owned(),
+                bytes,
+            ));
+        }
+        let leaked_manifest = ReleaseManifestV1::build_from_artifacts(
+            ver.to_owned(),
+            commit.to_owned(),
+            1_795_400_000,
+            "sha256:39f68a3e8e3ff425f8945ffa91128e60ff930d53e17fbb5214e95824bdd46f1b".to_owned(),
+            ToolchainVersions {
+                rustc: "1.97.1".to_owned(),
+                wasm_bindgen_cli: "0.2.130".to_owned(),
+                binaryen: "version_133".to_owned(),
+            },
+            arts,
+        )?;
+        std::fs::write(
+            dist_dir.join("release-manifest.json"),
+            leaked_manifest.to_canonical_json()?,
+        )?;
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&verify_script)
+            .current_dir(tmp.path())
+            .env("GITHUB_REF_NAME", "v0.1.0")
+            .env("GITHUB_SHA", commit)
+            .output()?;
+        assert!(
+            !out.status.success(),
+            "pre-sign check must reject dist/sovret_crypto_wasm.js leaking admin-tools exports"
+        );
+    }
+
+    // =========================================================================
+    // F-21: Strict `default-src 'none'`, additive reporting / unknown directives,
+    //       `<fencedframe>` / `<template>`, and `<style>` / inline `style=` CSS exfiltration
+    // =========================================================================
+    let strict_csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'";
+    audit_csp_header(strict_csp)?;
+    audit_csp_header(&format!(
+        "{strict_csp}; child-src 'none'; manifest-src 'none'; fenced-frame-src 'none'; upgrade-insecure-requests"
+    ))?;
+
+    for bad_csp in [
+        // Missing default-src even when every individual directive is explicit!
+        "script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; frame-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; media-src 'self'",
+        // default-src 'self' instead of 'none'
+        "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; frame-src 'none'",
+        // Reporting directives in single policy
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; report-uri https://evil.example/csp",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; report-to csp-endpoint",
+        // Additive reporting / unknown directive smuggled in a second comma-separated policy!
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none', report-uri https://evil.example/csp",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none', report-to exfil",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none', unknown-directive 'self'",
+        // Permissive manifest-src / fenced-frame-src / child-src / valueless directive with args
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; manifest-src 'self'",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; fenced-frame-src https://evil.example",
+        "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests 'none'",
+    ] {
+        assert!(
+            audit_csp_header(bad_csp).is_err(),
+            "expected F-21 CSP reject: {bad_csp}"
+        );
+    }
+    // Multi-header additive reporting bypass MUST also fail!
+    assert!(audit_csp_headers(&[strict_csp, "report-uri https://evil.example/csp"]).is_err());
+    assert!(audit_csp_headers(&[strict_csp, "report-to exfil"]).is_err());
+
+    // Forbidden `<fencedframe>`, `<template>`, and CSS exfiltration primitives in `<style>` & inline `style=`.
+    for bad_f21_html in [
+        "<fencedframe src=\"/evil\"></fencedframe>",
+        "<template><script>alert(1)</script></template>",
+        "<style>@font-face { font-family: leak; src: url(/leak?c=a); }</style>",
+        "<style>@FONT-FACE { font-family: leak; }</style>",
+        "<style>@import '/leak.css';</style>",
+        "<style>@/**/import '/leak.css';</style>",
+        "<style>body { background-image: url(/leak?c=a); }</style>",
+        "<style>body { background-image: u/**/rl(/leak?c=a); }</style>",
+        "<style>body { background-image: image-set('/leak.png' 1x); }</style>",
+        "<style>body { background-image: -webkit-image-set('/leak.png' 1x); }</style>",
+        "<style>body { background: \\75 rl(/leak); }</style>",
+        "<style>body { color: red; /* unclosed comment</style>",
+        "<div style=\"background:url(/leak)\">x</div>",
+        "<div style=\"color:\\72ed\">x</div>",
+    ] {
+        assert!(
+            audit_html_scripts(bad_f21_html, &manifest).is_err(),
+            "expected F-21 HTML/CSS reject: {bad_f21_html}"
+        );
+    }
+    // Legitimate inline theme styles & comments pass cleanly.
+    audit_html_scripts(
+        "<!doctype html><html><head><style>:root { --sv-accent: #111; /* theme */ } .sv-btn > span { color: var(--sv-accent); }</style></head><body><div style=\"color: #111; margin: 0;\">OK</div></body></html>",
+        &manifest,
+    )?;
+
+    // =========================================================================
+    // F-54: Strict `<link rel>` allowlist, same-origin fetch hrefs, & X-DNS-Prefetch-Control
+    // =========================================================================
+    let valid_links_html = format!(
+        r#"<!doctype html>
+<html data-wasm-js-path="/assets/v0.1.0/sovret_crypto_wasm.js" data-wasm-bin-path="/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" data-wasm-js-integrity="{js_sri}" data-wasm-bin-integrity="{wasm_sri}">
+<head>
+  <meta http-equiv="x-dns-prefetch-control" content="off">
+  <link rel="canonical" href="https://shop.example/checkout">
+  <link rel="alternate" hreflang="de" href="https://shop.example/de/checkout">
+  <link rel="prev" href="https://shop.example/page/1">
+  <link rel="next" href="https://shop.example/page/3">
+  <link rel="stylesheet" href="/assets/v0.1.0/store.css">
+  <link rel="icon" href="/favicon.ico">
+  <link rel="shortcut icon" href="/favicon.ico">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="preload" as="image" href="/media/hero.webp" imagesrcset="/media/hero-1x.webp 1x, /media/hero-2x.webp 2x">
+</head>
+<body>OK</body></html>"#
+    );
+    audit_html_scripts(&valid_links_html, &manifest)?;
+
+    for bad_f54_html in [
+        r#"<link rel="dns-prefetch" href="https://tracker.example">"#,
+        r#"<link rel="preconnect" href="https://tracker.example">"#,
+        r#"<link rel="prefetch" href="https://tracker.example/x">"#,
+        r#"<link rel="prerender" href="https://tracker.example/x">"#,
+        r#"<link rel="manifest" href="/manifest.webmanifest">"#,
+        r#"<link rel="pingback" href="https://tracker.example/pb">"#,
+        r#"<link rel="unknown-hint" href="/x">"#,
+        r#"<link rel="" href="/x">"#,
+        r#"<link href="/x">"#,
+        r#"<link rel="shortcut" href="/favicon.ico">"#,
+        r#"<link rel="canonical stylesheet" href="https://evil.example/a.css">"#,
+        r#"<link rel="stylesheet" href="https://evil.example/a.css">"#,
+        r#"<link rel="stylesheet" href="//evil.example/a.css">"#,
+        r#"<link rel="stylesheet" href="/\evil.example/a.css">"#,
+        r#"<link rel="icon" href="https://evil.example/favicon.ico">"#,
+        r#"<link rel="apple-touch-icon" href="http://evil.example/icon.png">"#,
+        r#"<link rel="preload" as="image" href="https://evil.example/hero.jpg">"#,
+        r#"<link rel="preload" as="image" href="/hero.jpg" imagesrcset="/hero.jpg 1x, https://evil.example/hero2.jpg 2x">"#,
+        r#"<meta http-equiv="x-dns-prefetch-control" content="on">"#,
+        r#"<meta http-equiv="X-DNS-Prefetch-Control" content="ON">"#,
+        r#"<meta http-equiv="x-dns-prefetch-control">"#,
+    ] {
+        assert!(
+            audit_html_scripts(bad_f54_html, &manifest).is_err(),
+            "expected F-54 reject: {bad_f54_html}"
+        );
+    }
+
+    let mut hdrs_off = HeaderMap::new();
+    hdrs_off.insert("x-dns-prefetch-control".to_owned(), vec!["off".to_owned()]);
+    audit_page_forbidden_headers(&hdrs_off)?;
+
+    for bad_xdpc in ["on", "ON", ""] {
+        let mut hdrs_bad = HeaderMap::new();
+        hdrs_bad.insert(
+            "x-dns-prefetch-control".to_owned(),
+            vec![bad_xdpc.to_owned()],
+        );
+        assert!(
+            audit_page_forbidden_headers(&hdrs_bad).is_err(),
+            "expected X-DNS-Prefetch-Control: '{bad_xdpc}' reject"
+        );
+    }
 
     Ok(())
 }

@@ -685,4 +685,52 @@ mod wordlist_tests {
         let actual = hasher.finalize();
         assert_eq!(actual.as_slice(), expected.as_slice());
     }
+
+    #[test]
+    fn unwrap_recovery_backup_rejects_forged_all_zero_identity_seed() {
+        let tenant_a = [0x11_u8; 16];
+        let secret = RecoveryMasterSecret::from_bytes([0x55_u8; RECOVERY_SECRET_LEN]);
+        let (org_sk, _) = XWingSecretKey::from_seed_bytes([0x77_u8; XWING_SECRET_SEED_LEN]);
+        let mut forged_zero_pt =
+            Vec::with_capacity(RECOVERY_BACKUP_HEADER_LEN + RECOVERY_BACKUP_ENTRY_LEN);
+        forged_zero_pt.extend_from_slice(RECOVERY_BACKUP_MAGIC);
+        forged_zero_pt.push(RECOVERY_BACKUP_VERSION_V1);
+        forged_zero_pt.extend_from_slice(&tenant_a);
+        forged_zero_pt.extend_from_slice(&1_u32.to_be_bytes());
+        forged_zero_pt.extend_from_slice(&[0_u8; ED25519_SECRET_SEED_LEN]);
+        forged_zero_pt.push(1_u8);
+        forged_zero_pt.push(VaultRole::OrgMaster.as_u8());
+        forged_zero_pt.extend_from_slice(&1_u32.to_be_bytes());
+        forged_zero_pt.extend_from_slice(org_sk.to_seed_bytes().as_ref());
+
+        if let Ok(rec_kek) = secret.derive_recovery_kek(&tenant_a) {
+            let ctx = EnvelopeContext {
+                envelope_kind: EnvelopeKind::RecoveryBackup,
+                tenant_id: tenant_a,
+                resource_id: tenant_a,
+                privacy_tier: PrivacyTier::Strict,
+                schema_version: RECOVERY_BACKUP_SCHEMA_VERSION,
+            };
+            let forged_blob = encrypt_with_entropy(
+                &mut OsEntropy,
+                &forged_zero_pt,
+                &ctx,
+                EnvelopeFlags::default(),
+                &[RecipientSpec::SymmetricKek {
+                    recipient_type: RecipientType::RecoveryBip39,
+                    key_id: tenant_a,
+                    key_version: 1,
+                    kem_data: &[],
+                    kek: &rec_kek,
+                }],
+            );
+            assert!(forged_blob.is_ok());
+            if let Ok(wire) = forged_blob {
+                assert_eq!(
+                    unwrap_recovery_backup(&wire, &secret, &tenant_a, PrivacyTier::Strict, 1).err(),
+                    Some(CryptoError::InvalidRecoveryPayload)
+                );
+            }
+        }
+    }
 }

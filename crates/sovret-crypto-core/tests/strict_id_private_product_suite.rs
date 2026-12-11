@@ -10,17 +10,18 @@ use sovret_crypto_core::{
     Ed25519SigningKey, Ed25519VerifyingKey, EnvelopeContext, EnvelopeFlags, EnvelopeKind,
     MAX_ARGON2_M_COST_KIB, MAX_ARGON2_P_COST, MAX_ARGON2_T_COST, MAX_PASSWORD_LEN,
     MIN_ARGON2_M_COST_KIB, MIN_ARGON2_P_COST, MIN_ARGON2_T_COST, MIN_CHUNK_SIZE, PrivacyTier,
-    RCENC_HEADER_LEN, RCSTR_FIXED_HEADER_LEN, RecipientCredential, RecipientSpec, RecipientType,
-    STRICT_ACCOUNT_ID_BYTES_LEN, STRICT_ACCOUNT_ID_FORMATTED_LEN, STRICT_ACCOUNT_ID_MAX_INPUT_LEN,
-    STRICT_ACCOUNT_ID_TOTAL_CHARS, StrictAccountId, SymmetricKey, VIP_FRAGMENT_CHK_CONTEXT,
-    VIP_FRAGMENT_MAX_INPUT_LEN, VIP_FRAGMENT_TOKEN_LEN, VIP_GROUP_KEY_WRAP_SCHEMA_VERSION,
-    VIP_KEY_WRAP_MAGIC, VIP_KEY_WRAP_PAYLOAD_LEN, VipInviteFragment, XWingSecretKey,
+    RCENC_FORMAT_VERSION_V2, RCENC_HEADER_LEN, RCSTR_FIXED_HEADER_LEN, RecipientCredential,
+    RecipientSpec, RecipientType, STRICT_ACCOUNT_ID_BYTES_LEN, STRICT_ACCOUNT_ID_FORMATTED_LEN,
+    STRICT_ACCOUNT_ID_MAX_INPUT_LEN, STRICT_ACCOUNT_ID_TOTAL_CHARS, StrictAccountId, SymmetricKey,
+    VIP_FRAGMENT_CHK_CONTEXT, VIP_FRAGMENT_MAX_INPUT_LEN, VIP_FRAGMENT_TOKEN_LEN,
+    VIP_GROUP_KEY_WRAP_SCHEMA_VERSION, VIP_KEY_WRAP_PAYLOAD_LEN, VipInviteFragment, XWingSecretKey,
     compute_strict_lookup_index, decrypt, decrypt_private_product_password,
     decrypt_private_product_password_version, decrypt_private_product_vip,
     decrypt_private_product_vip_fragment, decrypt_stream, derive_password_kek, encrypt,
     encrypt_private_product_password, encrypt_private_product_password_with_rng,
     encrypt_private_product_vip, encrypt_private_product_vip_with_rng, encrypt_stream,
-    extract_password_slot, unwrap_vip_group_key, wrap_vip_group_key, wrap_vip_group_key_with_rng,
+    encrypt_v1_with_rng, extract_password_slot, parse_envelope, unwrap_vip_group_key,
+    wrap_vip_group_key, wrap_vip_group_key_with_rng,
 };
 
 /// Deterministic XOF-backed RNG strictly for reproducible KAT vectors and property tests.
@@ -1192,16 +1193,47 @@ fn private_product_vip_group_wrapping_url_fragment_and_domain_separation()
         key_version: 99,
         secret_key: &unrelated_sk,
     };
-    let wrap_ctx = EnvelopeContext {
+    // Standalone `encrypt` / `decrypt` MUST reject reserved (PrivateProduct, 0x8001) RCVIP domain.
+    let reserved_wrap_ctx = EnvelopeContext {
         envelope_kind: EnvelopeKind::PrivateProduct,
         tenant_id,
         resource_id: vip_group_id,
         privacy_tier: PrivacyTier::Strict,
         schema_version: VIP_GROUP_KEY_WRAP_SCHEMA_VERSION,
     };
+    assert_eq!(
+        encrypt(
+            &[0x11_u8; VIP_KEY_WRAP_PAYLOAD_LEN],
+            &reserved_wrap_ctx,
+            EnvelopeFlags::default(),
+            &[buyer_vault.recipient_spec(1)],
+        ),
+        Err(CryptoError::ReservedSchemaVersion(
+            VIP_GROUP_KEY_WRAP_SCHEMA_VERSION
+        ))
+    );
+    assert_eq!(
+        decrypt(
+            &wrapped_group,
+            &reserved_wrap_ctx,
+            &buyer_vault.recipient_credential(1),
+        )
+        .err(),
+        Some(CryptoError::ReservedSchemaVersion(
+            VIP_GROUP_KEY_WRAP_SCHEMA_VERSION
+        ))
+    );
+
+    let non_reserved_ctx = EnvelopeContext {
+        envelope_kind: EnvelopeKind::PrivateProduct,
+        tenant_id,
+        resource_id: vip_group_id,
+        privacy_tier: PrivacyTier::Strict,
+        schema_version: 1,
+    };
     let compressed_wrap = encrypt(
         &[0x11_u8; VIP_KEY_WRAP_PAYLOAD_LEN],
-        &wrap_ctx,
+        &non_reserved_ctx,
         EnvelopeFlags::new(true),
         &[buyer_vault.recipient_spec(1)],
     )?;
@@ -1218,7 +1250,7 @@ fn private_product_vip_group_wrapping_url_fragment_and_domain_separation()
     ));
     let oversized_wrap = encrypt(
         &[0x11_u8; 200],
-        &wrap_ctx,
+        &non_reserved_ctx,
         EnvelopeFlags::default(),
         &[buyer_vault.recipient_spec(1)],
     )?;
@@ -1230,51 +1262,6 @@ fn private_product_vip_group_wrapping_url_fragment_and_domain_separation()
             group_key_version,
             PrivacyTier::Strict,
             &unrelated_cred,
-        ),
-        Err(CryptoError::InvalidVipKeyPayload)
-    ));
-
-    // Malformed RCVIP inner payloads (bad magic or bad version of exact 74B) rejected.
-    let mut bad_magic_payload = [0_u8; VIP_KEY_WRAP_PAYLOAD_LEN];
-    bad_magic_payload[0..5].copy_from_slice(b"BAD!!");
-    bad_magic_payload[5] = 0x01;
-    bad_magic_payload[6..22].copy_from_slice(&tenant_id);
-    bad_magic_payload[22..38].copy_from_slice(&vip_group_id);
-    bad_magic_payload[38..42].copy_from_slice(&group_key_version.to_be_bytes());
-    let bad_magic_wrap = encrypt(
-        &bad_magic_payload,
-        &wrap_ctx,
-        EnvelopeFlags::default(),
-        &[buyer_vault.recipient_spec(1)],
-    )?;
-    assert!(matches!(
-        unwrap_vip_group_key(
-            &bad_magic_wrap,
-            tenant_id,
-            vip_group_id,
-            group_key_version,
-            PrivacyTier::Strict,
-            &buyer_vault.recipient_credential(1),
-        ),
-        Err(CryptoError::InvalidVipKeyPayload)
-    ));
-    let mut bad_ver_payload = bad_magic_payload;
-    bad_ver_payload[0..5].copy_from_slice(VIP_KEY_WRAP_MAGIC);
-    bad_ver_payload[5] = 0x02;
-    let bad_ver_wrap = encrypt(
-        &bad_ver_payload,
-        &wrap_ctx,
-        EnvelopeFlags::default(),
-        &[buyer_vault.recipient_spec(1)],
-    )?;
-    assert!(matches!(
-        unwrap_vip_group_key(
-            &bad_ver_wrap,
-            tenant_id,
-            vip_group_id,
-            group_key_version,
-            PrivacyTier::Strict,
-            &buyer_vault.recipient_credential(1),
         ),
         Err(CryptoError::InvalidVipKeyPayload)
     ));
@@ -1606,10 +1593,52 @@ fn golden_kat_vectors_strict_id_and_private_product_v1() -> Result<(), Box<dyn s
         pw.expected_kem_data_hex
     );
     assert_eq!(hex::encode(pw_kek.as_bytes()), pw.expected_argon2_kek_hex);
-    assert_eq!(pw_wire.len(), pw.expected_envelope_len);
+    // Multi-recipient PrivateProduct envelopes now emit key-committing RCENC v2 (+32B dek_commit),
+    // while read-only backward compatibility decrypts legacy RCENC v1 golden vectors cleanly.
     assert_eq!(
-        blake3::hash(&pw_wire).to_hex().as_str(),
+        parse_envelope(&pw_wire)?.header.format_version,
+        RCENC_FORMAT_VERSION_V2
+    );
+    assert_eq!(
+        pw_wire.len(),
+        pw.expected_envelope_len + sovret_crypto_core::DEK_COMMIT_LEN
+    );
+    let mut pw_v1_rng = DeterministicTestRng::from_label(pw.rng_label.as_bytes());
+    let mut pw_v1_salt = [0_u8; 32];
+    pw_v1_rng.try_fill_bytes(&mut pw_v1_salt)?;
+    let pw_v1_kem = Argon2idKemData::new(pw_v1_salt, pw_params)?;
+    let pw_v1_kem_bytes = pw_v1_kem.to_bytes();
+    let pw_wire_v1 = encrypt_v1_with_rng(
+        &mut pw_v1_rng,
+        &pw_pt,
+        &pw_ctx,
+        EnvelopeFlags::default(),
+        &[
+            RecipientSpec::SymmetricKek {
+                recipient_type: RecipientType::Argon2idPassword,
+                key_id: pw_product,
+                key_version: pw.password_version,
+                kem_data: &pw_v1_kem_bytes,
+                kek: &pw_kek,
+            },
+            RecipientSpec::XWing {
+                recipient_type: RecipientType::XWingOrgKey,
+                key_id: pw_org_pk.key_id(),
+                key_version: 1,
+                public_key: &pw_org_pk,
+            },
+        ],
+    )?;
+    assert_eq!(pw_wire_v1.len(), pw.expected_envelope_len);
+    assert_eq!(
+        blake3::hash(&pw_wire_v1).to_hex().as_str(),
         pw.expected_envelope_blake3_hex
+    );
+    assert_eq!(
+        decrypt_private_product_password(&pw_wire_v1, &pw_ctx, pw.password_utf8.as_bytes())?
+            .plaintext
+            .as_slice(),
+        pw_pt.as_slice()
     );
     assert_eq!(
         decrypt_private_product_password(&pw_wire, &pw_ctx, pw.password_utf8.as_bytes())?
@@ -1639,9 +1668,38 @@ fn golden_kat_vectors_strict_id_and_private_product_v1() -> Result<(), Box<dyn s
         blake3::hash(&member_wrap).to_hex().as_str(),
         vip.expected_member_wrap_blake3_hex
     );
-    assert_eq!(vip_prod_wire.len(), vip.expected_product_envelope_len);
     assert_eq!(
-        blake3::hash(&vip_prod_wire).to_hex().as_str(),
+        parse_envelope(&vip_prod_wire)?.header.format_version,
+        RCENC_FORMAT_VERSION_V2
+    );
+    assert_eq!(
+        vip_prod_wire.len(),
+        vip.expected_product_envelope_len + sovret_crypto_core::DEK_COMMIT_LEN
+    );
+    let mut vip_v1_rng = DeterministicTestRng::from_label(vip.rng_label_product.as_bytes());
+    let vip_prod_wire_v1 = encrypt_v1_with_rng(
+        &mut vip_v1_rng,
+        &vip_pt,
+        &vip_ctx,
+        EnvelopeFlags::default(),
+        &[
+            RecipientSpec::XWing {
+                recipient_type: RecipientType::XWingVipGroup,
+                key_id: vip_group_id,
+                key_version: vip.group_key_version,
+                public_key: &vip_pk,
+            },
+            RecipientSpec::XWing {
+                recipient_type: RecipientType::XWingOrgKey,
+                key_id: vip_org_pk.key_id(),
+                key_version: 1,
+                public_key: &vip_org_pk,
+            },
+        ],
+    )?;
+    assert_eq!(vip_prod_wire_v1.len(), vip.expected_product_envelope_len);
+    assert_eq!(
+        blake3::hash(&vip_prod_wire_v1).to_hex().as_str(),
         vip.expected_product_envelope_blake3_hex
     );
 
@@ -1654,6 +1712,18 @@ fn golden_kat_vectors_strict_id_and_private_product_v1() -> Result<(), Box<dyn s
         &member_vault.recipient_credential(1),
     )?;
     assert_eq!(unwrapped_pk, vip_pk);
+    assert_eq!(
+        decrypt_private_product_vip(
+            &vip_prod_wire_v1,
+            &vip_ctx,
+            vip_group_id,
+            vip.group_key_version,
+            &unwrapped_sk,
+        )?
+        .plaintext
+        .as_slice(),
+        vip_pt.as_slice()
+    );
     assert_eq!(
         decrypt_private_product_vip(
             &vip_prod_wire,
