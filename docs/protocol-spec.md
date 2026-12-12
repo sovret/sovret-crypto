@@ -1,6 +1,6 @@
 # `sovret-crypto` v1 Wire Protocol & Verification Specification
 
-Repository: `sovret/sovret-crypto` (Public, AGPL-3.0, `#![forbid(unsafe_code)]`, `no_std` + `wasm32-unknown-unknown` + native Rust, `zeroize` on all secret types, `subtle` constant-time comparisons, heap-`Box`ed ML-KEM matrices for WASM stack safety).
+Repository: `sovret/sovret-crypto` (Public, MIT OR Apache-2.0, `#![forbid(unsafe_code)]`, `no_std` + `wasm32-unknown-unknown` + native Rust, `zeroize` on all secret types, `subtle` constant-time comparisons, heap-`Box`ed ML-KEM matrices for WASM stack safety).
 
 ---
 

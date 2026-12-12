@@ -17,7 +17,6 @@ allow = [
   "BSD-2-Clause",
   "BSD-3-Clause",
   "ISC",
-  "AGPL-3.0-only",
   "CDLA-Permissive-2.0",
   "Unicode-3.0",
 ]

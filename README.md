@@ -2,7 +2,7 @@
   <img src="assets/sovret-wordmark.svg" alt="Sovret" width="320" />
 </p>
 
-# sovret-crypto (Public, AGPL-3.0)
+# sovret-crypto (Public, MIT OR Apache-2.0)
 
 Minimal, auditable, `#![forbid(unsafe_code)]` Rust + WebAssembly cryptography and verifiable-client toolkit powering 3-tier E2EE order records, post-quantum hybrid X-Wing (`ML-KEM-768 + X25519`) envelopes, Mullvad-style 128-bit Crockford Strict Account IDs, client-side private product/blog/download decryption, **minimal verifiable storefront client JS (`<= 50 KB` brotli)**, and Sigstore Rekor v2 JS-Proof verification.
 
@@ -21,3 +21,6 @@ See `docs/protocol-spec.md`.
 
 ## Security & Audits
 See `SECURITY.md`. Every release includes deterministic dual-path CI build verification and a Rekor v2 inclusion proof.
+
+## License
+Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option. See [LICENSE](LICENSE).
