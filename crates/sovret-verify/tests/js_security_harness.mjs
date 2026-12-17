@@ -26,6 +26,7 @@ function createDomEnvironment({
   wasmFactory = null,
   localStorageMap = new Map(),
   sessionStorageMap = new Map(),
+  consoleObj = undefined,
 } = {}) {
   class FakeAttr {
     #name;
@@ -59,73 +60,104 @@ function createDomEnvironment({
       this.#nodeType = nodeType;
     }
     get nodeType() {
-      return this.#nodeType;
+      return unwrapEl(this).#nodeType;
     }
     get childNodes() {
-      return this.#childNodes.slice();
+      return unwrapEl(this).#childNodes.slice();
     }
     get firstChild() {
-      return this.#childNodes[0] || null;
+      return unwrapEl(this).#childNodes[0] || null;
     }
     get nextSibling() {
-      if (!this.parentNode) return null;
-      const siblings = this.parentNode.#childNodes;
-      const idx = siblings.indexOf(this);
+      const self = unwrapEl(this);
+      if (!self.parentNode) return null;
+      const siblings = unwrapEl(self.parentNode).#childNodes;
+      let idx = siblings.indexOf(this);
+      if (idx === -1) idx = siblings.findIndex((s) => unwrapEl(s) === self);
       return idx >= 0 && idx + 1 < siblings.length ? siblings[idx + 1] : null;
     }
     get textContent() {
-      if (this.#nodeType === FakeNode.TEXT_NODE) return this.#text;
-      return this.#childNodes.map((c) => c.textContent).join("");
+      const self = unwrapEl(this);
+      if (self.#nodeType === FakeNode.TEXT_NODE) return self.#text;
+      return self.#childNodes.map((c) => c.textContent).join("");
     }
     set textContent(val) {
-      if (this.#nodeType === FakeNode.TEXT_NODE) {
-        this.#text = String(val ?? "");
+      const self = unwrapEl(this);
+      if (self.#nodeType === FakeNode.TEXT_NODE) {
+        self.#text = String(val ?? "");
         return;
       }
-      for (const c of this.#childNodes) c.parentNode = null;
-      this.#childNodes = [];
+      for (const c of self.#childNodes) c.parentNode = null;
+      self.#childNodes = [];
       const str = String(val ?? "");
       if (str) {
         const tn = new FakeText(str);
-        tn.ownerDocument = this.ownerDocument;
+        tn.ownerDocument = self.ownerDocument;
         tn.parentNode = this;
-        this.#childNodes.push(tn);
+        self.#childNodes.push(tn);
       }
     }
     appendChild(child) {
       return this.insertBefore(child, null);
     }
     insertBefore(newNode, refNode) {
+      const self = unwrapEl(this);
+      if (unwrapEl(newNode)._isFragment) {
+        const kids = unwrapEl(newNode)._rawChildren().slice();
+        for (const k of kids) {
+          this.insertBefore(k, refNode);
+        }
+        return newNode;
+      }
       if (newNode.parentNode) {
         newNode.parentNode.removeChild(newNode);
       }
       newNode.parentNode = this;
       if (refNode === null || refNode === undefined) {
-        this.#childNodes.push(newNode);
+        self.#childNodes.push(newNode);
       } else {
-        const idx = this.#childNodes.indexOf(refNode);
+        let idx = self.#childNodes.indexOf(refNode);
+        if (idx === -1) idx = self.#childNodes.findIndex((s) => unwrapEl(s) === unwrapEl(refNode));
         if (idx === -1) throw new Error("refNode not found");
-        this.#childNodes.splice(idx, 0, newNode);
+        self.#childNodes.splice(idx, 0, newNode);
       }
-      if (typeof this._onInsert === "function") {
-        this._onInsert(newNode);
+      if (typeof self._onInsert === "function") {
+        self._onInsert(newNode);
       }
       return newNode;
     }
+    get isConnected() {
+      let cur = unwrapEl(this);
+      while (cur) {
+        if (
+          cur === document ||
+          cur === document.documentElement ||
+          cur === document.body ||
+          cur === document.head
+        ) {
+          return true;
+        }
+        cur = cur.parentNode ? unwrapEl(cur.parentNode) : null;
+      }
+      return false;
+    }
     removeChild(child) {
-      const idx = this.#childNodes.indexOf(child);
+      const self = unwrapEl(this);
+      let idx = self.#childNodes.indexOf(child);
+      if (idx === -1) idx = self.#childNodes.findIndex((s) => unwrapEl(s) === unwrapEl(child));
       if (idx === -1) throw new Error("child not found");
-      this.#childNodes.splice(idx, 1);
+      self.#childNodes.splice(idx, 1);
       child.parentNode = null;
       return child;
     }
     replaceChildren(...nodes) {
-      for (const c of this.#childNodes) c.parentNode = null;
-      this.#childNodes = [];
+      const self = unwrapEl(this);
+      for (const c of self.#childNodes) c.parentNode = null;
+      self.#childNodes = [];
       for (const n of nodes) this.appendChild(n);
     }
     _rawChildren() {
-      return this.#childNodes;
+      return unwrapEl(this).#childNodes;
     }
   }
 
@@ -157,8 +189,14 @@ function createDomEnvironment({
     disabled = false;
     value = "";
     checked = false;
+    selected = false;
     download = "";
     onclick = null;
+    style = {
+      setProperty(k, v) {
+        this[k] = String(v);
+      },
+    };
 
     constructor(tagName, ns = XHTML_NS) {
       super(FakeNode.ELEMENT_NODE);
@@ -226,6 +264,36 @@ function createDomEnvironment({
     set className(v) {
       unwrapEl(this).setAttribute("class", String(v));
     }
+    get parentElement() {
+      const p = unwrapEl(this).parentNode;
+      return p && unwrapEl(p).nodeType === FakeNode.ELEMENT_NODE ? p : null;
+    }
+    get classList() {
+      const self = unwrapEl(this);
+      const tokens = () =>
+        (self.getAttribute("class") || "")
+          .split(/\s+/)
+          .filter(Boolean);
+      const save = (arr) => self.setAttribute("class", arr.join(" "));
+      return {
+        contains: (c) => tokens().includes(c),
+        add: (...cs) => {
+          const t = tokens();
+          for (const c of cs) if (c && !t.includes(c)) t.push(c);
+          save(t);
+        },
+        remove: (...cs) => save(tokens().filter((c) => !cs.includes(c))),
+        toggle: (c, force) => {
+          const t = tokens();
+          const has = t.includes(c);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next && !has) t.push(c);
+          if (!next && has) t.splice(t.indexOf(c), 1);
+          save(t);
+          return next;
+        },
+      };
+    }
     get href() {
       return unwrapEl(this).getAttribute("href") || "";
     }
@@ -261,6 +329,7 @@ function createDomEnvironment({
       if (lower === "hidden") self.hidden = true;
       if (lower === "disabled") self.disabled = true;
       if (lower === "checked") self.checked = true;
+      if (lower === "selected") self.selected = true;
     }
     hasAttribute(name) {
       return unwrapEl(this).#attrs.has(String(name).toLowerCase());
@@ -272,6 +341,18 @@ function createDomEnvironment({
       if (lower === "hidden") self.hidden = false;
       if (lower === "disabled") self.disabled = false;
       if (lower === "checked") self.checked = false;
+      if (lower === "selected") self.selected = false;
+    }
+    get innerHTML() {
+      const self = unwrapEl(this);
+      const root = self.tagName === "TEMPLATE" && self.content ? self.content : self;
+      return serializeChildren(root);
+    }
+    set innerHTML(val) {
+      const self = unwrapEl(this);
+      const root = self.tagName === "TEMPLATE" && self.content ? self.content : self;
+      root.replaceChildren();
+      parseSimpleHtmlInto(root, String(val ?? ""));
     }
     remove() {
       const self = unwrapEl(this);
@@ -311,6 +392,9 @@ function createDomEnvironment({
       for (const inp of this.querySelectorAll("input")) {
         inp.value = "";
       }
+    }
+    cloneNode(deep) {
+      return cloneTree(this, deep);
     }
     addEventListener(type, fn) {
       const self = unwrapEl(this);
@@ -382,6 +466,63 @@ function createDomEnvironment({
     const raw = new FakeElement(tagName, ns);
     if (String(tagName).toUpperCase() === "TEMPLATE") {
       raw.content = new FakeElement("DOCUMENT-FRAGMENT", XHTML_NS);
+      raw.content._isFragment = true;
+    }
+    if (String(tagName).toUpperCase() === "SELECT") {
+      let explicitValue;
+      Object.defineProperty(raw, "options", {
+        get: () => raw.querySelectorAll("option"),
+        set: () => {},
+        configurable: true,
+      });
+      Object.defineProperty(raw, "selectedIndex", {
+        get: () => {
+          const opts = raw.querySelectorAll("option");
+          const idx = opts.findIndex((o) => o.selected);
+          return idx >= 0 ? idx : opts.length > 0 ? 0 : -1;
+        },
+        set: (idx) => {
+          explicitValue = undefined;
+          const n = Number(idx);
+          const opts = raw.querySelectorAll("option");
+          opts.forEach((o, i) => {
+            o.selected = i === n;
+          });
+        },
+        configurable: true,
+      });
+      Object.defineProperty(raw, "value", {
+        get: () => {
+          if (explicitValue !== undefined) return explicitValue;
+          const opts = raw.querySelectorAll("option");
+          const hit = opts.find((o) => o.selected) || opts[0];
+          return hit ? (hit.getAttribute("value") ?? hit.textContent) : "";
+        },
+        set: (v) => {
+          const str = String(v);
+          const opts = raw.querySelectorAll("option");
+          const match = opts.find((o) => (o.getAttribute("value") ?? o.textContent) === str);
+          if (match) {
+            explicitValue = undefined;
+            for (const o of opts) o.selected = o === match;
+          } else {
+            explicitValue = str;
+          }
+        },
+        configurable: true,
+      });
+    }
+    if (String(tagName).toUpperCase() === "TEXTAREA") {
+      let dirtyVal = false;
+      let curVal = "";
+      Object.defineProperty(raw, "value", {
+        get: () => (dirtyVal ? curVal : raw.textContent),
+        set: (v) => {
+          dirtyVal = true;
+          curVal = String(v);
+        },
+        configurable: true,
+      });
     }
     if (String(tagName).toUpperCase() === "SCRIPT") {
       for (const [prop, attr] of [
@@ -499,8 +640,11 @@ function createDomEnvironment({
     for (const a of raw.attributes) {
       copy.setAttribute(a.name, a.value);
     }
-    copy.value = raw.value;
+    if (raw.tagName !== "SELECT") {
+      copy.value = raw.value;
+    }
     copy.checked = raw.checked;
+    copy.selected = raw.selected;
     copy.hidden = raw.hidden;
     if (deep) {
       if (raw.tagName === "TEMPLATE" && raw.content) {
@@ -532,6 +676,47 @@ function createDomEnvironment({
     "WBR",
   ]);
 
+  function escapeHtmlText(str) {
+    return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function escapeHtmlAttr(str) {
+    return String(str).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+  }
+
+  function decodeHtmlEntities(str) {
+    return String(str)
+      .replace(/&quot;/g, '"')
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&");
+  }
+
+  function serializeChildren(node) {
+    return unwrapEl(node)
+      ._rawChildren()
+      .map((ch) => serializeNode(ch))
+      .join("");
+  }
+
+  function serializeNode(node) {
+    const raw = unwrapEl(node);
+    if (raw.nodeType === FakeNode.TEXT_NODE) {
+      return escapeHtmlText(raw.textContent);
+    }
+    const tag = raw.tagName.toLowerCase();
+    let attrs = "";
+    for (const a of raw.attributes) {
+      attrs += ` ${a.name}="${escapeHtmlAttr(a.value)}"`;
+    }
+    if (VOID_TAGS.has(raw.tagName)) {
+      return `<${tag}${attrs}>`;
+    }
+    const inner =
+      raw.tagName === "TEMPLATE" && raw.content ? serializeChildren(raw.content) : serializeChildren(raw);
+    return `<${tag}${attrs}>${inner}</${tag}>`;
+  }
+
   function parseSimpleHtmlInto(bodyEl, html) {
     const stack = [bodyEl];
     const tokenRe = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9:-]+)\s*>|<([a-zA-Z0-9:-]+)((?:\s+[^\s>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*)\s*(\/?)>|([^<]+)/g;
@@ -561,6 +746,7 @@ function createDomEnvironment({
         }
 
         const el = makeElement(rawTag, ns);
+        el.ownerDocument = bodyEl.ownerDocument;
         parseAttrsInto(el, attrChunk);
         targetContainer.appendChild(el);
         if (!selfClose) {
@@ -569,7 +755,9 @@ function createDomEnvironment({
       } else if (m[5]) {
         const parent = stack[stack.length - 1];
         const targetContainer = unwrapEl(parent).tagName === "TEMPLATE" ? unwrapEl(parent).content : parent;
-        targetContainer.appendChild(new FakeText(m[5]));
+        const tn = new FakeText(decodeHtmlEntities(m[5]));
+        tn.ownerDocument = bodyEl.ownerDocument;
+        targetContainer.appendChild(tn);
       }
     }
   }
@@ -579,7 +767,7 @@ function createDomEnvironment({
     let am;
     while ((am = attrRe.exec(chunk)) !== null) {
       const k = am[1];
-      const v = am[2] ?? am[3] ?? am[4] ?? "";
+      const v = decodeHtmlEntities(am[2] ?? am[3] ?? am[4] ?? "");
       el.setAttribute(k, v);
     }
   }
@@ -623,13 +811,13 @@ function createDomEnvironment({
     }
     getElementById(id) {
       if (!id) return null;
-      return this.body.querySelector("#" + id) || null;
+      return this.documentElement.querySelector("#" + id) || null;
     }
     querySelectorAll(sel) {
-      return this.body.querySelectorAll(sel);
+      return this.documentElement.querySelectorAll(sel);
     }
     querySelector(sel) {
-      return this.body.querySelector(sel);
+      return this.documentElement.querySelector(sel);
     }
     createTreeWalker(root) {
       const elements = [];
@@ -655,6 +843,15 @@ function createDomEnvironment({
       if (!this.#listeners.has(type)) this.#listeners.set(type, []);
       this.#listeners.get(type).push(fn);
     }
+    removeEventListener(type, fn) {
+      const list = this.#listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+    _listenerCount(type) {
+      return (this.#listeners.get(type) || []).length;
+    }
     async dispatchAsync(ev) {
       const list = (this.#listeners.get(ev.type) || []).slice();
       for (const fn of list) {
@@ -675,7 +872,7 @@ function createDomEnvironment({
     #entries = [];
     constructor(form) {
       if (form) {
-        for (const inp of form.querySelectorAll("input")) {
+        for (const inp of form.querySelectorAll("input, textarea, select")) {
           const n = inp.getAttribute("name");
           if (n) this.#entries.push([n, inp.value || ""]);
         }
@@ -850,7 +1047,28 @@ function createDomEnvironment({
   );
   URLWithBlob.prototype = URL.prototype;
 
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = String(type);
+      this.bubbles = Boolean(init?.bubbles);
+      this.cancelable = Boolean(init?.cancelable);
+      this.defaultPrevented = false;
+    }
+    preventDefault() {
+      this.defaultPrevented = true;
+    }
+    stopPropagation() {}
+  }
+
+  class FakeCustomEvent extends FakeEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.detail = init?.detail !== undefined ? init.detail : null;
+    }
+  }
+
   const timers = [];
+  const intervals = [];
   const windowObj = {
     location: locationObj,
     history: historyObj,
@@ -871,6 +1089,8 @@ function createDomEnvironment({
     Node: FakeNode,
     Element: FakeElement,
     Attr: FakeAttr,
+    Event: FakeEvent,
+    CustomEvent: FakeCustomEvent,
     NodeFilter: { SHOW_ELEMENT: 1 },
     DOMParser: FakeDOMParser,
     FormData: FakeFormData,
@@ -890,21 +1110,43 @@ function createDomEnvironment({
     scrollY: 0,
     scrollTo() {},
     setTimeout(fn, ms) {
-      timers.push({ fn, ms });
-      return timers.length;
+      const entry = { id: timers.length + 1, fn, ms, cleared: false };
+      timers.push(entry);
+      return entry.id;
     },
-    clearTimeout() {},
-    setInterval() {
-      return 1;
+    clearTimeout(id) {
+      const entry = timers.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    setInterval(fn, ms) {
+      const entry = { id: intervals.length + 1, fn, ms, cleared: false };
+      intervals.push(entry);
+      return entry.id;
+    },
+    clearInterval(id) {
+      const entry = intervals.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
     },
     addEventListener(type, fn) {
       if (!windowListeners.has(type)) windowListeners.set(type, []);
       windowListeners.get(type).push(fn);
     },
+    removeEventListener(type, fn) {
+      const list = windowListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(ev) {
+      const list = (windowListeners.get(ev.type) || []).slice();
+      for (const fn of list) fn(ev);
+      return !ev.defaultPrevented;
+    },
     async dispatchWindowEvent(type, ev = {}) {
       const list = (windowListeners.get(type) || []).slice();
       for (const fn of list) await fn({ type, ...ev });
     },
+    ...(consoleObj !== undefined ? { console: consoleObj } : {}),
     document,
   };
   windowObj.window = windowObj;
@@ -953,6 +1195,7 @@ function createDomEnvironment({
     document,
     parseSimpleHtmlInto,
     evalScript,
+    vmRun: (code) => vm.runInContext(code, context),
     historyCalls,
     assignedUrls,
     createdDownloads,
@@ -961,6 +1204,7 @@ function createDomEnvironment({
     scriptLoads,
     moduleMap,
     timers,
+    intervals,
     localStorageMap,
     sessionStorageMap: sessionMap,
   };
@@ -1009,6 +1253,11 @@ async function main() {
       /\beval\s*\(|new\s+Function\b/.test(codeOnly),
       false,
       `${name} must stay zero-eval`,
+    );
+    assert.equal(
+      /\bdebugger\b/.test(codeOnly),
+      false,
+      `${name} must stay zero-debugger`,
     );
     const br = zlib.brotliCompressSync(Buffer.from(src, "utf8"), {
       params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
@@ -1624,6 +1873,54 @@ async function main() {
       "checkout attaches solved PoW payload",
     );
     assert.equal(postedCheckoutBody.full_name, undefined, "Strict checkout sends zero plaintext PII");
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(postedCheckoutBody, "strict_notification_email"),
+      false,
+      "Strict checkout omits strict_notification_email when input is absent",
+    );
+
+    // Optional strict_notification_email: blank/whitespace MUST omit key; non-empty MUST appear
+    // strictly on top-level POST payload and NEVER inside RCENC buyer plaintext.
+    const notifInput = env.document.createElement("input");
+    notifInput.setAttribute("id", "co-strict-notif-email");
+    notifInput.setAttribute("type", "email");
+    notifInput.setAttribute("data-sovret-field", "strict_notification_email");
+    notifInput.value = "   ";
+    form.appendChild(notifInput);
+
+    postedCheckoutBody = null;
+    encryptCalls.length = 0;
+    await form.dispatchAsync({ type: "submit", preventDefault() {} });
+    assert.ok(postedCheckoutBody, "Strict checkout succeeds with blank optional notification email");
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(postedCheckoutBody, "strict_notification_email"),
+      false,
+      "Strict checkout omits strict_notification_email when blank/whitespace",
+    );
+
+    notifInput.value = "  buyer@privacy.example  ";
+    postedCheckoutBody = null;
+    encryptCalls.length = 0;
+    await form.dispatchAsync({ type: "submit", preventDefault() {} });
+    assert.ok(postedCheckoutBody, "Strict checkout succeeds with optional notification email");
+    assert.equal(
+      postedCheckoutBody.strict_notification_email,
+      "buyer@privacy.example",
+      "Strict checkout sends trimmed strict_notification_email at top level",
+    );
+    assert.equal(postedCheckoutBody.email, undefined, "Strict checkout never sets top-level email");
+    assert.equal(encryptCalls.length, 2);
+    assert.equal(
+      encryptCalls[0].plaintext_utf8.includes("buyer@privacy.example"),
+      false,
+      "strict_notification_email MUST NOT be placed inside fulfillment RCENC plaintext",
+    );
+    assert.equal(
+      encryptCalls[1].plaintext_utf8.includes("buyer@privacy.example"),
+      false,
+      "strict_notification_email MUST NOT be placed inside accounting RCENC plaintext",
+    );
+    notifInput.remove();
 
     const pinnedKey = "sovret_skl_checkpoint:" + vectors.tenant_id_hex;
     assert.ok(sharedLs.has(pinnedKey), "TOFU SKL checkpoint persisted in localStorage");
@@ -4515,6 +4812,7 @@ async function main() {
           '  <input name="destination_country" value="DE">',
           '  <input name="full_name" value="Ada Consent">',
           '  <input name="email" value="ada@example.test">',
+          '  <input data-sovret-field="strict_notification_email" value="ignored-on-enhanced@example.test">',
           '  <input type="checkbox" data-sovret-eu-waiver-immediate data-waiver-version="eu-uk-2026-v1" name="accepted_immediate_performance" checked required>',
           '  <input type="checkbox" data-sovret-eu-waiver-loss name="acknowledged_loss_of_withdrawal_right" checked required>',
           '  <input type="checkbox" data-sovret-consent="marketing_email_opt_in" checked>',
@@ -4537,6 +4835,11 @@ async function main() {
       await stripeEnv.document.getElementById("sovret-checkout-form").dispatchAsync({ type: "submit", preventDefault() {} });
 
       assert.equal(nonStrictPosted.length, 1);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(nonStrictPosted[0], "strict_notification_email"),
+        false,
+        "Non-Strict checkout MUST NOT emit strict_notification_email",
+      );
       assert.deepEqual(
         nonStrictPosted[0].eu_withdrawal_waiver,
         golden.checkout_request_consent_contract.eu_withdrawal_waiver,
@@ -6162,6 +6465,2329 @@ async function main() {
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(authSecretBuf.every((b) => b === 0), true, "17: secret wiped on HTTP failure");
     assert.deepEqual(discardedHandles, [42], "17: opaque_discard_state invoked on HTTP failure");
+  }
+
+  // =========================================================================
+  // 18. PDP Variant-to-Image Switching & URL Sanitization (storefront-live.js)
+  // =========================================================================
+  {
+    const pdpEnv = createDomEnvironment({ url: "https://store.example/products/lamp" });
+    pdpEnv.parseSimpleHtmlInto(
+      pdpEnv.document.body,
+      `<main id="main-content">` +
+        `<picture id="pdp-pic">` +
+        `<source id="src-jxl" type="image/jxl" srcset="/media/lamp-brass.jxl">` +
+        `<source id="src-avif" type="image/avif" srcset="/media/lamp-brass.avif">` +
+        `<source id="src-webp" type="image/webp" srcset="/media/lamp-brass.webp">` +
+        `<img id="sovret-pdp-main-img" data-sovret-pdp-main-img="1" src="/media/lamp-brass.webp" alt="Brass Lamp">` +
+        `</picture>` +
+        `<div class="sv-pdp-thumbs">` +
+        `<button id="thumb-brass" type="button" data-sovret-gallery-thumb data-src="/media/lamp-brass.webp" data-jxl-src="/media/lamp-brass.jxl" data-avif-src="/media/lamp-brass.avif" data-webp-src="/media/lamp-brass.webp" data-alt="Brass" data-media-id="media-brass" data-variant-id="var-brass" aria-current="true" class="sv-thumb is-active"></button>` +
+        `<button id="thumb-onyx" type="button" data-sovret-gallery-thumb data-src="/media/lamp-onyx.webp" data-jxl-src="/media/lamp-onyx.jxl" data-avif-src="/media/lamp-onyx.avif" data-webp-src="/media/lamp-onyx.webp" data-alt="Onyx" data-media-id="media-onyx" data-variant-id="var-onyx" class="sv-thumb"></button>` +
+        `</div>` +
+        `<a id="btn-onyx" href="?variant=LMP-O" data-sovret-variant-btn data-variant-id="var-onyx" data-sku="LMP-O" data-price-formatted="€59.00" data-stock-label="In stock" data-sellable="true" data-variant-media-id="media-onyx" data-variant-image-url="/media/lamp-onyx.webp">Onyx</a>` +
+        `<a id="btn-direct" href="?variant=LMP-C" data-sovret-variant-btn data-variant-id="var-chrome" data-sku="LMP-C" data-price-formatted="€65.00" data-stock-label="In stock" data-sellable="true" data-variant-image-url="/theme-assets/sleek/lamp-chrome.webp">Chrome</a>` +
+        `<a id="btn-evil" href="?variant=LMP-X" data-sovret-variant-btn data-variant-id="var-evil" data-sku="LMP-X" data-variant-image-url="javascript:alert(1)">Evil</a>` +
+        `<a id="btn-cross" href="?variant=LMP-Y" data-sovret-variant-btn data-variant-id="var-cross" data-sku="LMP-Y" data-variant-image-url="https://evil.example/x.webp">Cross</a>` +
+        `<a id="btn-trav" href="?variant=LMP-Z" data-sovret-variant-btn data-variant-id="var-trav" data-sku="LMP-Z" data-variant-image-url="/media/../secret.webp">Trav</a>` +
+        `<a id="btn-enc-trav" href="?variant=LMP-T" data-sovret-variant-btn data-variant-id="var-enc-trav" data-sku="LMP-T" data-variant-image-url="/media/%2e%2e/other.webp">EncTrav</a>` +
+        `<a id="btn-dbl-trav" href="?variant=LMP-D" data-sovret-variant-btn data-variant-id="var-dbl-trav" data-sku="LMP-D" data-variant-image-url="/media/%252e%252e/other.webp">DblTrav</a>` +
+        `<a id="btn-svg" href="?variant=LMP-S" data-sovret-variant-btn data-variant-id="var-svg" data-sku="LMP-S" data-variant-image-url="/theme-assets/icon.svg">Svg</a>` +
+        `<a id="btn-enc-svg" href="?variant=LMP-S2" data-sovret-variant-btn data-variant-id="var-enc-svg" data-sku="LMP-S2" data-variant-image-url="/theme-assets/icon.%73vg">EncSvg</a>` +
+        `<a id="btn-html" href="?variant=LMP-H" data-sovret-variant-btn data-variant-id="var-html" data-sku="LMP-H" data-variant-image-url="/media/payload.html">Html</a>` +
+        `<a id="btn-js" href="?variant=LMP-JS" data-sovret-variant-btn data-variant-id="var-js" data-sku="LMP-JS" data-variant-image-url="/media/app.mjs">Js</a>` +
+        `<a id="btn-jxl" href="?variant=LMP-J" data-sovret-variant-btn data-variant-id="var-jxl" data-sku="LMP-J" data-variant-image-url="/media/photo.jxl">Jxl</a>` +
+        `<a id="btn-jxl-q" href="?variant=LMP-JQ" data-sovret-variant-btn data-variant-id="var-jxl-q" data-sku="LMP-JQ" data-variant-image-url="/media/photo?format=jxl">JxlQ</a>` +
+        `<select id="var-sel" data-sovret-variant-select>` +
+        `<option id="opt-brass" value="LMP-B" data-variant-id="var-brass" data-sku="LMP-B" data-price-formatted="€49.00" data-variant-media-id="media-brass" data-variant-image-url="/media/lamp-brass.webp">Brass</option>` +
+        `<option id="opt-onyx" value="LMP-O" data-variant-id="var-onyx" data-sku="LMP-O" data-price-formatted="€59.00" data-variant-media-id="media-onyx" data-variant-image-url="/media/lamp-onyx.webp">Onyx</option>` +
+        `</select>` +
+        `<input id="var-radio" type="radio" data-sovret-variant-radio data-variant-id="var-onyx" data-sku="LMP-O" data-variant-media-id="media-onyx" data-variant-image-url="/media/lamp-onyx.webp">` +
+        `</main>`,
+    );
+    pdpEnv.evalScript(jsFiles.datastar);
+    pdpEnv.evalScript(jsFiles.live);
+
+    const mainImg = pdpEnv.document.getElementById("sovret-pdp-main-img");
+    const srcJxl = pdpEnv.document.getElementById("src-jxl");
+    const srcAvif = pdpEnv.document.getElementById("src-avif");
+    const srcWebp = pdpEnv.document.getElementById("src-webp");
+    const thumbBrass = pdpEnv.document.getElementById("thumb-brass");
+    const thumbOnyx = pdpEnv.document.getElementById("thumb-onyx");
+    const click = async (id) => {
+      await pdpEnv.document.dispatchAsync({
+        type: "click",
+        target: pdpEnv.document.getElementById(id),
+        button: 0,
+        preventDefault() {},
+      });
+    };
+
+    // 18a. Swatch button click switches main img, <picture> sources, and active gallery thumb
+    await click("btn-onyx");
+    assert.equal(mainImg.getAttribute("src"), "/media/lamp-onyx.webp", "18a: swatch click updates main img src");
+    assert.equal(srcJxl.getAttribute("srcset"), "/media/lamp-onyx.jxl", "18a: swatch click updates jxl source");
+    assert.equal(srcAvif.getAttribute("srcset"), "/media/lamp-onyx.avif", "18a: swatch click updates avif source");
+    assert.equal(srcWebp.getAttribute("srcset"), "/media/lamp-onyx.webp", "18a: swatch click updates webp source");
+    assert.equal(thumbOnyx.getAttribute("aria-current"), "true", "18a: onyx thumb marked aria-current");
+    assert.equal(thumbOnyx.classList.contains("is-active"), true, "18a: onyx thumb gets is-active");
+    assert.equal(thumbBrass.getAttribute("aria-current"), null, "18a: brass thumb aria-current cleared");
+    assert.equal(thumbBrass.classList.contains("is-active"), false, "18a: brass thumb is-active cleared");
+
+    // 18b. <select data-sovret-variant-select> change switches back to Brass
+    const sel = pdpEnv.document.getElementById("var-sel");
+    sel.options = sel.querySelectorAll("option");
+    sel.selectedIndex = 0;
+    await pdpEnv.document.dispatchAsync({ type: "change", target: sel });
+    assert.equal(mainImg.getAttribute("src"), "/media/lamp-brass.webp", "18b: select change updates main img src");
+    assert.equal(thumbBrass.getAttribute("aria-current"), "true", "18b: brass thumb marked aria-current");
+    assert.equal(thumbOnyx.getAttribute("aria-current"), null, "18b: onyx thumb cleared");
+
+    // 18c. Radio input change switches to Onyx
+    await pdpEnv.document.dispatchAsync({ type: "change", target: pdpEnv.document.getElementById("var-radio") });
+    assert.equal(mainImg.getAttribute("src"), "/media/lamp-onyx.webp", "18c: radio change updates main img src");
+    assert.equal(thumbOnyx.getAttribute("aria-current"), "true", "18c: onyx thumb marked aria-current");
+
+    // 18d. Direct /theme-assets/ URL with no matching gallery thumb updates src & clears stale <source>s/thumbs
+    await click("btn-direct");
+    assert.equal(mainImg.getAttribute("src"), "/theme-assets/sleek/lamp-chrome.webp", "18d: safe /theme-assets/ URL applied");
+    assert.equal(pdpEnv.document.getElementById("pdp-pic").querySelectorAll("source").length, 0, "18d: stale <source> elements cleared");
+    assert.equal(thumbOnyx.getAttribute("aria-current"), null, "18d: stale thumb highlight cleared");
+
+    // 18e. Hostile/non-raster URLs (javascript:, cross-origin, traversal, encoded traversal,
+    // active extensions .svg/.html/.mjs, and .jxl/format=jxl on <img src>) MUST be ignored
+    for (const badId of [
+      "btn-evil",
+      "btn-cross",
+      "btn-trav",
+      "btn-enc-trav",
+      "btn-dbl-trav",
+      "btn-svg",
+      "btn-enc-svg",
+      "btn-html",
+      "btn-js",
+      "btn-jxl",
+      "btn-jxl-q",
+    ]) {
+      await click(badId);
+      assert.equal(
+        mainImg.getAttribute("src"),
+        "/theme-assets/sleek/lamp-chrome.webp",
+        `18e: hostile URL on ${badId} must not mutate main img src`,
+      );
+    }
+  }
+
+  // =========================================================================
+  // 19. Structured Multi-Field Shipping Address E2EE (checkout.js) & Separate
+  //     Labeled Portal Display + Legacy Fallback (portal.js)
+  // =========================================================================
+  {
+    const encryptedPayloads = [];
+    let strictPosted = null;
+    const coEnv = createDomEnvironment({
+      url: "https://store.example/checkout",
+      htmlDataset: {
+        tenantIdHex: vectors.tenant_id_hex,
+        privacyTier: "strict",
+        wasmJsPath: "/assets/v0.1.0/sovret_crypto_wasm.js",
+        wasmBinPath: "/assets/v0.1.0/sovret_crypto_wasm_bg.wasm",
+        wasmJsIntegrity: TEST_WASM_JS_SRI,
+        wasmBinIntegrity: TEST_WASM_BIN_SRI,
+      },
+      wasmFactory: async () => ({
+        default: async () => {},
+        verify_skl_json: () => vectors.verified_skl_summary_json,
+        validate_strict_account_id: (s) => s.trim().toUpperCase(),
+        derive_strict_session_json: () => vectors.strict_session_json,
+        encrypt_rcenc_xwing: (pt) => {
+          encryptedPayloads.push(JSON.parse(new TextDecoder().decode(pt)));
+          return new Uint8Array([0x52, 0x43, 0x45, 0x4e, 0x43, 0x01]);
+        },
+        wipe_bytes: (u8) => {
+          if (u8 && typeof u8.fill === "function") u8.fill(0);
+        },
+      }),
+      fetchImpl: async (href, opts) => {
+        if (href.endsWith("/assets/v0.1.0/sovret_crypto_wasm.js")) {
+          return makeWasmAssetResponse(TEST_WASM_JS_BYTES);
+        }
+        if (href.endsWith("/assets/v0.1.0/sovret_crypto_wasm_bg.wasm")) {
+          return makeWasmAssetResponse(TEST_WASM_BIN_BYTES);
+        }
+        if (href.includes("/.well-known/sovret-skl.json")) {
+          return { ok: true, status: 200, text: async () => "{}" };
+        }
+        if (href.includes("/api/v1/store/pow/challenge")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              session_nonce: "addr-pow-sess-1",
+              challenge: vectors.altcha_challenge,
+            }),
+          };
+        }
+        if (href.includes("/api/v1/store/checkout")) {
+          strictPosted = JSON.parse(opts.body);
+          return { ok: true, status: 200, json: async () => ({ order_number: "SOV-ADDR-1" }) };
+        }
+        throw new Error("unexpected URL in test 19a: " + href);
+      },
+    });
+    coEnv.parseSimpleHtmlInto(
+      coEnv.document.body,
+      [
+        `<form id="sovret-checkout-form" method="dialog" data-order-id-hex="${vectors.order_id_hex}" data-order-id-token="v1.1800000000.testmac" data-currency="EUR" data-lines-json='[{"variant_id":"v1","quantity":1}]'>`,
+        '  <input data-sovret-field="full_name" value="Ada Lovelace">',
+        '  <input data-sovret-field="street" value="Hauptstr. 12">',
+        '  <input data-sovret-field="street_line2" value="Apt 4B">',
+        '  <input data-sovret-field="postal_code" value="10115">',
+        '  <input data-sovret-field="city" value="Berlin">',
+        '  <input data-sovret-field="state_region" value="BE">',
+        '  <select name="destination_country"><option value="DE" selected>Germany</option></select>',
+        `  <input id="sovret-strict-account-id" data-sovret-field="strict_account_id" value="${vectors.strict_account_id}">`,
+        '  <button id="sovret-checkout-submit" type="submit" disabled>Pay</button>',
+        "</form>",
+        '<span id="sovret-checkout-status"></span>',
+      ].join(""),
+    );
+    coEnv.evalScript(jsFiles.datastar);
+    coEnv.evalScript(jsFiles.live);
+    coEnv.evalScript(jsFiles.checkout);
+    await coEnv.document.getElementById("sovret-checkout-form").dispatchAsync({
+      type: "submit",
+      preventDefault() {},
+    });
+    assert.equal(encryptedPayloads.length, 2, "19a: both fulfillment and accounting envelopes sealed");
+    assert.deepEqual(
+      encryptedPayloads[0].shipping_address,
+      {
+        street_line1: "Hauptstr. 12",
+        street_line2: "Apt 4B",
+        postal_code: "10115",
+        city: "Berlin",
+        state_region: "BE",
+        country_code: "DE",
+      },
+      "19a: E2EE envelope carries structured shipping_address fields",
+    );
+    for (const piiKey of ["full_name", "street", "street_line2", "postal_code", "city", "state_region", "shipping_address"]) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(strictPosted, piiKey),
+        false,
+        `19a: Strict POST must NOT leak cleartext ${piiKey}`,
+      );
+    }
+    assert.equal(strictPosted.destination_country, "DE", "19a: destination_country kept for shipping/VAT");
+
+    // 19b. portal.js expands structured shipping_address into separate labeled rows (no raw JSON!)
+    const testPortalRender = async (decryptedObj, label) => {
+      const pEnv = createDomEnvironment({
+        url: "https://store.example/portal",
+        htmlDataset: {
+          tenantIdHex: vectors.tenant_id_hex,
+          privacyTier: "strict",
+          wasmJsPath: "/assets/v0.1.0/sovret_crypto_wasm.js",
+          wasmBinPath: "/assets/v0.1.0/sovret_crypto_wasm_bg.wasm",
+          wasmJsIntegrity: TEST_WASM_JS_SRI,
+          wasmBinIntegrity: TEST_WASM_BIN_SRI,
+        },
+        wasmFactory: async () => ({
+          default: async () => {},
+          validate_strict_account_id: (s) => s.trim().toUpperCase(),
+          decrypt_rcenc_strict_customer: () =>
+            new TextEncoder().encode(JSON.stringify(decryptedObj)),
+          wipe_bytes: (u8) => {
+            if (u8 && typeof u8.fill === "function") u8.fill(0);
+          },
+        }),
+        fetchImpl: async (href) => {
+          if (href.endsWith("/assets/v0.1.0/sovret_crypto_wasm.js")) {
+            return makeWasmAssetResponse(TEST_WASM_JS_BYTES);
+          }
+          if (href.endsWith("/assets/v0.1.0/sovret_crypto_wasm_bg.wasm")) {
+            return makeWasmAssetResponse(TEST_WASM_BIN_BYTES);
+          }
+          throw new Error("unexpected URL in test 19b: " + href);
+        },
+      });
+      pEnv.parseSimpleHtmlInto(
+        pEnv.document.body,
+        `<article id="sovret-portal-order-panel" data-envelope-hex="0102" data-order-id-hex="${vectors.order_id_hex}" data-key-version="1" data-privacy-tier="strict">` +
+          `<form id="sovret-portal-unlock-form"><input id="portal-strict-id" data-sovret-field="strict_account_id" value="${vectors.strict_account_id}"><button type="submit">Unlock</button></form>` +
+          `<span data-sovret-portal-status></span><div data-sovret-portal-decrypted hidden></div>` +
+          `</article>`,
+      );
+      pEnv.evalScript(jsFiles.portal);
+      await pEnv.document.getElementById("sovret-portal-unlock-form").dispatchAsync({
+        type: "submit",
+        preventDefault() {},
+      });
+      const out = pEnv.document.querySelector("[data-sovret-portal-decrypted]");
+      assert.equal(out.hidden, false, `${label}: decrypted panel revealed`);
+      const rows = Array.from(out.querySelectorAll(".sv-kv-row")).map((row) => [
+        row.querySelector("dt")?.textContent,
+        row.querySelector("dd")?.textContent,
+      ]);
+      return { rows, text: out.textContent };
+    };
+
+    const structuredRes = await testPortalRender(encryptedPayloads[0], "19b-structured");
+    assert.equal(structuredRes.text.includes('{"street_line1"'), false, "19b: never dumps raw JSON object");
+    assert.deepEqual(
+      structuredRes.rows,
+      [
+        ["Full Name", "Ada Lovelace"],
+        ["Street Address", "Hauptstr. 12"],
+        ["Address Line 2", "Apt 4B"],
+        ["Postal Code", "10115"],
+        ["City", "Berlin"],
+        ["State / Region", "BE"],
+        ["Country", "DE"],
+      ],
+      "19b: renders separate labeled rows for each address field",
+    );
+
+    // 19c. portal.js legacy flat + legacy single-string shipping_address compatibility
+    const legacyStrRes = await testPortalRender(
+      { full_name: "Legacy Buyer", shipping_address: "12 St James's Square, SW1Y 4LB London, GB" },
+      "19c-legacy-string",
+    );
+    assert.deepEqual(
+      legacyStrRes.rows,
+      [
+        ["Full Name", "Legacy Buyer"],
+        ["Shipping Address", "12 St James's Square, SW1Y 4LB London, GB"],
+      ],
+      "19c: legacy single-string shipping_address still renders cleanly",
+    );
+  }
+
+  // =========================================================================
+  // 20. Storefront DevTools Self-XSS Console Warning (Zero console.error, Zero debugger)
+  // =========================================================================
+  {
+    const logCalls = [];
+    const errorCalls = [];
+    const warnCalls = [];
+    const mockConsole = {
+      log(...args) {
+        assert.equal(this, mockConsole, "20a: console.log must stay bound to console");
+        logCalls.push(args);
+      },
+      error(...args) {
+        errorCalls.push(args);
+      },
+      warn(...args) {
+        warnCalls.push(args);
+      },
+    };
+    const env = createDomEnvironment({
+      url: "https://store.example/",
+      consoleObj: mockConsole,
+    });
+    env.evalScript(jsFiles.datastar);
+    env.evalScript(jsFiles.live);
+
+    assert.equal(errorCalls.length, 0, "20a: Self-XSS warning must never emit console.error");
+    assert.equal(warnCalls.length, 0, "20a: Self-XSS warning must never emit console.warn");
+    assert.equal(logCalls.length, 2, "20a: Self-XSS warning emits 2 styled console.log lines");
+    assert.match(String(logCalls[0][0] || ""), /^%cHold Up!/, "20a: headline uses %c Hold Up!");
+    assert.match(String(logCalls[0][1] || ""), /color:#ef4444/, "20a: headline is styled red");
+    assert.match(String(logCalls[0][1] || ""), /font-size:48px/, "20a: headline is large 48px");
+    assert.match(
+      String(logCalls[1][0] || ""),
+      /^%c.*paste.*Self-XSS.*account.*keys/i,
+      "20a: warning tells user not to paste code and names Self-XSS risk",
+    );
+    assert.match(String(logCalls[1][1] || ""), /font-size:16px/, "20a: body warning is 16px");
+
+    // 20b. Restricted/throwing console must never break Storefront boot.
+    const throwingEnv = createDomEnvironment({
+      url: "https://store.example/",
+      consoleObj: {
+        log() {
+          throw new Error("console disabled");
+        },
+      },
+    });
+    throwingEnv.evalScript(jsFiles.datastar);
+    throwingEnv.evalScript(jsFiles.live);
+    assert.equal(
+      typeof throwingEnv.window.SovretLive?.safeStorePath,
+      "function",
+      "20b: SovretLive still initializes when console.log throws",
+    );
+  }
+
+  // =========================================================================
+  // 21. Storefront Advanced Opt-Out Flags & SSR Demo Cart Shipping Bar
+  // =========================================================================
+  {
+    const makeWsClass = (sockets) =>
+      class FakeAdvWebSocket {
+        #listeners = new Map();
+        constructor(wsUrl) {
+          this.url = wsUrl;
+          sockets.push(this);
+        }
+        addEventListener(type, fn) {
+          if (!this.#listeners.has(type)) this.#listeners.set(type, []);
+          this.#listeners.get(type).push(fn);
+        }
+        emitMessage(obj) {
+          const list = (this.#listeners.get("message") || []).slice();
+          const data = JSON.stringify(obj);
+          for (const fn of list) fn({ data });
+        }
+      };
+
+    // 21a. Both data-no-ws-store="1" AND data-no-ws-cart="1" -> never open a WebSocket.
+    {
+      const sockets = [];
+      const env = createDomEnvironment({
+        url: "https://store.example/",
+        htmlDataset: {
+          storeSlug: "acme",
+          catalogEpoch: "1",
+          cartVersion: "1",
+          noWsStore: "1",
+          noWsCart: "1",
+        },
+      });
+      env.window.WebSocket = makeWsClass(sockets);
+      env.parseSimpleHtmlInto(env.document.body, '<main id="main-content"></main>');
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+      assert.equal(
+        sockets.length,
+        0,
+        "21a: data-no-ws-store=1 + data-no-ws-cart=1 MUST NOT open a WebSocket",
+      );
+    }
+
+    // 21b. data-no-ws-store="1" ignores store & hello/stale WS events while still handling cart WS events.
+    {
+      const sockets = [];
+      const env = createDomEnvironment({
+        url: "https://store.example/",
+        htmlDataset: {
+          storeSlug: "acme",
+          catalogEpoch: "1",
+          cartVersion: "1",
+          noWsStore: "1",
+        },
+      });
+      env.window.WebSocket = makeWsClass(sockets);
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<main id="main-content"><article id="prod-1" data-product-id="11111111111111111111111111111111"></article></main>' +
+          '<aside id="sovret-cart-drawer" data-cart-version="1" data-item-count="0" data-open="false" hidden></aside>' +
+          '<div id="sovret-live-toast" hidden><span id="sovret-live-toast-msg"></span><button id="sovret-live-refresh-btn" type="button">Refresh</button></div>',
+      );
+      const toast = env.document.getElementById("sovret-live-toast");
+      const toastMsg = env.document.getElementById("sovret-live-toast-msg");
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+      assert.equal(sockets.length, 1, "21b: WS still opens when only store live updates are disabled");
+
+      sockets[0].emitMessage({ kind: "hello", stale: true, catalog_epoch: 5 });
+      assert.equal(toast.hidden, true, "21b: hello/stale MUST be ignored when data-no-ws-store=1");
+      assert.equal(
+        env.document.documentElement.dataset.catalogEpoch,
+        "1",
+        "21b: catalogEpoch MUST NOT bump when data-no-ws-store=1",
+      );
+
+      sockets[0].emitMessage({
+        channel: "store",
+        catalog_epoch: 6,
+        payload: { kind: "items_removed", product_ids: ["11111111111111111111111111111111"] },
+      });
+      assert.equal(toast.hidden, true, "21b: store WS channel MUST be ignored when data-no-ws-store=1");
+      assert.ok(
+        env.document.getElementById("prod-1"),
+        "21b: store items_removed MUST NOT mutate DOM when data-no-ws-store=1",
+      );
+
+      sockets[0].emitMessage({ channel: "cart", cart_version: 2 });
+      assert.equal(toast.hidden, false, "21b: cart WS channel MUST still be handled when only noWsStore=1");
+      assert.equal(toastMsg.textContent, "Your cart has been updated");
+    }
+
+    // 21c. data-no-ws-cart="1" ignores cart WS events while still handling store & hello/stale WS events.
+    {
+      const sockets = [];
+      const env = createDomEnvironment({
+        url: "https://store.example/",
+        htmlDataset: {
+          storeSlug: "acme",
+          catalogEpoch: "1",
+          cartVersion: "1",
+          noWsCart: "1",
+        },
+      });
+      env.window.WebSocket = makeWsClass(sockets);
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<main id="main-content"></main>' +
+          '<aside id="sovret-cart-drawer" data-cart-version="1" data-item-count="0" data-open="false" hidden></aside>' +
+          '<div id="sovret-live-toast" hidden><span id="sovret-live-toast-msg"></span><button id="sovret-live-refresh-btn" type="button">Refresh</button></div>',
+      );
+      const toast = env.document.getElementById("sovret-live-toast");
+      const toastMsg = env.document.getElementById("sovret-live-toast-msg");
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+      assert.equal(sockets.length, 1, "21c: WS still opens when only cart live updates are disabled");
+
+      sockets[0].emitMessage({ channel: "cart", cart_version: 2 });
+      sockets[0].emitMessage({ channel: "cart", kind: "resync_required" });
+      assert.equal(toast.hidden, true, "21c: cart WS channel MUST be ignored when data-no-ws-cart=1");
+
+      sockets[0].emitMessage({ channel: "store", catalog_epoch: 3 });
+      assert.equal(env.document.documentElement.dataset.catalogEpoch, "3");
+      assert.equal(toast.hidden, false, "21c: store WS channel MUST still be handled when only noWsCart=1");
+      assert.equal(toastMsg.textContent, "Store updated");
+
+      toast.hidden = true;
+      sockets[0].emitMessage({ kind: "hello", stale: true, catalog_epoch: 4 });
+      assert.equal(env.document.documentElement.dataset.catalogEpoch, "4");
+      assert.equal(toast.hidden, false, "21c: hello/stale MUST still be handled when only noWsCart=1");
+    }
+
+    // 21d. data-no-img-prefetch="1" blocks hover/focus/mousedown predictive preloading while click navigation still works.
+    {
+      const preloaded = [];
+      const fetchedUrls = [];
+      const env = createDomEnvironment({
+        url: "https://store.example/",
+        htmlDataset: { noImgPrefetch: "1" },
+        fetchImpl: async (href) => {
+          fetchedUrls.push(String(href));
+          return {
+            ok: true,
+            status: 200,
+            url: "https://store.example/hoodie",
+            headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/html; charset=utf-8" : null) },
+            text: async () =>
+              '<!doctype html><html><head><title>Hoodie</title></head><body><main id="main-content">' +
+              '<img id="sovret-pdp-main-img" src="/media/hoodie-12345678.webp" alt="Hoodie">' +
+              "</main></body></html>",
+          };
+        },
+      });
+      env.window.Image = function FakeImage() {
+        return {
+          set src(v) {
+            preloaded.push(String(v));
+          },
+        };
+      };
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<main id="main-content">' +
+          '<article class="sv-product-card">' +
+          '<a id="card-link" href="/hoodie"><picture>' +
+          '<source type="image/jxl" srcset="/media/card-12345678-preview.jxl">' +
+          '<img src="/media/card-12345678.webp" alt="Card">' +
+          "</picture></a></article>" +
+          '<button id="preload-btn" type="button" data-sovret-preload-img="/media/hero-12345678.webp">Hero</button>' +
+          '<a id="lookbook-eye" class="sv-lookbook-eye" href="/media/look-12345678.webp">Look</a>' +
+          "</main>",
+      );
+      const curImg = env.document.querySelector("picture img");
+      curImg.currentSrc = "https://store.example/media/card-12345678-preview.jxl";
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      const cardLink = env.document.getElementById("card-link");
+      const preloadBtn = env.document.getElementById("preload-btn");
+      const lookbookEye = env.document.getElementById("lookbook-eye");
+      for (const [el, ev] of [
+        [cardLink, { type: "pointerover", bubbles: true, pointerType: "mouse" }],
+        [cardLink, { type: "mouseover", bubbles: true }],
+        [cardLink, { type: "mousedown", bubbles: true, button: 0 }],
+        [cardLink, { type: "focusin", bubbles: true }],
+        [preloadBtn, { type: "pointerover", bubbles: true, pointerType: "mouse" }],
+        [lookbookEye, { type: "pointerover", bubbles: true, pointerType: "mouse" }],
+      ]) {
+        await el.dispatchAsync(ev);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(
+        preloaded,
+        [],
+        "21d: data-no-img-prefetch=1 MUST block all new Image() predictive preloads",
+      );
+      assert.deepEqual(
+        fetchedUrls,
+        [],
+        "21d: data-no-img-prefetch=1 MUST block predictive hover/mousedown page fetches",
+      );
+      assert.equal(
+        env.document.head.querySelectorAll('link[rel="prefetch"]').length,
+        0,
+        "21d: data-no-img-prefetch=1 MUST block lookbook prefetch links",
+      );
+
+      // Normal link click navigation MUST still work cleanly.
+      await env.document.dispatchAsync({
+        type: "click",
+        target: cardLink,
+        button: 0,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(fetchedUrls.length, 1, "21d: click navigation MUST still fetch target page");
+      assert.equal(env.document.title, "Hoodie", "21d: click soft-nav MUST still swap page title");
+      assert.deepEqual(preloaded, [], "21d: even during click soft-nav, nl() MUST NOT preload Image()");
+    }
+
+    // 21e. SSR Demo Cart Complimentary Shipping Bar (`io()`).
+    {
+      async function runDemoShipCase(labelText, priceMinor) {
+        const env = createDomEnvironment({
+          url: "https://store.example/",
+          htmlDataset: { theme: "sleek" },
+        });
+        env.document.body.dataset.demoStore = "1";
+        env.parseSimpleHtmlInto(
+          env.document.body,
+          '<main id="main-content">' +
+            `<button id="dm-atc" type="button" data-sovret-add-to-cart data-variant-id="dm-1" data-demo-title="Ceramic Vase" data-demo-price-minor="${priceMinor}" data-demo-currency="EUR">Add</button>` +
+            "</main>" +
+            '<span id="sovret-cart-count">0</span>' +
+            '<aside id="sovret-cart-drawer" data-open="false" hidden>' +
+            '<div class="sv-drawer-head"><h2>Bag <span class="sv-mono">(0)</span></h2></div>' +
+            `<div class="sv-drawer-shipping"><p class="sv-drawer-shipping-label">${labelText}</p><div class="sv-progress"><span id="dm-ship" data-dm-ship style="width: 72%;"></span></div></div>` +
+            '<div class="sv-drawer-body">' +
+            '<p data-dm-empty>Empty</p>' +
+            '<ul data-dm-list hidden></ul>' +
+            '<template id="sv-dm-row"><li class="sv-cart-line" data-sovret-cart-line><img alt=""><span data-dm-ph></span><span class="sv-cart-line-title"></span><span class="sv-cart-line-meta"></span><span data-dm-qty></span><button type="button" data-sovret-cart-remove>Remove</button><span class="sv-cart-line-total"></span></li></template>' +
+            "</div>" +
+            '<div data-dm-foot hidden><strong></strong></div>' +
+            "</aside>",
+        );
+        const ship = env.document.getElementById("dm-ship");
+        ship.style.width = "72%";
+        env.evalScript(jsFiles.datastar);
+        env.evalScript(jsFiles.live);
+
+        const initialWidth = ship.style.width;
+        const clickTarget = async (target) =>
+          env.document.dispatchAsync({
+            type: "click",
+            target,
+            button: 0,
+            defaultPrevented: false,
+            preventDefault() {
+              this.defaultPrevented = true;
+            },
+          });
+
+        const atc = env.document.getElementById("dm-atc");
+        await clickTarget(atc);
+        const afterOne = ship.style.width;
+        await clickTarget(atc);
+        const afterTwo = ship.style.width;
+        await clickTarget(atc);
+        const afterThree = ship.style.width;
+        const rmBtn = env.document.querySelector("[data-sovret-cart-remove]");
+        await clickTarget(rmBtn);
+        const afterRemove = ship.style.width;
+        return { initialWidth, afterOne, afterTwo, afterThree, afterRemove };
+      }
+
+      const eur150 = await runDemoShipCase("Complimentary tracked shipping on orders over €150", 7500);
+      assert.deepEqual(
+        eur150,
+        {
+          initialWidth: "0%",
+          afterOne: "50%",
+          afterTwo: "100%",
+          afterThree: "100%",
+          afterRemove: "0%",
+        },
+        "21e: EUR €150 shipping bar MUST start at 0%, update to 50%/100%, cap at 100%, and reset to 0% on remove",
+      );
+
+      const usdDec = await runDemoShipCase("Free shipping over $75.50", 3775);
+      assert.equal(usdDec.initialWidth, "0%", "21e: decimal threshold starts at 0%");
+      assert.equal(usdDec.afterOne, "50%", "21e: $37.75 / $75.50 = 50%");
+      assert.equal(usdDec.afterTwo, "100%", "21e: $75.50 / $75.50 = 100%");
+
+      const comma1k = await runDemoShipCase("Free shipping over $1,000", 50000);
+      assert.equal(comma1k.afterOne, "50%", "21e: $500 / $1,000 = 50%");
+
+      const fallback = await runDemoShipCase("Complimentary shipping on qualifying orders", 7500);
+      assert.equal(fallback.initialWidth, "0%", "21e: fallback label starts at 0%");
+      assert.equal(fallback.afterOne, "50%", "21e: fallback threshold defaults to 15000 minor (50%)");
+    }
+  }
+
+  // =========================================================================
+  // 22. Wave 5 JS Optimizations, Demo Color Mode, Hydrated Localization & B2B
+  // =========================================================================
+  {
+    // -----------------------------------------------------------------------
+    // 22a. datastar.js Wave 5 APIs & Demo Color Mode (#102, #107, #128)
+    // -----------------------------------------------------------------------
+    {
+      // 22a(i). SovretDatastar.sanitizeNode(el) strips <script>, onclick, javascript: URLs in-place
+      const env = createDomEnvironment({ url: "https://store.example/" });
+      env.evalScript(jsFiles.datastar);
+      const ds = env.window.SovretDatastar;
+
+      const parsed = new env.window.DOMParser().parseFromString(
+        '<div id="san-root" onclick="evil()" style="background:url(https://evil.example/a)">' +
+          "<script>alert(1)</script>" +
+          '<iframe src="https://evil.example/f"></iframe>' +
+          '<svg onload="alert(2)"><script>alert(3)</script></svg>' +
+          '<a id="bad-js-link" href="javascript:alert(4)" onmouseover="pwn()">Bad</a>' +
+          '<a id="bad-ws-js" href="  JaVa\tScRiPt:alert(5)">Obfuscated</a>' +
+          '<img id="bad-js-img" src="javascript:void(0)" onerror="pwn()">' +
+          '<form id="bad-js-form" action="javascript:alert(6)"><button id="bad-btn" formaction="javascript:alert(7)">Go</button></form>' +
+          '<a id="good-link" href="/products/vase">Safe</a>' +
+          '<span id="good-text">Hello</span>' +
+          "</div>",
+        "text/html",
+      );
+      const sanRoot = parsed.body.querySelector("#san-root");
+      assert.equal(ds.sanitizeNode(sanRoot), true, "22a: sanitizeNode returns true for safe root element");
+      assert.equal(sanRoot.getAttribute("onclick"), null, "22a: root onclick stripped in-place");
+      assert.equal(sanRoot.getAttribute("style"), null, "22a: unsafe style url() stripped in-place");
+      assert.equal(sanRoot.querySelector("script"), null, "22a: <script> stripped in-place");
+      assert.equal(sanRoot.querySelector("iframe"), null, "22a: <iframe> stripped in-place");
+      assert.equal(sanRoot.querySelector("svg"), null, "22a: <svg> stripped in-place");
+      assert.equal(sanRoot.querySelector("#bad-js-link").getAttribute("href"), null, "22a: javascript: href stripped");
+      assert.equal(sanRoot.querySelector("#bad-js-link").getAttribute("onmouseover"), null, "22a: onmouseover stripped");
+      assert.equal(sanRoot.querySelector("#bad-ws-js").getAttribute("href"), null, "22a: whitespace-obfuscated javascript: href stripped");
+      assert.equal(sanRoot.querySelector("#bad-js-img").getAttribute("src"), null, "22a: javascript: img src stripped");
+      assert.equal(sanRoot.querySelector("#bad-js-img").getAttribute("onerror"), null, "22a: onerror stripped");
+      assert.equal(sanRoot.querySelector("#bad-js-form").getAttribute("action"), null, "22a: javascript: form action stripped");
+      assert.equal(sanRoot.querySelector("#bad-btn").getAttribute("formaction"), null, "22a: javascript: formaction stripped");
+      assert.equal(sanRoot.querySelector("#good-link").getAttribute("href"), "/products/vase", "22a: safe relative href preserved");
+      assert.equal(sanRoot.querySelector("#good-text").textContent, "Hello", "22a: safe child preserved");
+
+      const hostWrap = env.document.createElement("div");
+      const forbiddenRoot = env.document.createElement("script");
+      forbiddenRoot.textContent = "alert(9)";
+      hostWrap.appendChild(forbiddenRoot);
+      assert.equal(ds.sanitizeNode(forbiddenRoot), false, "22a: sanitizeNode returns false on forbidden root <script>");
+      assert.equal(forbiddenRoot.parentNode, null, "22a: forbidden root <script> detached in-place");
+      assert.equal(ds.sanitizeNode(null), false, "22a: sanitizeNode(null) returns false");
+    }
+
+    {
+      // 22a(ii). SovretDatastar.reloadI18n() refreshes SovretDatastar.t() after #sovret-i18n textContent changes
+      const env = createDomEnvironment({ url: "https://store.example/" });
+      env.parseSimpleHtmlInto(
+        env.document.head,
+        '<script id="sovret-i18n" type="application/json">{"live.greet":"Hello {name}","checkout.pay":"Pay Now"}</script>',
+      );
+      env.evalScript(jsFiles.datastar);
+      const ds = env.window.SovretDatastar;
+
+      assert.equal(ds.t("live.greet", "Fallback", { name: "Ada" }), "Hello Ada", "22a: initial i18n lookup");
+      assert.equal(ds.t("checkout.pay", "Fallback"), "Pay Now", "22a: initial checkout key");
+
+      const i18nEl = env.document.getElementById("sovret-i18n");
+      i18nEl.textContent = '{"live.greet":"Hallo {name}","checkout.pay":"Jetzt zahlen"}';
+      assert.equal(
+        ds.t("live.greet", "Fallback", { name: "Ada" }),
+        "Hello Ada",
+        "22a: dictionary remains cached until reloadI18n() is called",
+      );
+
+      const reloaded = ds.reloadI18n();
+      assert.equal(reloaded["live.greet"], "Hallo {name}", "22a: reloadI18n() returns refreshed dictionary");
+      assert.equal(ds.t("live.greet", "Fallback", { name: "Ada" }), "Hallo Ada", "22a: t() reflects updated #sovret-i18n");
+      assert.equal(ds.t("checkout.pay", "Fallback"), "Jetzt zahlen", "22a: t() reflects updated checkout key");
+
+      ds.reloadI18n({ "live.greet": "Bonjour {name}" });
+      assert.equal(ds.t("live.greet", "Fallback", { name: "Ada" }), "Bonjour Ada", "22a: reloadI18n(plainObj) applies direct dict");
+
+      ds.reloadI18n(["not-a-plain-object"]);
+      assert.equal(
+        ds.t("live.greet", "Fallback", { name: "Ada" }),
+        "Hallo Ada",
+        "22a: reloadI18n(array) ignores non-plain object and re-parses #sovret-i18n",
+      );
+    }
+
+    {
+      // 22a(iii). SovretDatastar.morphElement(live, inc, true) preserves unfocused form controls while morphing text/labels/locale blocks
+      const env = createDomEnvironment({ url: "https://store.example/checkout" });
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<form id="co-morph-form">' +
+          '<h2 id="co-h2">Checkout</h2>' +
+          '<label id="lbl-name" for="f-name">Full Name</label>' +
+          '<input id="f-name" type="text" placeholder="Enter name" value="Initial">' +
+          '<label id="lbl-agree"><input id="f-agree" type="checkbox"> Agree to terms</label>' +
+          '<textarea id="f-note" placeholder="Delivery note">Initial note</textarea>' +
+          '<select id="f-country" name="destination_country">' +
+          '<option value="DE" selected>Germany</option>' +
+          '<option value="FR">France</option>' +
+          '<option value="JP">Japan</option>' +
+          "</select>" +
+          '<div id="en-only-block">US/EN Shipping Policy</div>' +
+          "</form>",
+      );
+      env.evalScript(jsFiles.datastar);
+      const ds = env.window.SovretDatastar;
+
+      const liveForm = env.document.getElementById("co-morph-form");
+      const nameInp = env.document.getElementById("f-name");
+      const agreeCb = env.document.getElementById("f-agree");
+      const noteTa = env.document.getElementById("f-note");
+      const countrySel = env.document.getElementById("f-country");
+
+      // Simulate user edits while NO control has focus (`document.activeElement === null`)
+      env.document.activeElement = null;
+      nameInp.value = "Ada Lovelace";
+      agreeCb.checked = true;
+      noteTa.value = "Leave by courtyard door";
+      countrySel.selectedIndex = 1; // FR
+      assert.equal(countrySel.value, "FR");
+
+      const incDoc = new env.window.DOMParser().parseFromString(
+        '<form id="co-morph-form">' +
+          '<h2 id="co-h2">Kasse</h2>' +
+          '<label id="lbl-name" for="f-name">Vollständiger Name</label>' +
+          '<input id="f-name" type="text" placeholder="Namen eingeben" value="">' +
+          '<label id="lbl-agree"><input id="f-agree" type="checkbox"> Bedingungen akzeptieren</label>' +
+          '<textarea id="f-note" placeholder="Lieferhinweis"></textarea>' +
+          '<select id="f-country" name="destination_country">' +
+          '<option value="JP">Japan</option>' +
+          '<option value="DE" selected>Deutschland</option>' +
+          '<option value="FR">Frankreich</option>' +
+          "</select>" +
+          '<div id="de-only-block" onclick="evil()"><script>alert(1)</script>Hinweis zur USt.</div>' +
+          "</form>",
+        "text/html",
+      );
+      const incForm = incDoc.body.querySelector("#co-morph-form");
+
+      ds.morphElement(liveForm, incForm, true);
+
+      // Unfocused form values & selection preserved
+      assert.equal(nameInp.value, "Ada Lovelace", "22a: preserveInputs keeps unfocused INPUT.value");
+      assert.equal(agreeCb.checked, true, "22a: preserveInputs keeps unfocused CHECKBOX.checked");
+      assert.equal(noteTa.value, "Leave by courtyard door", "22a: preserveInputs keeps unfocused TEXTAREA.value");
+      assert.equal(countrySel.value, "FR", "22a: preserveInputs keeps SELECT.value across reordered options");
+      assert.equal(countrySel.selectedIndex, 2, "22a: preserveInputs updates SELECT.selectedIndex to matching option");
+      assert.equal(
+        countrySel.querySelector('option[value="FR"]').selected,
+        true,
+        "22a: preserveInputs keeps <option value=FR>.selected === true",
+      );
+      assert.equal(
+        countrySel.querySelector('option[value="DE"]').selected,
+        false,
+        "22a: preserveInputs does NOT let incoming DE selected override user FR choice",
+      );
+
+      // Localized headings, labels, placeholders, option labels, and locale-only blocks updated & sanitized
+      assert.equal(liveForm.querySelector("#co-h2").textContent, "Kasse", "22a: heading morphed");
+      assert.equal(liveForm.querySelector("#lbl-name").textContent, "Vollständiger Name", "22a: label morphed");
+      assert.equal(nameInp.getAttribute("placeholder"), "Namen eingeben", "22a: input placeholder morphed");
+      assert.equal(noteTa.getAttribute("placeholder"), "Lieferhinweis", "22a: textarea placeholder morphed");
+      assert.equal(
+        countrySel.querySelector('option[value="DE"]').textContent,
+        "Deutschland",
+        "22a: DE option text morphed",
+      );
+      assert.equal(
+        countrySel.querySelector('option[value="FR"]').textContent,
+        "Frankreich",
+        "22a: FR option text morphed",
+      );
+      assert.equal(liveForm.querySelector("#en-only-block"), null, "22a: old locale-only block removed");
+      const deBlock = liveForm.querySelector("#de-only-block");
+      assert.ok(deBlock, "22a: new locale-only block inserted");
+      assert.equal(deBlock.textContent, "Hinweis zur USt.", "22a: locale-only block text morphed");
+      assert.equal(deBlock.getAttribute("onclick"), null, "22a: preserveInputs morph still strips onclick");
+      assert.equal(liveForm.querySelector("script"), null, "22a: preserveInputs morph still strips <script>");
+
+      // Contrast: default preserveInputs (false/omitted) still updates unfocused INPUT.value & CHECKBOX.checked
+      const resetDoc = new env.window.DOMParser().parseFromString(
+        '<form id="co-morph-form">' +
+          '<input id="f-name" type="text" value="ServerReset">' +
+          '<label id="lbl-agree"><input id="f-agree" type="checkbox"></label>' +
+          "</form>",
+        "text/html",
+      );
+      ds.morphElement(liveForm, resetDoc.body.querySelector("#co-morph-form"));
+      assert.equal(nameInp.value, "ServerReset", "22a: default morphElement still updates unfocused INPUT.value");
+      assert.equal(agreeCb.checked, false, "22a: default morphElement still updates unfocused CHECKBOX.checked");
+    }
+
+    {
+      // 22a(iv). formatMoney caches Intl.NumberFormat across repeated calls
+      const env = createDomEnvironment({ url: "https://store.example/" });
+      env.document.documentElement.lang = "de-DE";
+      let nfConstructions = 0;
+      const OrigNF = env.vmRun("Intl.NumberFormat");
+      env.window.Intl = Object.assign(Object.create(env.vmRun("Intl")), {
+        NumberFormat: function TrackedNumberFormat(...args) {
+          nfConstructions += 1;
+          return new OrigNF(...args);
+        },
+      });
+      env.evalScript(jsFiles.datastar);
+      const ds = env.window.SovretDatastar;
+
+      const eur1 = ds.formatMoney(1999, "EUR");
+      const eur2 = ds.formatMoney(4500, "EUR");
+      const eur3 = ds.formatMoney(100, "EUR");
+      assert.equal(nfConstructions, 1, "22a: repeated formatMoney(EUR) reuses cached Intl.NumberFormat");
+      assert.equal(eur1, new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR" }).format(19.99));
+      assert.notEqual(eur1, eur2);
+      assert.ok(eur3.length > 0);
+
+      ds.formatMoney(2500, "USD");
+      ds.formatMoney(7500, "USD");
+      assert.equal(nfConstructions, 2, "22a: distinct currency creates & caches a second Intl.NumberFormat");
+
+      // HUF override constructs base + overridden fraction digits on miss, then 0 on cache hits
+      ds.formatMoney(1500, "HUF");
+      const afterFirstHuf = nfConstructions;
+      ds.formatMoney(2500, "HUF");
+      ds.formatMoney(3500, "HUF");
+      assert.equal(nfConstructions, afterFirstHuf, "22a: HUF formatter cached across repeated calls");
+
+      // Locale switch creates a distinct cache entry and reuses it
+      env.document.documentElement.lang = "en-US";
+      ds.formatMoney(1999, "EUR");
+      const afterEnEur = nfConstructions;
+      ds.formatMoney(2999, "EUR");
+      assert.equal(nfConstructions, afterEnEur, "22a: locale-scoped Intl.NumberFormat cached");
+    }
+
+    {
+      // 22a(v). Color-mode boot guard (#107): light_only & dark_only never overridden; /themes/demo/sleek defaults to light
+      const runColorModeBoot = ({ url, theme, colorMode, storageEntries = [], prefersDark = false }) => {
+        const ls = new Map(storageEntries);
+        const env = createDomEnvironment({
+          url,
+          htmlDataset: { theme, colorMode },
+          localStorageMap: ls,
+        });
+        env.window.matchMedia = (q) => ({ matches: prefersDark && q.includes("prefers-color-scheme: dark") });
+        env.parseSimpleHtmlInto(
+          env.document.head,
+          `<meta name="color-scheme" content="${colorMode === "dark_only" ? "dark" : colorMode === "light_only" ? "light" : "light dark"}">`,
+        );
+        env.parseSimpleHtmlInto(
+          env.document.body,
+          '<button id="cm-toggle" type="button" data-sovret-color-mode-toggle>Mode</button>',
+        );
+        env.evalScript(jsFiles.datastar);
+        env.evalScript(jsFiles.live);
+        return env;
+      };
+
+      // light_only NEVER overridden by global OR demo-scoped localStorage="dark"
+      for (const testUrl of ["https://store.example/", "https://store.example/themes/demo/classic95"]) {
+        const loEnv = runColorModeBoot({
+          url: testUrl,
+          theme: "classic95",
+          colorMode: "light_only",
+          storageEntries: [
+            ["sovret_color_mode", "dark"],
+            ["sovret_color_mode:classic95", "dark"],
+          ],
+          prefersDark: true,
+        });
+        assert.equal(
+          loEnv.document.documentElement.getAttribute("data-color-mode"),
+          "light_only",
+          `22a: light_only must NEVER be overridden on ${testUrl}`,
+        );
+        assert.equal(
+          loEnv.document.querySelector('meta[name="color-scheme"]').getAttribute("content"),
+          "light",
+          `22a: light_only meta color-scheme stays light on ${testUrl}`,
+        );
+        await loEnv.document.dispatchAsync({
+          type: "click",
+          target: loEnv.document.getElementById("cm-toggle"),
+          button: 0,
+          preventDefault() {},
+        });
+        assert.equal(
+          loEnv.document.documentElement.getAttribute("data-color-mode"),
+          "light_only",
+          "22a: toggle click ignored for light_only",
+        );
+      }
+
+      // dark_only NEVER overridden by global OR demo-scoped localStorage="light"
+      for (const testUrl of ["https://store.example/", "https://store.example/themes/demo/royal"]) {
+        const doEnv = runColorModeBoot({
+          url: testUrl,
+          theme: "royal",
+          colorMode: "dark_only",
+          storageEntries: [
+            ["sovret_color_mode", "light"],
+            ["sovret_color_mode:royal", "light"],
+          ],
+          prefersDark: false,
+        });
+        assert.equal(
+          doEnv.document.documentElement.getAttribute("data-color-mode"),
+          "dark_only",
+          `22a: dark_only must NEVER be overridden on ${testUrl}`,
+        );
+        assert.equal(
+          doEnv.document.querySelector('meta[name="color-scheme"]').getAttribute("content"),
+          "dark",
+          `22a: dark_only meta color-scheme stays dark on ${testUrl}`,
+        );
+        await doEnv.document.dispatchAsync({
+          type: "click",
+          target: doEnv.document.getElementById("cm-toggle"),
+          button: 0,
+          preventDefault() {},
+        });
+        assert.equal(
+          doEnv.document.documentElement.getAttribute("data-color-mode"),
+          "dark_only",
+          "22a: toggle click ignored for dark_only",
+        );
+      }
+
+      // /themes/demo/sleek with system_with_toggle ignores global sovret_color_mode="dark" and OS dark mode, defaulting to "light"
+      const sleekDefaultEnv = runColorModeBoot({
+        url: "https://store.example/themes/demo/sleek",
+        theme: "sleek",
+        colorMode: "system_with_toggle",
+        storageEntries: [["sovret_color_mode", "dark"]],
+        prefersDark: true,
+      });
+      assert.equal(
+        sleekDefaultEnv.document.documentElement.getAttribute("data-color-mode"),
+        "light",
+        "22a: /themes/demo/sleek system_with_toggle defaults to light despite global dark preference",
+      );
+      assert.equal(
+        sleekDefaultEnv.document.querySelector('meta[name="color-scheme"]').getAttribute("content"),
+        "light",
+        "22a: /themes/demo/sleek meta color-scheme defaults to light",
+      );
+
+      // Clicking Mode toggle on /themes/demo/sleek persists ONLY under demo-scoped sovret_color_mode:sleek
+      await sleekDefaultEnv.document.dispatchAsync({
+        type: "click",
+        target: sleekDefaultEnv.document.getElementById("cm-toggle"),
+        button: 0,
+        preventDefault() {},
+      });
+      assert.equal(sleekDefaultEnv.document.documentElement.getAttribute("data-color-mode"), "dark");
+      assert.equal(sleekDefaultEnv.localStorageMap.get("sovret_color_mode:sleek"), "dark");
+      assert.equal(
+        sleekDefaultEnv.localStorageMap.get("sovret_color_mode"),
+        "dark",
+        "22a: demo toggle uses demo-scoped key without touching unrelated global key",
+      );
+
+      // /themes/demo/sleek WITH saved sovret_color_mode:sleek="dark" boots into "dark"
+      const sleekSavedEnv = runColorModeBoot({
+        url: "https://store.example/themes/demo/sleek",
+        theme: "sleek",
+        colorMode: "system_with_toggle",
+        storageEntries: [["sovret_color_mode:sleek", "dark"]],
+        prefersDark: false,
+      });
+      assert.equal(
+        sleekSavedEnv.document.documentElement.getAttribute("data-color-mode"),
+        "dark",
+        "22a: /themes/demo/sleek respects demo-scoped sovret_color_mode:sleek=dark",
+      );
+      assert.equal(
+        sleekSavedEnv.document.querySelector('meta[name="color-scheme"]').getAttribute("content"),
+        "dark",
+        "22a: /themes/demo/sleek meta color-scheme set to dark when demo-scoped key saved",
+      );
+    }
+
+    // -----------------------------------------------------------------------
+    // 22b. storefront-live.js Hot-Path, Single-Parse, Visibility WS & Countdown (#103)
+    // -----------------------------------------------------------------------
+    {
+      // 22b(i). Cached full-nav check: hovering/clicking does NOT call querySelectorAll("script[src]") again after boot
+      const env = createDomEnvironment({
+        url: "https://store.example/",
+        htmlDataset: { storeSlug: "acme", catalogEpoch: "1" },
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          url: "https://store.example/about",
+          headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/html" : null) },
+          text: async () => '<html><head><title>About</title></head><body><main id="main-content"><p>About</p></main></body></html>',
+        }),
+      });
+      env.window.PointerEvent = function FakePointerEvent() {};
+      env.parseSimpleHtmlInto(
+        env.document.head,
+        '<script src="/assets/v0.1.0/datastar.js"></script><script src="/assets/v0.1.0/storefront-live.js"></script>',
+      );
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<main id="main-content">' +
+          '<article class="sv-product-card"><a id="hp-link" href="/about">About</a></article>' +
+          '<button id="hp-btn" type="button">Plain Button</button>' +
+          "</main>",
+      );
+
+      let scriptSrcQueries = 0;
+      const origRootQsa = env.document.documentElement.querySelectorAll.bind(env.document.documentElement);
+      env.document.documentElement.querySelectorAll = (sel) => {
+        if (String(sel).includes("script[src]")) scriptSrcQueries += 1;
+        return origRootQsa(sel);
+      };
+      const origDocQsa = env.document.querySelectorAll.bind(env.document);
+      env.document.querySelectorAll = (sel) => {
+        if (String(sel).includes("script[src]")) scriptSrcQueries += 1;
+        return origDocQsa(sel);
+      };
+
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+      assert.equal(scriptSrcQueries, 1, "22b: boot scans script[src] exactly once");
+      assert.equal(
+        env.document._listenerCount("mouseover"),
+        0,
+        "22b: when PointerEvent exists, no duplicate legacy mouseover listener registered",
+      );
+
+      scriptSrcQueries = 0;
+      const hpLink = env.document.getElementById("hp-link");
+      const hpBtn = env.document.getElementById("hp-btn");
+      for (let i = 0; i < 4; i += 1) {
+        await hpLink.dispatchAsync({ type: "pointerover", bubbles: true, pointerType: "mouse" });
+        await hpLink.dispatchAsync({ type: "pointerout", bubbles: true, relatedTarget: hpBtn });
+        await hpLink.dispatchAsync({ type: "focusin", bubbles: true });
+        await hpBtn.dispatchAsync({ type: "click", bubbles: true, button: 0, preventDefault() {} });
+        assert.equal(env.window.SovretLive.isSoftNavEligible("/about", hpLink), true);
+      }
+      assert.equal(
+        scriptSrcQueries,
+        0,
+        "22b: hovering, focusing, clicking, and eligibility checks MUST NOT re-query script[src] after boot",
+      );
+    }
+
+    {
+      // 22b(ii). Visibility-aware WebSocket: deferred while hidden, opens on visibilitychange, caps retries cleanly
+      const sockets = [];
+      class FakeVisWebSocket {
+        #listeners = new Map();
+        constructor(wsUrl) {
+          this.url = wsUrl;
+          this.readyState = 0; // CONNECTING
+          this.closed = false;
+          sockets.push(this);
+        }
+        addEventListener(type, fn) {
+          if (!this.#listeners.has(type)) this.#listeners.set(type, []);
+          this.#listeners.get(type).push(fn);
+        }
+        close() {
+          this.closed = true;
+          this.readyState = 3;
+        }
+        emit(type, ev = {}) {
+          if (type === "open") this.readyState = 1;
+          if (type === "close") this.readyState = 3;
+          for (const fn of (this.#listeners.get(type) || []).slice()) fn(ev);
+        }
+      }
+
+      const env = createDomEnvironment({
+        url: "https://store.example/",
+        htmlDataset: { storeSlug: "acme", catalogEpoch: "1", cartVersion: "1" },
+      });
+      env.window.WebSocket = FakeVisWebSocket;
+      env.document.hidden = true;
+      env.parseSimpleHtmlInto(env.document.body, '<main id="main-content"></main>');
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      assert.equal(sockets.length, 0, "22b: WS MUST NOT open while document.hidden === true");
+
+      // Become visible -> opens WS immediately
+      env.document.hidden = false;
+      await env.document.dispatchAsync({ type: "visibilitychange" });
+      assert.equal(sockets.length, 1, "22b: WS opens once visibilitychange flips document.hidden = false");
+
+      // Hide while CONNECTING -> closes pending socket cleanly
+      env.document.hidden = true;
+      await env.document.dispatchAsync({ type: "visibilitychange" });
+      assert.equal(sockets[0].closed, true, "22b: hiding tab closes still-connecting socket");
+
+      // Become visible again -> opens fresh socket and test reconnect cap (<= 8 retries, backoff capped at 30s)
+      env.document.hidden = false;
+      await env.document.dispatchAsync({ type: "visibilitychange" });
+      assert.equal(sockets.length, 2, "22b: WS opens fresh socket on return to visible");
+
+      const reconnectDelays = [];
+      let curSock = sockets[sockets.length - 1];
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        const beforeTimers = env.timers.length;
+        curSock.emit("close");
+        const nextTimers = env.timers.slice(beforeTimers).filter((t) => !t.cleared);
+        if (!nextTimers.length) break;
+        const t = nextTimers[nextTimers.length - 1];
+        reconnectDelays.push(t.ms);
+        t.fn();
+        curSock = sockets[sockets.length - 1];
+      }
+      assert.equal(reconnectDelays.length, 8, "22b: WS reconnect retries capped cleanly at 8 attempts");
+      assert.equal(reconnectDelays[0], 1000, "22b: first WS reconnect delay is 1000ms");
+      assert.equal(Math.max(...reconnectDelays), 30000, "22b: WS exponential backoff caps at 30000ms");
+
+      // Extra close after cap schedules zero timers
+      const timerCountAtCap = env.timers.length;
+      curSock.emit("close");
+      assert.equal(env.timers.length, timerCountAtCap, "22b: no timer scheduled once retry cap reached");
+
+      // Returning online resets retry counter and opens a socket again
+      const sockCountBeforeOnline = sockets.length;
+      await env.window.dispatchWindowEvent("online");
+      assert.equal(sockets.length, sockCountBeforeOnline + 1, "22b: online event resets retry cap and reconnects");
+    }
+
+    {
+      // 22b(iii). Cached countdown: skips DOM updates while hidden, avoids per-tick QSA, clears interval on expiry
+      const env = createDomEnvironment({ url: "https://store.example/" });
+      const startEpoch = Date.parse("2027-01-15T08:00:00Z");
+      let fakeNow = startEpoch;
+      env.window.__getNow = () => fakeNow;
+      env.vmRun("Date.now = () => globalThis.__getNow();");
+
+      env.document.hidden = true;
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<main id="main-content">' +
+          '<span id="cd-1" data-sovret-countdown="2027-01-15T08:01:05Z" data-countdown-expired="Drop Ended">init</span>' +
+          "</main>",
+      );
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      const cdEl = env.document.getElementById("cd-1");
+      assert.equal(cdEl.textContent, "init", "22b: countdown skips initial DOM update while document.hidden === true");
+      assert.equal(env.intervals.length, 1, "22b: countdown registers single interval");
+      assert.equal(env.intervals[0].ms, 1000, "22b: countdown interval runs at 1000ms");
+      assert.equal(env.intervals[0].cleared, false);
+
+      // Firing interval while still hidden MUST skip DOM mutation
+      env.intervals[0].fn();
+      assert.equal(cdEl.textContent, "init", "22b: countdown tick skips DOM update while document.hidden === true");
+
+      // Spy querySelectorAll to prove ticks reuse cached countdown list
+      let countdownQsa = 0;
+      const origQsa = env.document.querySelectorAll.bind(env.document);
+      env.document.querySelectorAll = (sel) => {
+        if (String(sel).includes("data-sovret-countdown")) countdownQsa += 1;
+        return origQsa(sel);
+      };
+
+      // Flip visible -> immediate refresh on visibilitychange
+      env.document.hidden = false;
+      await env.document.dispatchAsync({ type: "visibilitychange" });
+      assert.equal(cdEl.textContent, "01:05", "22b: visibilitychange refreshes countdown immediately");
+      assert.equal(countdownQsa, 0, "22b: visibilitychange tick reuses cached countdown array");
+
+      // Advance 5 seconds and fire interval
+      fakeNow += 5000;
+      env.intervals[0].fn();
+      assert.equal(cdEl.textContent, "01:00", "22b: countdown updates cleanly while visible");
+      assert.equal(countdownQsa, 0, "22b: interval tick reuses cached countdown array");
+
+      // Advance past expiry -> renders expired label and clears interval automatically
+      fakeNow += 70_000;
+      env.intervals[0].fn();
+      assert.equal(cdEl.textContent, "Drop Ended", "22b: countdown renders data-countdown-expired once expired");
+      assert.equal(
+        env.intervals[0].cleared,
+        true,
+        "22b: countdown automatically calls clearInterval once all countdowns expire",
+      );
+    }
+
+    {
+      // 22b(iv). Single-parse soft-nav nd()/cn(): caches sanitized <main> HTML (no <head>), swaps cleanly
+      const fetchedPaths = [];
+      const pages = {
+        "/products/mug":
+          '<!doctype html><html lang="en"><head>' +
+          "<title>Ceramic Mug</title>" +
+          '<meta name="description" content="HEAD_SENTINEL_NEVER_CACHE">' +
+          "<style>.head-sentinel-css{color:red}</style>" +
+          "<script>window.__headXss=1</script>" +
+          "</head><body>" +
+          '<header class="sv-header">HEADER_SENTINEL_NEVER_CACHE</header>' +
+          '<main id="main-content">' +
+          '<h1 id="mug-h1" onclick="evil()">Ceramic Mug</h1>' +
+          "<script>window.__mainXss=1</script>" +
+          '<a id="mug-bad" href="javascript:alert(1)">Unsafe</a>' +
+          '<p id="mug-desc">Hand-thrown stoneware</p>' +
+          '<a id="go-bowl" href="/products/bowl">Bowl</a>' +
+          "</main></body></html>",
+        "/products/bowl":
+          '<!doctype html><html lang="en"><head><title>Serving Bowl</title></head><body>' +
+          '<main id="main-content"><h1 id="bowl-h1">Serving Bowl</h1><a id="go-mug" href="/products/mug">Back to Mug</a></main>' +
+          "</body></html>",
+      };
+
+      const env = createDomEnvironment({
+        url: "https://store.example/",
+        htmlDataset: { storeSlug: "acme", catalogEpoch: "1" },
+        fetchImpl: async (href) => {
+          const u = new URL(href);
+          fetchedPaths.push(u.pathname);
+          const body = pages[u.pathname];
+          if (!body) throw new Error("unexpected URL in 22b(iv): " + href);
+          return {
+            ok: true,
+            status: 200,
+            url: u.href,
+            headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/html; charset=utf-8" : null) },
+            text: async () => body,
+          };
+        },
+      });
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<main id="main-content"><a id="nav-mug" href="/products/mug">Ceramic Mug</a></main>',
+      );
+
+      let parseCalls = 0;
+      const origParse = env.window.DOMParser.prototype.parseFromString;
+      env.window.DOMParser.prototype.parseFromString = function trackedParse(...args) {
+        parseCalls += 1;
+        return origParse.apply(this, args);
+      };
+
+      const templateHtmlWrites = [];
+      const origCreateEl = env.document.createElement.bind(env.document);
+      env.document.createElement = (tag) => {
+        const el = origCreateEl(tag);
+        if (String(tag).toUpperCase() === "TEMPLATE") {
+          const protoDesc = Object.getOwnPropertyDescriptor(env.window.Element.prototype, "innerHTML");
+          Object.defineProperty(el, "innerHTML", {
+            get() {
+              return protoDesc.get.call(this);
+            },
+            set(v) {
+              templateHtmlWrites.push(String(v));
+              return protoDesc.set.call(this, v);
+            },
+            configurable: true,
+          });
+        }
+        return el;
+      };
+
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      const clickNav = async (id) => {
+        await env.document.dispatchAsync({
+          type: "click",
+          target: env.document.getElementById(id),
+          button: 0,
+          defaultPrevented: false,
+          preventDefault() {
+            this.defaultPrevented = true;
+          },
+        });
+        await new Promise((r) => setTimeout(r, 15));
+      };
+
+      await clickNav("nav-mug");
+      assert.equal(parseCalls, 1, "22b: soft-nav parses incoming HTML exactly ONCE (no double DOMParser)");
+      assert.equal(templateHtmlWrites.length, 1, "22b: cn() instantiates cached sanitized <main> HTML via <template>");
+      const cachedMainHtml = templateHtmlWrites[0];
+      assert.equal(cachedMainHtml.includes("HEAD_SENTINEL_NEVER_CACHE"), false, "22b: cache MUST NOT include <head>");
+      assert.equal(cachedMainHtml.includes("head-sentinel-css"), false, "22b: cache MUST NOT include <head> <style>");
+      assert.equal(cachedMainHtml.includes("HEADER_SENTINEL_NEVER_CACHE"), false, "22b: cache MUST NOT include <header>");
+      assert.equal(/<script|onclick|javascript:/i.test(cachedMainHtml), false, "22b: cached <main> HTML is pre-sanitized");
+      assert.ok(cachedMainHtml.includes("Hand-thrown stoneware"), "22b: cached <main> HTML contains safe body content");
+
+      assert.equal(env.document.title, "Ceramic Mug", "22b: title swapped cleanly");
+      assert.equal(env.window.location.pathname, "/products/mug", "22b: URL updated cleanly");
+      assert.equal(env.document.getElementById("mug-h1").textContent, "Ceramic Mug");
+      assert.equal(env.document.getElementById("mug-h1").getAttribute("onclick"), null, "22b: onclick stripped");
+      assert.equal(env.document.getElementById("mug-bad").getAttribute("href"), null, "22b: javascript: href stripped");
+      assert.equal(env.document.querySelectorAll("script").length, 0, "22b: zero <script> in swapped main");
+
+      // Navigate to /products/bowl, then back to cached /products/mug -> zero re-fetch and zero extra DOMParser call!
+      await clickNav("go-bowl");
+      assert.equal(parseCalls, 2);
+      assert.equal(env.document.getElementById("bowl-h1").textContent, "Serving Bowl");
+
+      await clickNav("go-mug");
+      assert.deepEqual(
+        fetchedPaths,
+        ["/products/mug", "/products/bowl"],
+        "22b: revisiting cached route does NOT re-fetch",
+      );
+      assert.equal(parseCalls, 2, "22b: cache hit performs ZERO DOMParser calls");
+      assert.equal(templateHtmlWrites.length, 3, "22b: cache hit swaps via cached <main> HTML template");
+      assert.equal(env.document.getElementById("mug-h1").textContent, "Ceramic Mug");
+      assert.equal(env.document.getElementById("mug-desc").textContent, "Hand-thrown stoneware");
+    }
+
+    // -----------------------------------------------------------------------
+    // 22c. Hydrated Localization (Whole Store + Checkout) (#103, #124)
+    // -----------------------------------------------------------------------
+    {
+      // 22c(i). Whole store WITH data-hydrate-i18n-store="1"
+      const localeResponses = {
+        "/ar/products/vase":
+          '<!doctype html><html lang="ar" dir="rtl" data-store-slug="acme" data-catalog-epoch="2">' +
+          '<head><title>مزهرية سيراميك</title><script id="sovret-i18n" type="application/json">{"live.add_to_bag":"أضف إلى الحقيبة"}</script></head>' +
+          "<body>" +
+          '<div class="sv-announcement-bar" onclick="evil()"><script>alert(1)</script>شحن مجاني</div>' +
+          '<header class="sv-header">' +
+          '<nav class="sv-locale-nav"><a id="loc-en" hreflang="en" href="/products/vase">EN</a><a id="loc-ar" hreflang="ar" href="/ar/products/vase">العربية</a></nav>' +
+          '<select id="loc-sw" data-sovret-locale-switcher><option value="/products/vase">EN</option><option value="/ar/products/vase" selected>AR</option><option value="/de/products/vase">DE</option></select>' +
+          '<span id="hdr-brand">متجر أكمي</span>' +
+          "</header>" +
+          '<main id="main-content"><h1 id="p-title">مزهرية سيراميك</h1></main>' +
+          '<footer class="sv-footer"><p id="ftr-copy">جميع الحقوق محفوظة</p></footer>' +
+          "</body></html>",
+        "/de/products/vase":
+          '<!doctype html><html lang="de" dir="ltr" data-store-slug="acme" data-catalog-epoch="3">' +
+          '<head><title>Keramikvase</title><script id="sovret-i18n" type="application/json">{"live.add_to_bag":"In den Warenkorb"}</script></head>' +
+          "<body>" +
+          '<div class="sv-vacation-banner">Betriebsferien bis Montag</div>' +
+          '<header class="sv-header">' +
+          '<nav class="sv-locale-nav"><a id="loc-en" hreflang="en" href="/products/vase">EN</a><a id="loc-ar" hreflang="ar" href="/ar/products/vase">العربية</a></nav>' +
+          '<select id="loc-sw" data-sovret-locale-switcher><option value="/products/vase">EN</option><option value="/ar/products/vase">AR</option><option value="/de/products/vase" selected>DE</option></select>' +
+          '<span id="hdr-brand">Acme Laden</span>' +
+          "</header>" +
+          '<main id="main-content"><h1 id="p-title">Keramikvase</h1></main>' +
+          '<footer class="sv-footer"><p id="ftr-copy">Alle Rechte vorbehalten</p></footer>' +
+          "</body></html>",
+      };
+
+      const env = createDomEnvironment({
+        url: "https://store.example/products/vase",
+        htmlDataset: { storeSlug: "acme", catalogEpoch: "1", hydrateI18nStore: "1" },
+        fetchImpl: async (href) => {
+          const u = new URL(href);
+          const html = localeResponses[u.pathname];
+          if (!html) throw new Error("unexpected URL in 22c(i): " + href);
+          return {
+            ok: true,
+            status: 200,
+            url: u.href,
+            headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/html; charset=utf-8" : null) },
+            text: async () => html,
+          };
+        },
+      });
+      env.document.documentElement.lang = "en";
+      env.document.documentElement.dir = "ltr";
+      env.parseSimpleHtmlInto(
+        env.document.head,
+        '<script id="sovret-i18n" type="application/json">{"live.add_to_bag":"Add to Bag"}</script>',
+      );
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<div class="sv-vacation-banner">Summer closure</div>' +
+          '<header class="sv-header">' +
+          '<nav class="sv-locale-nav"><a id="loc-en" hreflang="en" href="/products/vase">EN</a><a id="loc-ar" hreflang="ar" href="/ar/products/vase">العربية</a></nav>' +
+          '<select id="loc-sw" data-sovret-locale-switcher><option value="/products/vase" selected>EN</option><option value="/ar/products/vase">AR</option><option value="/de/products/vase">DE</option></select>' +
+          '<span id="hdr-brand">Acme Store</span>' +
+          "</header>" +
+          '<main id="main-content"><h1 id="p-title">Ceramic Vase</h1></main>' +
+          '<footer class="sv-footer"><p id="ftr-copy">All rights reserved</p></footer>',
+      );
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      const localeEvents = [];
+      env.window.addEventListener("sovret:locale-changed", (ev) =>
+        localeEvents.push({ lang: ev.detail?.lang, dir: ev.detail?.dir }),
+      );
+
+      // Click locale link -> hydrated RTL swap without location.assign
+      const arClickEv = {
+        type: "click",
+        target: env.document.getElementById("loc-ar"),
+        button: 0,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+      };
+      await env.document.dispatchAsync(arClickEv);
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.equal(arClickEv.defaultPrevented, true, "22c(i): locale link click intercepted for hydrated swap");
+      assert.equal(env.assignedUrls.length, 0, "22c(i): whole-store hydrated localization MUST NOT call location.assign");
+      assert.equal(env.document.documentElement.lang, "ar", "22c(i): html lang updated to ar");
+      assert.equal(env.document.documentElement.dir, "rtl", "22c(i): html dir updated to rtl");
+      assert.equal(env.document.title, "مزهرية سيراميك", "22c(i): document title updated");
+      assert.equal(
+        env.window.SovretDatastar.t("live.add_to_bag", "fallback"),
+        "أضف إلى الحقيبة",
+        "22c(i): #sovret-i18n swapped and reloaded",
+      );
+      assert.equal(env.document.getElementById("hdr-brand").textContent, "متجر أكمي", "22c(i): header morphed");
+      assert.equal(env.document.getElementById("p-title").textContent, "مزهرية سيراميك", "22c(i): #main-content morphed");
+      assert.equal(env.document.getElementById("ftr-copy").textContent, "جميع الحقوق محفوظة", "22c(i): footer morphed");
+      assert.equal(env.document.querySelector(".sv-vacation-banner"), null, "22c(i): locale-only .sv-vacation-banner removed");
+      const annBar = env.document.querySelector(".sv-announcement-bar");
+      assert.ok(annBar, "22c(i): locale-only .sv-announcement-bar inserted");
+      assert.equal(annBar.textContent, "شحن مجاني", "22c(i): inserted .sv-announcement-bar text matches");
+      assert.equal(annBar.getAttribute("onclick"), null, "22c(i): inserted .sv-announcement-bar sanitized (no onclick)");
+      assert.equal(annBar.querySelector("script"), null, "22c(i): inserted .sv-announcement-bar sanitized (no <script>)");
+      assert.equal(env.window.location.pathname, "/ar/products/vase", "22c(i): URL updated via pushState");
+      assert.ok(env.historyCalls.includes("/ar/products/vase"), "22c(i): pushState recorded new locale URL");
+      assert.deepEqual(localeEvents, [{ lang: "ar", dir: "rtl" }], "22c(i): dispatched sovret:locale-changed");
+
+      // Change [data-sovret-locale-switcher] -> hydrated DE swap (removes announcement, inserts vacation banner)
+      const locSw = env.document.getElementById("loc-sw");
+      locSw.value = "/de/products/vase";
+      await env.document.dispatchAsync({ type: "change", target: locSw });
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.equal(env.assignedUrls.length, 0, "22c(i): switcher hydrated localization MUST NOT call location.assign");
+      assert.equal(env.document.documentElement.lang, "de");
+      assert.equal(env.document.documentElement.dir, "ltr");
+      assert.equal(env.window.SovretDatastar.t("live.add_to_bag", "fallback"), "In den Warenkorb");
+      assert.equal(env.document.querySelector(".sv-announcement-bar"), null, "22c(i): .sv-announcement-bar removed on DE");
+      assert.equal(
+        env.document.querySelector(".sv-vacation-banner")?.textContent,
+        "Betriebsferien bis Montag",
+        "22c(i): .sv-vacation-banner inserted on DE",
+      );
+      assert.equal(env.window.location.pathname, "/de/products/vase");
+      assert.deepEqual(
+        localeEvents,
+        [
+          { lang: "ar", dir: "rtl" },
+          { lang: "de", dir: "ltr" },
+        ],
+        "22c(i): second sovret:locale-changed dispatched",
+      );
+    }
+
+    {
+      // 22c(ii). Default store (NO data-hydrate-i18n-store): uses standard navigation (location.assign / browser link)
+      let fetches = 0;
+      const env = createDomEnvironment({
+        url: "https://store.example/products/vase",
+        htmlDataset: { storeSlug: "acme" },
+        fetchImpl: async () => {
+          fetches += 1;
+          throw new Error("default store locale change must not fetch");
+        },
+      });
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<header class="sv-header">' +
+          '<nav class="sv-locale-nav"><a id="def-loc-de" hreflang="de" href="/de/products/vase">DE</a></nav>' +
+          '<select id="def-loc-sw" data-sovret-locale-switcher><option value="/products/vase" selected>EN</option><option value="/de/products/vase">DE</option></select>' +
+          "</header>" +
+          '<main id="main-content"><h1>Vase</h1></main>',
+      );
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      const sw = env.document.getElementById("def-loc-sw");
+      sw.value = "/de/products/vase";
+      await env.document.dispatchAsync({ type: "change", target: sw });
+      assert.deepEqual(env.assignedUrls, ["/de/products/vase"], "22c(ii): default store switcher calls location.assign");
+      assert.equal(fetches, 0, "22c(ii): zero hydrated fetches on default store");
+
+      const linkEv = {
+        type: "click",
+        target: env.document.getElementById("def-loc-de"),
+        button: 0,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+      };
+      await env.document.dispatchAsync(linkEv);
+      assert.equal(linkEv.defaultPrevented, false, "22c(ii): default store hreflang click falls through to standard navigation");
+      assert.equal(fetches, 0);
+    }
+
+    {
+      // 22c(iii). Checkout (#sovret-checkout-form, default ON): morphs with preserveInputs=true & checkout.js reacts to sovret:locale-changed
+      const deCheckoutHtml =
+        '<!doctype html><html lang="de" dir="ltr" data-store-slug="acme">' +
+        '<head><title>Kasse</title><script id="sovret-i18n" type="application/json">' +
+        '{"checkout.complete_order":"Jetzt kaufen","checkout.free":"Kostenlos"}' +
+        "</script></head><body>" +
+        '<header class="sv-header">' +
+        '<nav class="sv-locale-nav"><a id="co-loc-en" hreflang="en" href="/checkout">EN</a><a id="co-loc-de" hreflang="de" href="/de/checkout">DE</a></nav>' +
+        '<select id="co-loc-sw" data-sovret-locale-switcher><option value="/checkout">EN</option><option value="/de/checkout" selected>DE</option></select>' +
+        "</header>" +
+        '<main id="main-content">' +
+        `<form id="sovret-checkout-form" method="dialog" data-order-id-hex="${vectors.order_id_hex}" data-currency="EUR" data-subtotal-minor="4900" data-shipping-minor="0" data-lines-json='[{"variant_id":"v1","quantity":1}]'>` +
+        '  <h1 id="co-heading">Kasse</h1>' +
+        '  <label id="co-lbl-name" for="co-name">Vollständiger Name</label>' +
+        '  <input id="co-name" data-sovret-field="full_name" placeholder="Ihr Name" value="">' +
+        '  <input id="co-email" name="email" value="">' +
+        '  <input id="co-agree" type="checkbox">' +
+        '  <select id="co-country" name="destination_country"><option value="DE" selected>Deutschland</option><option value="FR">Frankreich</option></select>' +
+        '  <span id="sovret-summary-subtotal" data-minor="4900">49,00 €</span>' +
+        '  <span id="sovret-summary-shipping">Kostenlos</span>' +
+        '  <span id="sovret-summary-total">49,00 €</span>' +
+        '  <button id="sovret-checkout-submit" type="submit" disabled>Jetzt kaufen</button>' +
+        "</form></main></body></html>";
+
+      const env = createDomEnvironment({
+        url: "https://store.example/checkout",
+        htmlDataset: { storeSlug: "acme", privacyTier: "legacy" },
+        fetchImpl: async (href) => {
+          const u = new URL(href);
+          if (u.pathname === "/de/checkout") {
+            return {
+              ok: true,
+              status: 200,
+              url: u.href,
+              headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/html; charset=utf-8" : null) },
+              text: async () => deCheckoutHtml,
+            };
+          }
+          throw new Error("unexpected URL in 22c(iii): " + href);
+        },
+      });
+      env.document.documentElement.lang = "en";
+      env.document.documentElement.dir = "ltr";
+      env.parseSimpleHtmlInto(
+        env.document.head,
+        '<script id="sovret-i18n" type="application/json">{"checkout.complete_order":"Complete Order","checkout.free":"Free"}</script>',
+      );
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<header class="sv-header">' +
+          '<nav class="sv-locale-nav"><a id="co-loc-en" hreflang="en" href="/checkout">EN</a><a id="co-loc-de" hreflang="de" href="/de/checkout">DE</a></nav>' +
+          '<select id="co-loc-sw" data-sovret-locale-switcher><option value="/checkout" selected>EN</option><option value="/de/checkout">DE</option></select>' +
+          "</header>" +
+          '<main id="main-content">' +
+          `<form id="sovret-checkout-form" method="dialog" data-order-id-hex="${vectors.order_id_hex}" data-currency="EUR" data-subtotal-minor="4900" data-shipping-minor="0" data-lines-json='[{"variant_id":"v1","quantity":1}]'>` +
+          '  <h1 id="co-heading">Checkout</h1>' +
+          '  <label id="co-lbl-name" for="co-name">Full Name</label>' +
+          '  <input id="co-name" data-sovret-field="full_name" placeholder="Your name" value="">' +
+          '  <input id="co-email" name="email" value="">' +
+          '  <input id="co-agree" type="checkbox">' +
+          '  <select id="co-country" name="destination_country"><option value="DE" selected>Germany</option><option value="FR">France</option></select>' +
+          '  <span id="sovret-summary-subtotal" data-minor="4900">€49.00</span>' +
+          '  <span id="sovret-summary-shipping">Free</span>' +
+          '  <span id="sovret-summary-total">€49.00</span>' +
+          '  <button id="sovret-checkout-submit" type="submit" disabled>Complete Order</button>' +
+          "</form></main>",
+      );
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+      env.evalScript(jsFiles.checkout);
+
+      const submitBtn = env.document.getElementById("sovret-checkout-submit");
+      assert.equal(submitBtn.disabled, false, "22c(iii): checkout.js enables submit on boot");
+
+      // Shopper types into checkout inputs & chooses France (unfocused)
+      const coName = env.document.getElementById("co-name");
+      const coEmail = env.document.getElementById("co-email");
+      const coAgree = env.document.getElementById("co-agree");
+      const coCountry = env.document.getElementById("co-country");
+      coName.value = "Grace Hopper";
+      coEmail.value = "grace@navy.example";
+      coAgree.checked = true;
+      coCountry.selectedIndex = 1; // FR
+
+      const coSw = env.document.getElementById("co-loc-sw");
+      coSw.value = "/de/checkout";
+      await env.document.dispatchAsync({ type: "change", target: coSw });
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.equal(env.assignedUrls.length, 0, "22c(iii): checkout hydrated localization is ON by default (no reload)");
+      assert.equal(env.document.documentElement.lang, "de");
+      assert.equal(env.window.location.pathname, "/de/checkout");
+
+      // Typed checkout inputs & selected country MUST survive intact
+      assert.equal(coName.value, "Grace Hopper", "22c(iii): checkout INPUT full_name preserved");
+      assert.equal(coEmail.value, "grace@navy.example", "22c(iii): checkout INPUT email preserved");
+      assert.equal(coAgree.checked, true, "22c(iii): checkout CHECKBOX preserved");
+      assert.equal(coCountry.value, "FR", "22c(iii): checkout SELECT country value preserved");
+      assert.equal(coCountry.selectedIndex, 1, "22c(iii): checkout SELECT selectedIndex preserved");
+
+      // Labels, placeholders, options, and checkout.js JS-driven summary/submit updated to German!
+      assert.equal(env.document.getElementById("co-lbl-name").textContent, "Vollständiger Name");
+      assert.equal(coName.getAttribute("placeholder"), "Ihr Name");
+      assert.equal(coCountry.querySelector('option[value="FR"]').textContent, "Frankreich");
+      assert.equal(env.document.getElementById("sovret-summary-shipping").textContent, "Kostenlos");
+      const expectedDeEur = new Intl.NumberFormat("de", { style: "currency", currency: "EUR" }).format(49);
+      assert.equal(env.document.getElementById("sovret-summary-subtotal").textContent, expectedDeEur);
+      assert.equal(env.document.getElementById("sovret-summary-total").textContent, expectedDeEur);
+      assert.equal(submitBtn.disabled, false, "22c(iii): checkout.js re-enables submit after sovret:locale-changed");
+      assert.equal(
+        submitBtn.textContent,
+        "Jetzt kaufen — " + expectedDeEur,
+        "22c(iii): checkout.js re-renders submit CTA label & total on sovret:locale-changed",
+      );
+
+      // Clicking a locale link (.sv-locale-nav a[hreflang]) on checkout ALSO uses hydrated localization without wiping inputs
+      const enCheckoutHtml =
+        '<!doctype html><html lang="en" dir="ltr" data-store-slug="acme">' +
+        '<head><title>Checkout</title><script id="sovret-i18n" type="application/json">' +
+        '{"checkout.complete_order":"Complete Order","checkout.free":"Free"}' +
+        "</script></head><body>" +
+        '<header class="sv-header"><nav class="sv-locale-nav"><a id="co-loc-en" hreflang="en" href="/checkout">EN</a></nav></header>' +
+        '<main id="main-content">' +
+        `<form id="sovret-checkout-form" method="dialog" data-order-id-hex="${vectors.order_id_hex}" data-currency="EUR" data-subtotal-minor="4900" data-shipping-minor="0" data-lines-json='[{"variant_id":"v1","quantity":1}]'>` +
+        '  <h1 id="co-heading">Checkout</h1>' +
+        '  <label id="co-lbl-name" for="co-name">Full Name</label>' +
+        '  <input id="co-name" data-sovret-field="full_name" placeholder="Your name" value="">' +
+        '  <input id="co-email" name="email" value="">' +
+        '  <input id="co-agree" type="checkbox">' +
+        '  <select id="co-country" name="destination_country"><option value="DE" selected>Germany</option><option value="FR">France</option></select>' +
+        '  <span id="sovret-summary-subtotal" data-minor="4900">€49.00</span>' +
+        '  <span id="sovret-summary-shipping">Free</span>' +
+        '  <span id="sovret-summary-total">€49.00</span>' +
+        '  <button id="sovret-checkout-submit" type="submit" disabled>Complete Order</button>' +
+        "</form></main></body></html>";
+      const origFetchCo = env.window.fetch;
+      env.window.fetch = async (href, opts) => {
+        const u = new URL(href);
+        if (u.pathname === "/checkout") {
+          return {
+            ok: true,
+            status: 200,
+            url: u.href,
+            headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/html; charset=utf-8" : null) },
+            text: async () => enCheckoutHtml,
+          };
+        }
+        return origFetchCo(href, opts);
+      };
+      const coLinkEv = {
+        type: "click",
+        target: env.document.getElementById("co-loc-en"),
+        button: 0,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+      };
+      await env.document.dispatchAsync(coLinkEv);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(coLinkEv.defaultPrevented, true, "22c(iii): checkout locale link click uses hydrated swap");
+      assert.equal(env.assignedUrls.length, 0);
+      assert.equal(coName.value, "Grace Hopper", "22c(iii): checkout link swap preserves typed INPUT");
+      assert.equal(coCountry.value, "FR", "22c(iii): checkout link swap preserves SELECT");
+      assert.equal(env.document.getElementById("sovret-summary-shipping").textContent, "Free");
+      assert.equal(submitBtn.disabled, false);
+    }
+
+    {
+      // 22c(iv). Checkout WITH data-no-hydrate-i18n-checkout="1" falls back to full navigation
+      let fetches = 0;
+      const env = createDomEnvironment({
+        url: "https://store.example/checkout",
+        htmlDataset: { storeSlug: "acme", noHydrateI18nCheckout: "1" },
+        fetchImpl: async () => {
+          fetches += 1;
+          throw new Error("opted-out checkout locale change must not fetch");
+        },
+      });
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<header class="sv-header">' +
+          '<nav class="sv-locale-nav"><a id="co-optout-de" hreflang="de" href="/de/checkout">DE</a></nav>' +
+          '<select id="co-optout-sw" data-sovret-locale-switcher><option value="/checkout" selected>EN</option><option value="/de/checkout">DE</option></select>' +
+          "</header>" +
+          '<main id="main-content"><form id="sovret-checkout-form"></form></main>',
+      );
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      const sw = env.document.getElementById("co-optout-sw");
+      sw.value = "/de/checkout";
+      await env.document.dispatchAsync({ type: "change", target: sw });
+      assert.deepEqual(env.assignedUrls, ["/de/checkout"], "22c(iv): checkout opt-out switcher uses location.assign");
+      assert.equal(fetches, 0);
+
+      const linkEv = {
+        type: "click",
+        target: env.document.getElementById("co-optout-de"),
+        button: 0,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+      };
+      await env.document.dispatchAsync(linkEv);
+      assert.equal(linkEv.defaultPrevented, false, "22c(iv): checkout opt-out hreflang click uses full navigation");
+      assert.equal(fetches, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // 22d. checkout.js Visibility-Paused 4s Payment-Status Polling (#104)
+    // -----------------------------------------------------------------------
+    {
+      const pollResponses = [{ status: "pending_payment" }, { status: "paid" }];
+      let pollFetches = 0;
+      const env = createDomEnvironment({
+        url: "https://store.example/checkout?store=demo",
+        htmlDataset: { storeSlug: "demo", privacyTier: "legacy" },
+        fetchImpl: async (href, opts) => {
+          if (href.includes("/api/v1/store/checkout")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                order_number: "SOV-VIS-9",
+                status: "pending_payment",
+                currency: "EUR",
+                amount_due_minor: 2500,
+                payment_uri: "bitcoin:bc1qvisibilitytest00000000000000000000?amount=0.001",
+                portal_access_token: "ptok-vis-9",
+              }),
+            };
+          }
+          if (href.includes("/api/v1/store/cart/items")) {
+            return { ok: true, status: 200, json: async () => ({}) };
+          }
+          if (href.includes("/api/v1/store/portal/order")) {
+            assert.equal(opts.headers["X-Sovret-Portal-Token"], "ptok-vis-9");
+            const next = pollResponses[pollFetches] || { status: "pending_payment" };
+            pollFetches += 1;
+            return { ok: true, status: 200, json: async () => next };
+          }
+          throw new Error("unexpected URL in 22d: " + href);
+        },
+      });
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        `<form id="sovret-checkout-form" data-order-id-hex="${vectors.order_id_hex}" data-currency="EUR" data-lines-json='[{"variant_id":"v1","quantity":1}]'>` +
+          '<input name="destination_country" value="DE"><span id="sovret-checkout-status"></span><button type="submit">Pay</button></form>',
+      );
+      env.evalScript(jsFiles.datastar);
+      env.window.SovretLive = {
+        async fetchAndSolvePow() {
+          return { sessionNonce: "n-vis", powPayloadB64: "p-vis" };
+        },
+      };
+      env.evalScript(jsFiles.checkout);
+
+      await env.document.getElementById("sovret-checkout-form").dispatchAsync({
+        type: "submit",
+        preventDefault() {},
+      });
+
+      assert.equal(env.document._listenerCount("visibilitychange"), 1, "22d: polling attaches visibilitychange listener");
+      const first4s = env.timers.filter((t) => t.ms === 4000 && !t.cleared);
+      assert.equal(first4s.length, 1, "22d: initial 4000ms payment poll timer scheduled");
+
+      // Hide tab BEFORE timer fires -> timer MUST skip fetch and schedule no follow-up poll
+      env.document.hidden = true;
+      const beforeHiddenTick = env.timers.length;
+      first4s[0].fn();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(pollFetches, 0, "22d: checkout.js skips payment-status poll while document.hidden === true");
+      assert.equal(
+        env.timers.slice(beforeHiddenTick).filter((t) => t.ms === 4000 && !t.cleared).length,
+        0,
+        "22d: no follow-up 4000ms timer scheduled while tab remains hidden",
+      );
+
+      // Flip visible -> visibilitychange immediately polls (pending_payment) and reschedules 4000ms timer
+      env.document.hidden = false;
+      const beforeVisibleEv = env.timers.length;
+      await env.document.dispatchAsync({ type: "visibilitychange" });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(pollFetches, 1, "22d: visibilitychange (hidden=false) polls immediately");
+      assert.equal(env.assignedUrls.length, 0, "22d: pending_payment keeps shopper on payment panel");
+      const second4s = env.timers.slice(beforeVisibleEv).filter((t) => t.ms === 4000 && !t.cleared);
+      assert.equal(second4s.length, 1, "22d: reschedules 4000ms timer after pending_payment poll");
+
+      // Hide again and fire scheduled timer -> still skipped
+      env.document.hidden = true;
+      second4s[0].fn();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(pollFetches, 1, "22d: subsequent poll timer skipped while document.hidden === true");
+
+      // Return visible -> immediate poll returns paid -> redirects to portal & cleans up visibilitychange listener
+      env.document.hidden = false;
+      await env.document.dispatchAsync({ type: "visibilitychange" });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(pollFetches, 2, "22d: second visibilitychange immediately polls and receives paid");
+      assert.deepEqual(env.assignedUrls, ["/portal?store=demo#token=ptok-vis-9"]);
+      assert.equal(
+        env.document._listenerCount("visibilitychange"),
+        0,
+        "22d: visibilitychange listener cleanly removed once polling terminates",
+      );
+    }
+
+    // -----------------------------------------------------------------------
+    // 22e. portal.js B2B Handlers & Datastar Dedup (#122, #129)
+    // -----------------------------------------------------------------------
+    {
+      const b2bRequests = [];
+      const env = createDomEnvironment({
+        url: "https://store.example/b2b?store=acme",
+        htmlDataset: { storeSlug: "acme", privacyTier: "legacy" },
+        fetchImpl: async (href, opts = {}) => {
+          const u = new URL(href);
+          b2bRequests.push({
+            pathname: u.pathname,
+            search: u.search,
+            method: opts.method || "GET",
+            headers: opts.headers || {},
+            body: opts.body ? JSON.parse(opts.body) : null,
+          });
+          if (u.pathname === "/api/v1/store/b2b/orders/ord-b2b-1/approve") {
+            return { ok: true, status: 200, json: async () => ({ status: "approved" }) };
+          }
+          if (u.pathname === "/api/v1/store/b2b/orders/ord-b2b-2/approve") {
+            return { ok: false, status: 403, json: async () => ({ detail: "Approver role required" }) };
+          }
+          if (u.pathname === "/api/v1/store/b2b/quick-order/quote") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                currency: "EUR",
+                subtotal_ex_vat_minor: 12000,
+                total_savings_vs_retail_minor: 3000,
+                lines: [
+                  { variant_id: "var-a", quantity: 2 },
+                  { variant_id: "var-b", quantity: 3 },
+                ],
+              }),
+            };
+          }
+          if (u.pathname === "/api/v1/store/cart/items") {
+            return { ok: true, status: 200, json: async () => ({ cart_version: 2, items: [] }) };
+          }
+          if (u.pathname === "/api/v1/store/portal/order") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                order_id: vectors.order_id_hex,
+                order_number: "SOV-B2B-100",
+                status: "paid",
+                privacy_tier: "legacy",
+                currency: "EUR",
+                created_at: "2026-10-01T10:00:00Z",
+                subtotal_minor: 12000,
+                shipping_minor: 0,
+                total_minor: 12000,
+                items: [{ title: "Bulk Cable", quantity: 2, unit_price_minor: 6000, line_total_minor: 12000 }],
+                messages: [
+                  { sender: "buyer", plaintext_body: "First note", created_at: "2026-10-01T11:00:00Z" },
+                  { sender: "store", plaintext_body: "Second note", created_at: "2026-10-01T12:00:00Z" },
+                ],
+              }),
+            };
+          }
+          throw new Error("unexpected URL in 22e: " + href);
+        },
+      });
+      env.document.documentElement.lang = "en-US";
+      env.document.cookie = "__Host-rc_cust_csrf=csrf-b2b-42";
+
+      let i18nParseCalls = 0;
+      let nfCalls = 0;
+      let dtfCalls = 0;
+      const origJsonParse = env.vmRun("JSON.parse");
+      env.window.__trackedParse = (s, reviver) => {
+        if (typeof s === "string" && s.includes("live.b2b_approving")) {
+          i18nParseCalls += 1;
+        }
+        return origJsonParse(s, reviver);
+      };
+      env.vmRun("JSON.parse = globalThis.__trackedParse;");
+
+      const OrigNF = env.vmRun("Intl.NumberFormat");
+      const OrigDTF = env.vmRun("Intl.DateTimeFormat");
+      env.window.Intl = Object.assign(Object.create(env.vmRun("Intl")), {
+        NumberFormat: function TrackedNF(...args) {
+          nfCalls += 1;
+          return new OrigNF(...args);
+        },
+        DateTimeFormat: function TrackedDTF(...args) {
+          dtfCalls += 1;
+          return new OrigDTF(...args);
+        },
+      });
+
+      env.parseSimpleHtmlInto(
+        env.document.head,
+        '<script id="sovret-i18n" type="application/json">' +
+          '{"live.b2b_approving":"Approving...","live.b2b_approved":"Approved ✓","live.b2b_order_approved":"Order approved.","live.b2b_quoting":"Quoting...","live.b2b_subtotal_ex_vat":"Subtotal ex-VAT: {amount}","live.b2b_contract_savings":" (Save {amount})","live.b2b_quoted_lines":"{count} line(s) quoted","portal.status.approved":"Approved Status"}' +
+          "</script>",
+      );
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<main id="main-content">' +
+          '<span data-b2b-order-status="ord-b2b-1">Awaiting Approval</span>' +
+          '<button id="b2b-approve-ok" type="button" data-sovret-b2b-approve-btn data-order-id="ord-b2b-1">Approve</button>' +
+          '<button id="b2b-approve-err" type="button" data-sovret-b2b-approve-btn data-order-id="ord-b2b-2">Approve 2</button>' +
+          '<span data-sovret-b2b-approve-status></span>' +
+          '<section class="sv-b2b-qo-wrap">' +
+          '  <form id="b2b-qo-form" data-sovret-b2b-quick-order-form>' +
+          '    <textarea id="b2b-sku-ta" name="sku_lines">SKU-A 2\nSKU-B, 3\nSKU-ZERO 0</textarea>' +
+          '    <button id="b2b-qo-submit" type="submit">Quote</button>' +
+          '    <span data-sovret-b2b-quote-status></span>' +
+          '    <button id="b2b-add-quoted" type="button" data-sovret-b2b-add-quoted hidden>Add Quoted</button>' +
+          "  </form>" +
+          '  <div data-sovret-b2b-quote-result hidden></div>' +
+          "</section>" +
+          '<form id="sovret-portal-lookup-form"><input name="portal_token" value="ptok-b2b-1"><button type="submit" disabled>Lookup</button></form>' +
+          '<span id="sovret-portal-lookup-status"></span>' +
+          '<div id="sovret-portal-live-root" hidden></div>' +
+          "</main>",
+      );
+
+      // Load all 3 scripts as rendered on `/b2b` (datastar.js + storefront-live.js + portal.js)
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+      env.evalScript(jsFiles.portal);
+
+      // 1. Click [data-sovret-b2b-approve-btn] -> single POST (zero double-POST) with X-Sovret-Csrf
+      const approveOkBtn = env.document.getElementById("b2b-approve-ok");
+      await env.document.dispatchAsync({
+        type: "click",
+        target: approveOkBtn,
+        button: 0,
+        preventDefault() {},
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.equal(b2bRequests.length, 1, "22e: B2B approve triggers exactly 1 POST (zero double-POST)");
+      assert.equal(b2bRequests[0].pathname, "/api/v1/store/b2b/orders/ord-b2b-1/approve");
+      assert.equal(b2bRequests[0].method, "POST");
+      assert.equal(b2bRequests[0].headers["X-Sovret-Csrf"], "csrf-b2b-42", "22e: SovretDatastar.fetchSameOrigin attaches CSRF");
+      assert.equal(
+        env.document.querySelector('[data-b2b-order-status="ord-b2b-1"]').textContent,
+        "Approved Status",
+        "22e: B2B order status updated via portal.status.*",
+      );
+      assert.equal(approveOkBtn.textContent, "Approved ✓");
+      assert.equal(approveOkBtn.disabled, true);
+      assert.equal(env.document.querySelector("[data-sovret-b2b-approve-status]").textContent, "Order approved.");
+
+      // Error case re-enables button and surfaces detail
+      const approveErrBtn = env.document.getElementById("b2b-approve-err");
+      await env.document.dispatchAsync({
+        type: "click",
+        target: approveErrBtn,
+        button: 0,
+        preventDefault() {},
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(b2bRequests.length, 2);
+      assert.equal(approveErrBtn.disabled, false, "22e: failed B2B approve re-enables button");
+      assert.equal(env.document.querySelector("[data-sovret-b2b-approve-status]").textContent, "Approver role required");
+
+      // 2. Submit form[data-sovret-b2b-quick-order-form] -> single POST, filters zero qty, renders quote & reveals add-quoted
+      const qoForm = env.document.getElementById("b2b-qo-form");
+      await env.document.dispatchAsync({
+        type: "submit",
+        target: qoForm,
+        preventDefault() {},
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.equal(b2bRequests.length, 3, "22e: B2B quick-order quote triggers exactly 1 POST (zero double-POST)");
+      assert.equal(b2bRequests[2].pathname, "/api/v1/store/b2b/quick-order/quote");
+      assert.equal(b2bRequests[2].headers["X-Sovret-Csrf"], "csrf-b2b-42");
+      assert.deepEqual(
+        b2bRequests[2].body,
+        {
+          lines: [
+            { sku: "SKU-A", quantity: 2 },
+            { sku: "SKU-B", quantity: 3 },
+          ],
+        },
+        "22e: quick-order parses SKU lines and filters non-positive quantities",
+      );
+
+      const qoResult = env.document.querySelector("[data-sovret-b2b-quote-result]");
+      assert.equal(qoResult.hidden, false, "22e: quote result revealed");
+      const fmt120 = new Intl.NumberFormat("en-US", { style: "currency", currency: "EUR" }).format(120);
+      const fmt30 = new Intl.NumberFormat("en-US", { style: "currency", currency: "EUR" }).format(30);
+      assert.equal(
+        qoResult.textContent,
+        `Subtotal ex-VAT: ${fmt120} (Save ${fmt30})`,
+        "22e: quote renders ex-VAT subtotal and contract savings via SovretDatastar.formatMoney",
+      );
+
+      const addQuotedBtn = env.document.getElementById("b2b-add-quoted");
+      assert.equal(addQuotedBtn.hidden, false, "22e: add-quoted button revealed");
+      assert.equal(
+        addQuotedBtn.dataset.quotedLinesJson,
+        JSON.stringify([
+          { variant_id: "var-a", quantity: 2 },
+          { variant_id: "var-b", quantity: 3 },
+        ]),
+      );
+      assert.equal(env.document.querySelector("[data-sovret-b2b-quote-status]").textContent, "2 line(s) quoted");
+      assert.equal(env.document.getElementById("b2b-qo-submit").disabled, false, "22e: quote submit re-enabled");
+
+      // Clicking add-quoted (owned by storefront-live.js) posts once to cart/items
+      await env.document.dispatchAsync({
+        type: "click",
+        target: addQuotedBtn,
+        button: 0,
+        preventDefault() {},
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(b2bRequests.length, 4, "22e: add-quoted triggers exactly 1 cart/items POST");
+      assert.equal(b2bRequests[3].pathname, "/api/v1/store/cart/items");
+      assert.deepEqual(b2bRequests[3].body, {
+        mode: "add",
+        lines: [
+          { variant_id: "var-a", quantity: 2 },
+          { variant_id: "var-b", quantity: 3 },
+        ],
+      });
+
+      // 3. Render multi-row portal order with 3 timestamps -> confirm single #sovret-i18n parse & cached Intl formatters
+      await env.document.getElementById("sovret-portal-lookup-form").dispatchAsync({
+        type: "submit",
+        preventDefault() {},
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.equal(
+        i18nParseCalls,
+        1,
+        "22e: #sovret-i18n parsed ONCE across datastar.js + storefront-live.js + portal.js",
+      );
+      assert.equal(
+        nfCalls,
+        1,
+        "22e: Intl.NumberFormat constructed ONCE across B2B quote & multi-row portal order (delegated to SovretDatastar)",
+      );
+      assert.equal(
+        dtfCalls,
+        1,
+        "22e: Intl.DateTimeFormat constructed ONCE across order created_at & multiple message timestamps",
+      );
+    }
+  }
+
+  // =========================================================================
+  // 23. All-Theme Soft-Nav: Fabric Eye/Navbar Header Sync, Live Cart Count,
+  //     XSS Stripping, On-Demand Widget <style> Sync & Persistent Vinyl Dock
+  // =========================================================================
+  {
+    // 23a. Fabric Home <-> PDP (via a.sv-lookbook-eye) <-> Collection (via navbar)
+    //      soft-navs without reload, swaps header & floating-bag, preserves cart count,
+    //      and strips XSS from incoming <header> / #sovret-floating-bag.
+    {
+      const baseCss = "body{color:#111}.sv-header-hidden-home{height:0}.sv-hdr-ml{display:flex}";
+      const fabricHomeHtml =
+        `<!doctype html><html lang="en" data-theme="fabric" data-store-slug="demo-fabric" data-catalog-epoch="1"><head><title>ATELIER FORM</title><style>${baseCss}</style></head>` +
+        '<body class="store-theme-root" data-header-hide-home="true" data-demo-store="1">' +
+        '<header class="sv-header sv-header-hidden-home"><nav class="sv-sr-only"><a href="/themes/demo/fabric/">ATELIER FORM</a></nav></header>' +
+        '<button id="sovret-floating-bag" type="button" class="sv-floating-bag" onclick="alert(2)" hidden>Bag (<span id="sovret-cart-count" data-sovret-cart-count>0</span>)</button>' +
+        '<main id="main-content"><article class="sv-product-card"><a id="eye-link" class="sv-lookbook-act sv-lookbook-eye" href="/themes/demo/fabric/products/fb-01">Eye</a></article></main>' +
+        "</body></html>";
+      const fabricPdpHtml =
+        `<!doctype html><html lang="en" data-theme="fabric" data-store-slug="demo-fabric" data-catalog-epoch="1"><head><title>FB-01 — ATELIER FORM</title><style>${baseCss}</style></head>` +
+        '<body class="store-theme-root" data-header-hide-home="true" data-demo-store="1">' +
+        '<header class="sv-header" data-color-scheme="primary" onclick="alert(1)"><script>window.__xss=1</script><div class="sv-hdr-ml"><nav class="sv-nav sv-hdr-ml-nav"><a id="nav-home" href="/themes/demo/fabric/">Home</a><a id="nav-shop" href="/themes/demo/fabric/collections/all">Shop</a></nav><button type="button" class="sv-hdr-ml-bag">Bag (<span id="sovret-cart-count" data-sovret-cart-count>0</span>)</button></div></header>' +
+        '<main id="main-content"><h1>Ripstop Trail Low</h1></main>' +
+        "</body></html>";
+      const fabricColHtml =
+        `<!doctype html><html lang="en" data-theme="fabric" data-store-slug="demo-fabric" data-catalog-epoch="1"><head><title>All Products — ATELIER FORM</title><style>${baseCss}</style></head>` +
+        '<body class="store-theme-root" data-header-hide-home="true" data-demo-store="1">' +
+        '<header class="sv-header" data-color-scheme="primary"><div class="sv-hdr-ml"><nav class="sv-nav sv-hdr-ml-nav"><a id="nav-home" href="/themes/demo/fabric/">Home</a><a id="nav-shop" href="/themes/demo/fabric/collections/all">Shop</a></nav><button type="button" class="sv-hdr-ml-bag">Bag (<span id="sovret-cart-count" data-sovret-cart-count>0</span>)</button></div></header>' +
+        '<main id="main-content"><h1>All Products</h1><a id="col-eye" class="sv-lookbook-act sv-lookbook-eye" href="/themes/demo/fabric/products/fb-01">Eye</a></main>' +
+        "</body></html>";
+
+      const env = createDomEnvironment({
+        url: "https://store.example/themes/demo/fabric",
+        htmlDataset: { theme: "fabric", storeSlug: "demo-fabric", catalogEpoch: "1" },
+        fetchImpl: async (url) => {
+          const u = new URL(url);
+          const body = u.pathname.endsWith("/products/fb-01")
+            ? fabricPdpHtml
+            : u.pathname.endsWith("/collections/all")
+              ? fabricColHtml
+              : fabricHomeHtml;
+          return {
+            ok: true,
+            status: 200,
+            url,
+            headers: new Map([["content-type", "text/html; charset=utf-8"]]),
+            text: async () => body,
+          };
+        },
+      });
+      let reloads = 0;
+      env.window.location.reload = () => {
+        reloads += 1;
+      };
+      const st = env.document.createElement("style");
+      st.textContent = baseCss;
+      env.document.head.appendChild(st);
+      env.document.body.setAttribute("data-header-hide-home", "true");
+      env.document.body.setAttribute("data-demo-store", "1");
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<header class="sv-header sv-header-hidden-home"><nav class="sv-sr-only"><a href="/themes/demo/fabric/">ATELIER FORM</a></nav></header>' +
+          '<button id="sovret-floating-bag" type="button" class="sv-floating-bag">Bag (<span id="sovret-cart-count" data-sovret-cart-count>3</span>)</button>' +
+          '<main id="main-content"><article class="sv-product-card"><a id="eye-link" class="sv-lookbook-act sv-lookbook-eye" href="/themes/demo/fabric/products/fb-01">Eye</a></article></main>',
+      );
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+      env.document.getElementById("sovret-cart-count").textContent = "3";
+      env.document.getElementById("sovret-floating-bag").hidden = false;
+
+      const clickEl = async (el) => {
+        let prevented = false;
+        await env.document.dispatchAsync({
+          type: "click",
+          target: el,
+          button: 0,
+          preventDefault() {
+            prevented = true;
+          },
+        });
+        await new Promise((r) => setTimeout(r, 20));
+        return prevented;
+      };
+
+      assert.equal(await clickEl(env.document.getElementById("eye-link")), true, "23a: Fabric Eye icon MUST soft-nav");
+      assert.equal(env.assignedUrls.length + reloads, 0, "23a: Fabric Home -> PDP MUST NOT hard-reload");
+      assert.equal(env.window.location.pathname, "/themes/demo/fabric/products/fb-01");
+      assert.equal(env.document.querySelector(".sv-header-hidden-home"), null, "23a: Fabric PDP header MUST appear");
+      assert.ok(env.document.querySelector(".sv-hdr-ml"), "23a: Fabric PDP minimal_links header mounted");
+      assert.equal(env.document.getElementById("sovret-floating-bag"), null, "23a: floating bag removed on PDP");
+      assert.equal(env.document.getElementById("sovret-cart-count").textContent, "3", "23a: cart count preserved");
+      assert.equal(env.document.querySelector("header.sv-header").getAttribute("onclick"), null, "23a: header XSS onclick stripped");
+      assert.equal(env.document.querySelector("header.sv-header script"), null, "23a: header XSS script stripped");
+
+      assert.equal(await clickEl(env.document.getElementById("nav-shop")), true, "23a: Fabric navbar Shop MUST soft-nav");
+      assert.equal(env.assignedUrls.length + reloads, 0, "23a: Fabric PDP -> Collection MUST NOT hard-reload");
+      assert.equal(env.document.getElementById("nav-shop").getAttribute("aria-current"), "page");
+
+      assert.equal(await clickEl(env.document.getElementById("nav-home")), true, "23a: Fabric navbar Home MUST soft-nav");
+      assert.equal(env.assignedUrls.length + reloads, 0, "23a: Fabric Collection -> Home MUST NOT hard-reload");
+      assert.ok(env.document.querySelector(".sv-header-hidden-home"), "23a: Fabric Home header MUST hide again");
+      const fb = env.document.getElementById("sovret-floating-bag");
+      assert.ok(fb && !fb.hidden, "23a: floating bag restored & visible when cart count > 0");
+      assert.equal(fb.getAttribute("onclick"), null, "23a: floating bag XSS onclick stripped");
+      assert.equal(env.document.getElementById("sovret-cart-count").textContent, "3", "23a: cart count preserved back on Home");
+    }
+
+    // 23b. Forge / Classic95 on-demand widget <head><style> sync without reload
+    {
+      const forgeBase = "body{background:#0b0f14}";
+      const forgePdpCss =
+        forgeBase +
+        "\n/* Widget: audio_sample_strip */\n.sv-w-audio-list{display:grid}.sv-vinyl-dock{position:fixed}\n/* Widget: pricing_tiers */\n.sv-w-tiers{display:grid}";
+      const forgeHomeCss = forgePdpCss + "\n/* Widget: bento_showcase */\n.sv-w-bento{display:grid}";
+      const env = createDomEnvironment({
+        url: "https://store.example/themes/demo/forge/collections/all",
+        htmlDataset: { theme: "forge", storeSlug: "demo-forge", catalogEpoch: "1" },
+        fetchImpl: async (url) => {
+          const u = new URL(url);
+          const html = u.pathname.endsWith("/products/slate")
+            ? `<!doctype html><html lang="en" data-theme="forge" data-store-slug="demo-forge"><head><title>Slate</title><style>${forgePdpCss}</style></head><body><header class="sv-header"><nav class="sv-nav"><a id="fg-home" href="/themes/demo/forge/">Home</a></nav></header><main id="main-content"><div data-sovret-audio-bar="1"></div></main></body></html>`
+            : `<!doctype html><html lang="en" data-theme="forge" data-store-slug="demo-forge"><head><title>Forge Home</title><style>${forgeHomeCss}</style></head><body><header class="sv-header"><nav class="sv-nav"><a id="fg-home" href="/themes/demo/forge/">Home</a></nav></header><main id="main-content"><div class="sv-w-bento">Bento</div></main></body></html>`;
+          return {
+            ok: true,
+            status: 200,
+            url,
+            headers: new Map([["content-type", "text/html; charset=utf-8"]]),
+            text: async () => html,
+          };
+        },
+      });
+      let reloads = 0;
+      env.window.location.reload = () => {
+        reloads += 1;
+      };
+      const st = env.document.createElement("style");
+      st.textContent = forgeBase;
+      env.document.head.appendChild(st);
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<header class="sv-header"><nav class="sv-nav"><a id="fg-home" href="/themes/demo/forge/">Home</a></nav></header><main id="main-content"><a id="fg-pdp" href="/themes/demo/forge/products/slate">Slate</a></main>',
+      );
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      await env.document.dispatchAsync({ type: "click", target: env.document.getElementById("fg-pdp"), button: 0, preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(env.assignedUrls.length + reloads, 0, "23b: Forge Collection -> PDP MUST NOT hard-reload");
+      assert.ok(st.textContent.includes(".sv-w-audio-list") && st.textContent.includes(".sv-w-tiers"), "23b: PDP widget CSS synced");
+
+      await env.document.dispatchAsync({ type: "click", target: env.document.getElementById("fg-home"), button: 0, preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(env.assignedUrls.length + reloads, 0, "23b: Forge PDP -> Home MUST NOT hard-reload");
+      assert.ok(st.textContent.includes(".sv-w-bento"), "23b: Home bento_showcase CSS synced");
+    }
+
+    // 23c. Deco persistent vinyl dock preserves .sv-vinyl-dock CSS when navigating Home -> PDP while playing
+    {
+      const decoBase = "body{background:#fbf8f2}";
+      const decoHomeCss = decoBase + "\n/* Widget: audio_sample_strip */\n.sv-vinyl-deck{position:relative}.sv-vinyl-dock{position:fixed}";
+      const env = createDomEnvironment({
+        url: "https://store.example/themes/demo/deco",
+        htmlDataset: { theme: "deco", storeSlug: "demo-deco", catalogEpoch: "1" },
+        fetchImpl: async (url) => ({
+          ok: true,
+          status: 200,
+          url,
+          headers: new Map([["content-type", "text/html; charset=utf-8"]]),
+          text: async () =>
+            `<!doctype html><html lang="en" data-theme="deco" data-store-slug="demo-deco"><head><title>Art 1</title><style>${decoBase}</style></head><body><header class="sv-header"></header><main id="main-content"><h1>Art 1</h1></main></body></html>`,
+        }),
+      });
+      let reloads = 0;
+      env.window.location.reload = () => {
+        reloads += 1;
+      };
+      env.vmRun("globalThis.Audio = class FakeAudio { pause(){} play(){ return Promise.resolve(); } };");
+      const st = env.document.createElement("style");
+      st.textContent = decoHomeCss;
+      env.document.head.appendChild(st);
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<header class="sv-header"></header>' +
+          '<main id="main-content">' +
+          '<a id="art-link" href="/themes/demo/deco/products/art-1">Art 1</a>' +
+          '<div data-sovret-vinyl-player="1" data-persist="1" data-audio-src="/theme-assets/deco/eclipse.mp3"><button id="v-play" type="button" data-sovret-vinyl-toggle>Play</button></div>' +
+          '<aside id="sv-vd" class="sv-vinyl-dock" hidden></aside>' +
+          "</main>",
+      );
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      await env.document.dispatchAsync({ type: "click", target: env.document.getElementById("v-play"), button: 0, preventDefault() {} });
+      const dock = env.document.getElementById("sv-vd");
+      assert.equal(dock.parentNode, env.document.body, "23c: persistent vinyl dock hoisted to body");
+      assert.equal(dock.isConnected, true, "23c: persistent vinyl dock isConnected");
+
+      await env.document.dispatchAsync({ type: "click", target: env.document.getElementById("art-link"), button: 0, preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(env.assignedUrls.length + reloads, 0, "23c: Deco Home -> PDP MUST NOT hard-reload");
+      assert.ok(st.textContent.includes(".sv-vinyl-dock"), "23c: Deco Home -> PDP while playing MUST preserve .sv-vinyl-dock CSS");
+    }
   }
 
   process.stdout.write(

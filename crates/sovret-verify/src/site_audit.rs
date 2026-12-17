@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::time::Duration;
 
@@ -541,6 +541,8 @@ struct HtmlAuditState {
     observed_forms: Vec<ObservedForm>,
     wasm_form_violations: Vec<String>,
     stylesheets: Vec<String>,
+    static_font_face_count: usize,
+    static_font_paths: Vec<String>,
 }
 
 fn trim_ascii_ows(s: &str) -> &str {
@@ -1031,32 +1033,377 @@ fn is_strict_same_origin_relative_path(raw: &str) -> bool {
             .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
 }
 
-fn strip_css_comments(css: &str) -> Result<String, VerifyError> {
-    let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + 2..];
-        let Some(end) = after_open.find("*/") else {
-            return Err(VerifyError::HtmlScriptViolation(
-                "unterminated CSS comment '/*' is forbidden on JS-Proof page".to_owned(),
-            ));
-        };
-        rest = &after_open[end + 2..];
-    }
-    out.push_str(rest);
-    Ok(out)
+const MAX_STATIC_FONT_FACE_BLOCKS: usize = 16;
+const MAX_STATIC_FONT_FACE_BODY_LEN: usize = 2048;
+const MAX_STATIC_FONT_KW_WS_LEN: usize = 128;
+
+/// Compile-time allowlist pinning `/assets/fonts/<filename>.woff2` to the exact bundled
+/// storefront OFL WOFF2 font files and their canonical `font-family` names.
+const ALLOWED_STATIC_FONTS: &[(&str, &str)] = &[
+    (
+        "barlow-condensed-latin-400-normal.woff2",
+        "Barlow Condensed",
+    ),
+    (
+        "barlow-condensed-latin-500-normal.woff2",
+        "Barlow Condensed",
+    ),
+    (
+        "barlow-condensed-latin-600-normal.woff2",
+        "Barlow Condensed",
+    ),
+    (
+        "barlow-condensed-latin-700-normal.woff2",
+        "Barlow Condensed",
+    ),
+    (
+        "barlow-condensed-latin-800-normal.woff2",
+        "Barlow Condensed",
+    ),
+    (
+        "big-shoulders-display-latin-wght-normal.woff2",
+        "Big Shoulders Display",
+    ),
+    ("inter-latin-wght-normal.woff2", "Inter"),
+    (
+        "plus-jakarta-sans-latin-wght-normal.woff2",
+        "Plus Jakarta Sans",
+    ),
+    ("jetbrains-mono-latin-wght-normal.woff2", "JetBrains Mono"),
+    ("w95fa-latin-400-normal.woff2", "W95FA"),
+    ("vt323-latin-400-normal.woff2", "VT323"),
+    ("josefin-sans-latin-wght-normal.woff2", "Josefin Sans"),
+    ("syne-greek-wght-normal.woff2", "Syne"),
+];
+
+fn parse_static_font_family_val(val: &str) -> Option<&str> {
+    let trimmed = val.trim();
+    let inner = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))?;
+    ((1..=64).contains(&inner.len())
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-')))
+    .then_some(inner)
 }
 
-fn audit_css_text(css: &str, context: &str) -> Result<(), VerifyError> {
+fn parse_static_font_src_val(val: &str) -> Option<&str> {
+    let trimmed = val.trim();
+    let rest = trimmed.strip_prefix("url(")?;
+    let (raw_url, after_url) = rest.split_once(')')?;
+    let url_trimmed = raw_url.trim();
+    let path = url_trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| {
+            url_trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+        })?;
+    let filename = path.strip_prefix("/assets/fonts/")?;
+    let fmt = after_url.trim();
+    if !(fmt.is_empty()
+        || fmt.eq_ignore_ascii_case("format('woff2')")
+        || fmt.eq_ignore_ascii_case("format(\"woff2\")"))
+    {
+        return None;
+    }
+    Some(filename)
+}
+
+fn is_valid_static_font_weight_val(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.len() > 16 {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+    let parse_w = |p: &str| -> Option<u16> {
+        (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| p.parse::<u16>().ok())
+            .flatten()
+            .filter(|n| (100..=1000).contains(n))
+    };
+    match parts.as_slice() {
+        [single] => parse_w(single).is_some(),
+        [low, high] => matches!((parse_w(low), parse_w(high)), (Some(a), Some(b)) if a <= b),
+        _ => false,
+    }
+}
+
+fn parse_valid_static_font_face_body(body: &str) -> Option<String> {
+    if body.contains('{') || body.contains('}') || body.contains("/*") || body.contains("*/") {
+        return None;
+    }
+    let mut font_family: Option<&str> = None;
+    let mut src_filename: Option<&str> = None;
+    let mut saw_weight = false;
+    let mut saw_style = false;
+    let mut saw_display = false;
+    for raw_decl in body.split(';') {
+        let decl = raw_decl.trim();
+        if decl.is_empty() {
+            continue;
+        }
+        let (raw_prop, raw_val) = decl.split_once(':')?;
+        let prop = raw_prop.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        match prop.as_str() {
+            "font-family" => {
+                if font_family.is_some() {
+                    return None;
+                }
+                font_family = Some(parse_static_font_family_val(val)?);
+            }
+            "src" => {
+                if src_filename.is_some() {
+                    return None;
+                }
+                src_filename = Some(parse_static_font_src_val(val)?);
+            }
+            "font-weight" => {
+                if saw_weight || !is_valid_static_font_weight_val(val) {
+                    return None;
+                }
+                saw_weight = true;
+            }
+            "font-style" => {
+                if saw_style || !matches!(val.to_ascii_lowercase().as_str(), "normal" | "italic") {
+                    return None;
+                }
+                saw_style = true;
+            }
+            "font-display" => {
+                if saw_display
+                    || !matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "swap" | "optional" | "fallback" | "block" | "auto"
+                    )
+                {
+                    return None;
+                }
+                saw_display = true;
+            }
+            // Rejects `unicode-range`, arbitrary descriptors, and any unknown property.
+            _ => return None,
+        }
+    }
+    let (family, filename) = (font_family?, src_filename?);
+    ALLOWED_STATIC_FONTS
+        .iter()
+        .find(|&&(allowed_file, allowed_family)| {
+            allowed_file == filename && allowed_family.eq_ignore_ascii_case(family)
+        })
+        .map(|&(allowed_file, _)| format!("/assets/fonts/{allowed_file}"))
+}
+
+fn scan_css_string_end(css: &str, start_idx: usize) -> Result<usize, VerifyError> {
+    let bytes = css.as_bytes();
+    let quote = bytes[start_idx];
+    let mut j = start_idx + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' {
+            if j + 1 >= bytes.len() {
+                return Err(VerifyError::HtmlScriptViolation(
+                    "unterminated CSS string literal is forbidden on JS-Proof page".to_owned(),
+                ));
+            }
+            if bytes[j + 1] == b'\r' && bytes.get(j + 2) == Some(&b'\n') {
+                j += 3;
+            } else {
+                let next_len = css[j + 1..].chars().next().map_or(0, char::len_utf8);
+                j += 1 + next_len;
+            }
+            continue;
+        }
+        if bytes[j] == quote {
+            return Ok(j + 1);
+        }
+        if matches!(bytes[j], b'\n' | b'\r' | 0x0C) {
+            return Err(VerifyError::HtmlScriptViolation(
+                "unterminated or multiline CSS string literal is forbidden on JS-Proof page"
+                    .to_owned(),
+            ));
+        }
+        j += 1;
+    }
+    Err(VerifyError::HtmlScriptViolation(
+        "unterminated CSS string literal is forbidden on JS-Proof page".to_owned(),
+    ))
+}
+
+fn try_consume_valid_static_font_face(rest: &str) -> Option<(usize, String)> {
+    if !rest
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("@font-face"))
+    {
+        return None;
+    }
+    let after_kw_raw = &rest[10..];
+    let ws_after_kw = after_kw_raw
+        .bytes()
+        .take(MAX_STATIC_FONT_KW_WS_LEN)
+        .take_while(u8::is_ascii_whitespace)
+        .count();
+    let after_kw = &after_kw_raw[ws_after_kw..];
+    let after_open = after_kw.strip_prefix('{')?;
+    let scan_len = after_open.len().min(MAX_STATIC_FONT_FACE_BODY_LEN);
+    let close_idx = after_open.as_bytes()[..scan_len]
+        .iter()
+        .position(|&b| b == b'}')?;
+    let body = &after_open[..close_idx];
+    let font_path = parse_valid_static_font_face_body(body)?;
+    let consumed = 10 + ws_after_kw + 1 + close_idx + 1;
+    Some((consumed, font_path))
+}
+
+struct CssAuditScan {
+    filtered_raw: String,
+    stripped_no_comments: String,
+}
+
+/// Scans CSS in a single linear `O(N)` CSS-aware pass tracking comments (`/* ... */`), quoted
+/// strings (`'...'`, `"..."`), brace depth outside comments/strings, and top-level rule
+/// boundaries. Strips ONLY strictly validated top-level static `@font-face{...}` blocks pointing
+/// to allowlisted `/assets/fonts/<filename>.woff2` files up to `MAX_STATIC_FONT_FACE_BLOCKS`.
+fn scan_css_for_audit(
+    css: &str,
+    allow_static_font_faces: bool,
+    cumulative_font_faces: &mut usize,
+    out_font_paths: &mut Vec<String>,
+) -> Result<CssAuditScan, VerifyError> {
+    let bytes = css.as_bytes();
+    let mut filtered_raw = String::with_capacity(css.len());
+    let mut stripped_no_comments = String::with_capacity(css.len());
+    let mut i = 0usize;
+    let mut brace_depth: usize = 0;
+    let mut at_rule_boundary = true;
+    let mut in_at_rule_prelude = false;
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"/*") {
+            let after_open = &css[i + 2..];
+            let Some(end) = after_open.find("*/") else {
+                return Err(VerifyError::HtmlScriptViolation(
+                    "unterminated CSS comment '/*' is forbidden on JS-Proof page".to_owned(),
+                ));
+            };
+            let end_idx = i + 2 + end + 2;
+            filtered_raw.push_str(&css[i..end_idx]);
+            i = end_idx;
+            continue;
+        }
+
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let end_idx = scan_css_string_end(css, i)?;
+            filtered_raw.push_str(&css[i..end_idx]);
+            stripped_no_comments.push_str(&css[i..end_idx]);
+            at_rule_boundary = false;
+            i = end_idx;
+            continue;
+        }
+
+        if bytes[i].is_ascii_whitespace() {
+            let mut ws_end = i + 1;
+            while ws_end < bytes.len() && bytes[ws_end].is_ascii_whitespace() {
+                ws_end += 1;
+            }
+            filtered_raw.push_str(&css[i..ws_end]);
+            stripped_no_comments.push_str(&css[i..ws_end]);
+            i = ws_end;
+            continue;
+        }
+
+        if allow_static_font_faces
+            && brace_depth == 0
+            && at_rule_boundary
+            && *cumulative_font_faces < MAX_STATIC_FONT_FACE_BLOCKS
+            && let Some((consumed, font_path)) = try_consume_valid_static_font_face(&css[i..])
+        {
+            i += consumed;
+            *cumulative_font_faces += 1;
+            out_font_paths.push(font_path);
+            in_at_rule_prelude = false;
+            continue;
+        }
+
+        match bytes[i] {
+            b'{' => {
+                filtered_raw.push('{');
+                stripped_no_comments.push('{');
+                brace_depth = brace_depth.saturating_add(1);
+                at_rule_boundary = false;
+                in_at_rule_prelude = false;
+                i += 1;
+            }
+            b'}' => {
+                filtered_raw.push('}');
+                stripped_no_comments.push('}');
+                match brace_depth {
+                    1 => {
+                        brace_depth = 0;
+                        at_rule_boundary = true;
+                    }
+                    0 => {
+                        at_rule_boundary = false;
+                    }
+                    _ => {
+                        brace_depth -= 1;
+                        at_rule_boundary = false;
+                    }
+                }
+                in_at_rule_prelude = false;
+                i += 1;
+            }
+            b';' => {
+                filtered_raw.push(';');
+                stripped_no_comments.push(';');
+                at_rule_boundary = brace_depth == 0 && in_at_rule_prelude;
+                in_at_rule_prelude = false;
+                i += 1;
+            }
+            _ => {
+                let Some(ch) = css[i..].chars().next() else {
+                    break;
+                };
+                if brace_depth == 0 && at_rule_boundary && ch == '@' {
+                    in_at_rule_prelude = true;
+                }
+                filtered_raw.push(ch);
+                stripped_no_comments.push(ch);
+                at_rule_boundary = false;
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    Ok(CssAuditScan {
+        filtered_raw,
+        stripped_no_comments,
+    })
+}
+
+fn audit_css_text_scoped(
+    css: &str,
+    context: &str,
+    allow_static_font_faces: bool,
+    cumulative_font_faces: &mut usize,
+    out_font_paths: &mut Vec<String>,
+) -> Result<(), VerifyError> {
     if css.contains('\\') {
         return Err(VerifyError::HtmlScriptViolation(format!(
             "forbidden CSS backslash escape inside {context}"
         )));
     }
-    let stripped = strip_css_comments(css)?;
-    let lower_raw = css.to_ascii_lowercase();
-    let lower_stripped = stripped.to_ascii_lowercase();
+    let scanned = scan_css_for_audit(
+        css,
+        allow_static_font_faces,
+        cumulative_font_faces,
+        out_font_paths,
+    )?;
+    let lower_raw = scanned.filtered_raw.to_ascii_lowercase();
+    let lower_stripped = scanned.stripped_no_comments.to_ascii_lowercase();
     for forbidden in [
         "@charset",
         "@font-face",
@@ -1078,14 +1425,28 @@ fn audit_css_text(css: &str, context: &str) -> Result<(), VerifyError> {
     Ok(())
 }
 
-/// Validates a fetched external stylesheet's `Content-Type` header (`text/css` with optional
-/// unquoted `charset=utf-8`), UTF-8 body integrity, and absence of CSS exfiltration primitives
-/// (`url(`, `@import`, `@font-face`, `@charset`, `image-set(`, `image(`, `cross-fade(`, `src(`,
-/// `expression(`, backslash escapes, or unterminated comments).
-pub fn audit_stylesheet_response(
+fn audit_css_text(
+    css: &str,
+    context: &str,
+    allow_static_font_faces: bool,
+) -> Result<(), VerifyError> {
+    let mut local_count = 0usize;
+    let mut local_fonts = Vec::new();
+    audit_css_text_scoped(
+        css,
+        context,
+        allow_static_font_faces,
+        &mut local_count,
+        &mut local_fonts,
+    )
+}
+
+fn audit_stylesheet_response_internal(
     path: &str,
     content_type: Option<&str>,
     body: &[u8],
+    cumulative_font_faces: &mut usize,
+    out_font_paths: &mut Vec<String>,
 ) -> Result<(), VerifyError> {
     let ct = content_type.ok_or_else(|| {
         VerifyError::ServedAssetViolation(format!(
@@ -1139,7 +1500,27 @@ pub fn audit_stylesheet_response(
             u32::from(bad_ch)
         )));
     }
-    audit_css_text(css, &format!("stylesheet '{path}'"))
+    audit_css_text_scoped(
+        css,
+        &format!("stylesheet '{path}'"),
+        true,
+        cumulative_font_faces,
+        out_font_paths,
+    )
+}
+
+/// Validates a fetched external stylesheet's `Content-Type` header (`text/css` with optional
+/// unquoted `charset=utf-8`), UTF-8 body integrity, and absence of CSS exfiltration primitives
+/// (`url(`, `@import`, `@font-face`, `@charset`, `image-set(`, `image(`, `cross-fade(`, `src(`,
+/// `expression(`, backslash escapes, or unterminated comments).
+pub fn audit_stylesheet_response(
+    path: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<(), VerifyError> {
+    let mut local_count = 0usize;
+    let mut local_fonts = Vec::new();
+    audit_stylesheet_response_internal(path, content_type, body, &mut local_count, &mut local_fonts)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1468,7 +1849,7 @@ fn audit_start_tag(
             )));
         }
         if attr_name == "style" {
-            audit_css_text(&attr_val, &format!("<{tag_name} style=...>"))?;
+            audit_css_text(&attr_val, &format!("<{tag_name} style=...>"), false)?;
         }
         if attr_name == "data-sovret-dev-mode" {
             return Err(VerifyError::HtmlScriptViolation(
@@ -1754,7 +2135,13 @@ fn audit_end_tag(
             let css_str = core::str::from_utf8(raw_slice).map_err(|_| {
                 VerifyError::HtmlScriptViolation("non-UTF-8 content inside <style>".to_owned())
             })?;
-            audit_css_text(css_str, "<style>")?;
+            audit_css_text_scoped(
+                css_str,
+                "<style>",
+                true,
+                &mut state.static_font_face_count,
+                &mut state.static_font_paths,
+            )?;
         }
         state.open_raw_elem = None;
     }
@@ -1767,15 +2154,10 @@ fn audit_end_tag(
     Ok(())
 }
 
-/// Strictly audits checkout HTML against `manifest` using a context-aware WHATWG HTML5
-/// tokenizer (`html5gum` with explicit context-gated RCDATA/RAWTEXT/ScriptData switching,
-/// never `naively_switch_states(true)`), returning verified `<script>` tags plus audited `<html>`
-/// cryptographic configuration (`data-privacy-tier`, `data-tenant-id-hex`, `data-store-slug`,
-/// `data-skl-checkpoint-json`).
-pub fn audit_html_page(
+fn audit_html_page_internal(
     html: &str,
     manifest: &ReleaseManifestV1,
-) -> Result<HtmlAuditReport, VerifyError> {
+) -> Result<(HtmlAuditReport, usize, Vec<String>), VerifyError> {
     if html.len() > MAX_AUDIT_BODY_LEN {
         return Err(VerifyError::InputTooLarge("checkout HTML"));
     }
@@ -1839,14 +2221,29 @@ pub fn audit_html_page(
 
     verify_wasm_html_dataset(&state, &verified_scripts, manifest)?;
 
-    Ok(HtmlAuditReport {
+    let static_font_face_count = state.static_font_face_count;
+    let static_font_paths = core::mem::take(&mut state.static_font_paths);
+    let report = HtmlAuditReport {
         scripts_verified: verified_scripts,
         stylesheets: state.stylesheets,
         html_privacy_tier: state.html_privacy_tier,
         html_tenant_id_hex: state.html_tenant_id_hex,
         html_store_slug: state.html_store_slug,
         html_skl_checkpoint_json: state.html_skl_checkpoint_json,
-    })
+    };
+    Ok((report, static_font_face_count, static_font_paths))
+}
+
+/// Strictly audits checkout HTML against `manifest` using a context-aware WHATWG HTML5
+/// tokenizer (`html5gum` with explicit context-gated RCDATA/RAWTEXT/ScriptData switching,
+/// never `naively_switch_states(true)`), returning verified `<script>` tags plus audited `<html>`
+/// cryptographic configuration (`data-privacy-tier`, `data-tenant-id-hex`, `data-store-slug`,
+/// `data-skl-checkpoint-json`).
+pub fn audit_html_page(
+    html: &str,
+    manifest: &ReleaseManifestV1,
+) -> Result<HtmlAuditReport, VerifyError> {
+    audit_html_page_internal(html, manifest).map(|(report, _, _)| report)
 }
 
 /// Convenience wrapper over [`audit_html_page`] returning the verified `<script>` tags.
@@ -1909,13 +2306,10 @@ pub fn verify_served_artifact(
     ReleaseManifestV1::verify_artifact_bytes(artifact, body)
 }
 
-/// Fetches a bounded HTTP response (`<= MAX_AUDIT_BODY_LEN`) via pure-Rust `ureq` (`rustls`)
-/// with redirects disabled (`max_redirects = 0`) and strict timeouts to prevent HTTPS->HTTP
-/// downgrade, SSRF redirects, or cross-origin confusion.
-pub fn fetch_bounded(
+fn fetch_bounded_with_status(
     url: &str,
     allow_insecure_http: bool,
-) -> Result<(HeaderMap, Vec<u8>), VerifyError> {
+) -> Result<(u16, HeaderMap, Vec<u8>), VerifyError> {
     let _origin = extract_origin(url)?;
     if !(url.starts_with("https://") || allow_insecure_http && url.starts_with("http://")) {
         return Err(VerifyError::ServedAssetViolation(format!(
@@ -1984,7 +2378,18 @@ pub fn fetch_bounded(
         return Err(VerifyError::InputTooLarge("HTTP response body"));
     }
 
-    Ok((headers, bytes))
+    Ok((status, headers, bytes))
+}
+
+/// Fetches a bounded HTTP response (`<= MAX_AUDIT_BODY_LEN`) via pure-Rust `ureq` (`rustls`)
+/// with redirects disabled (`max_redirects = 0`) and strict timeouts to prevent HTTPS->HTTP
+/// downgrade, SSRF redirects, or cross-origin confusion.
+pub fn fetch_bounded(
+    url: &str,
+    allow_insecure_http: bool,
+) -> Result<(HeaderMap, Vec<u8>), VerifyError> {
+    fetch_bounded_with_status(url, allow_insecure_http)
+        .map(|(_status, headers, bytes)| (headers, bytes))
 }
 
 fn validate_authority(authority: &str) -> Result<(), VerifyError> {
@@ -2191,10 +2596,88 @@ pub fn validate_site_crypto_config(
     }
 }
 
+fn verify_served_font_asset(
+    font_path: &str,
+    status: u16,
+    headers: &HeaderMap,
+    body: &[u8],
+    require_immutable_cache: bool,
+) -> Result<(), VerifyError> {
+    if status != 200 {
+        return Err(VerifyError::ServedAssetViolation(format!(
+            "font asset '{font_path}' returned HTTP {status} (expected 200 OK)"
+        )));
+    }
+    if body.is_empty() {
+        return Err(VerifyError::ServedAssetViolation(format!(
+            "font asset '{font_path}' returned empty body"
+        )));
+    }
+    let ct = single_header(headers, "content-type", font_path)?.ok_or_else(|| {
+        VerifyError::ServedAssetViolation(format!(
+            "font asset '{font_path}' missing required Content-Type header"
+        ))
+    })?;
+    if !trim_ascii_ows(ct).eq_ignore_ascii_case("font/woff2") {
+        return Err(VerifyError::ServedAssetViolation(format!(
+            "font asset '{font_path}' served with unexpected Content-Type '{ct}' (expected 'font/woff2')"
+        )));
+    }
+    let xcto = single_header(headers, "x-content-type-options", font_path)?.ok_or_else(|| {
+        VerifyError::ServedAssetViolation(format!(
+            "font asset '{font_path}' missing required X-Content-Type-Options: nosniff header"
+        ))
+    })?;
+    if !trim_ascii_ows(xcto).eq_ignore_ascii_case("nosniff") {
+        return Err(VerifyError::ServedAssetViolation(format!(
+            "font asset '{font_path}' X-Content-Type-Options '{xcto}' must be 'nosniff'"
+        )));
+    }
+    let cc_values = headers
+        .get("cache-control")
+        .filter(|vals| !vals.is_empty())
+        .ok_or_else(|| {
+            VerifyError::ServedAssetViolation(format!(
+                "font asset '{font_path}' missing required Cache-Control header"
+            ))
+        })?;
+    let cc_joined = cc_values.join(", ");
+    let mut has_immutable = false;
+    for raw_dir in cc_joined.split(',') {
+        let dir = trim_ascii_ows(raw_dir).to_ascii_lowercase();
+        if dir.is_empty() {
+            continue;
+        }
+        let is_zero_max_age = dir
+            .strip_prefix("max-age=")
+            .or_else(|| dir.strip_prefix("s-maxage="))
+            .is_some_and(|v| v.trim().parse::<u64>().ok() == Some(0));
+        if matches!(
+            dir.as_str(),
+            "no-store" | "no-cache" | "must-revalidate" | "proxy-revalidate" | "private"
+        ) || is_zero_max_age
+        {
+            return Err(VerifyError::ServedAssetViolation(format!(
+                "font asset '{font_path}' has non-cacheable Cache-Control directive '{dir}'"
+            )));
+        }
+        if dir == "immutable" {
+            has_immutable = true;
+        }
+    }
+    if require_immutable_cache && !has_immutable {
+        return Err(VerifyError::ServedAssetViolation(format!(
+            "font asset '{font_path}' missing immutable Cache-Control directive"
+        )));
+    }
+    Ok(())
+}
+
 /// Performs a live JS-Proof audit against `page_url` using an already Sigstore-verified
 /// `manifest`: checks HTTP headers (CSP, strict UTF-8 `Content-Type`, forbidden redirect/preload
-/// headers), checkout HTML `<script>` tags + SRI + DOM crypto configuration, and downloads &
-/// hashes every declared manifest artifact from the live origin.
+/// headers), checkout HTML `<script>` tags + SRI + DOM crypto configuration, fetches and audits
+/// external stylesheets and referenced bundled static fonts, and downloads & hashes every declared
+/// manifest artifact from the live origin.
 pub fn audit_live_site(
     page_url: &str,
     manifest: &ReleaseManifestV1,
@@ -2219,7 +2702,8 @@ pub fn audit_live_site(
     let html = String::from_utf8(page_bytes).map_err(|_| {
         VerifyError::HtmlScriptViolation("checkout HTML response is not valid UTF-8".to_owned())
     })?;
-    let html_report = audit_html_page(&html, manifest)?;
+    let (html_report, mut static_font_face_count, mut static_font_paths) =
+        audit_html_page_internal(&html, manifest)?;
 
     for sheet_path in &html_report.stylesheets {
         let sheet_url = format!("{origin}{sheet_path}");
@@ -2232,7 +2716,27 @@ pub fn audit_live_site(
             )));
         }
         let sheet_ct = single_header(&sheet_headers, "content-type", sheet_path)?;
-        audit_stylesheet_response(sheet_path, sheet_ct, &sheet_body)?;
+        audit_stylesheet_response_internal(
+            sheet_path,
+            sheet_ct,
+            &sheet_body,
+            &mut static_font_face_count,
+            &mut static_font_paths,
+        )?;
+    }
+
+    let unique_fonts: BTreeSet<String> = static_font_paths.into_iter().collect();
+    for font_path in unique_fonts {
+        let font_url = format!("{origin}{font_path}");
+        let (status, font_headers, font_body) =
+            fetch_bounded_with_status(&font_url, allow_insecure_http)?;
+        verify_served_font_asset(
+            &font_path,
+            status,
+            &font_headers,
+            &font_body,
+            require_immutable_cache,
+        )?;
     }
 
     for artifact in &manifest.artifacts {
@@ -2259,4 +2763,421 @@ pub fn audit_live_site(
         html_store_slug: html_report.html_store_slug,
         html_skl_checkpoint_json: html_report.html_skl_checkpoint_json,
     })
+}
+
+#[cfg(test)]
+mod static_font_face_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Instant;
+
+    use crate::manifest::{ToolchainVersions, compute_sha256_hex, compute_sri_sha384};
+
+    use super::*;
+
+    struct TestManifestFixture {
+        manifest: ReleaseManifestV1,
+        js_bytes: Vec<u8>,
+        wasm_bytes: Vec<u8>,
+        js_sri: String,
+    }
+
+    struct MockLiveFontResponse {
+        status: &'static str,
+        headers: &'static str,
+        body: &'static [u8],
+        expected_reqs: usize,
+    }
+
+    fn test_manifest() -> Result<TestManifestFixture, VerifyError> {
+        let js_bytes = b"export async function init() { return true; }\n".to_vec();
+        let wasm_bytes = b"\0asm\x01\0\0\0test".to_vec();
+        let js_sri = compute_sri_sha384(&js_bytes);
+        let js_art = ManifestArtifact {
+            path: "/assets/v0.1.0/sovret_crypto_wasm.js".to_owned(),
+            media_type: "text/javascript".to_owned(),
+            size_bytes: js_bytes.len() as u64,
+            sha256: compute_sha256_hex(&js_bytes),
+            sri_sha384: js_sri.clone(),
+        };
+        let wasm_art = ManifestArtifact {
+            path: "/assets/v0.1.0/sovret_crypto_wasm_bg.wasm".to_owned(),
+            media_type: "application/wasm".to_owned(),
+            size_bytes: wasm_bytes.len() as u64,
+            sha256: compute_sha256_hex(&wasm_bytes),
+            sri_sha384: compute_sri_sha384(&wasm_bytes),
+        };
+        let manifest = ReleaseManifestV1::build_from_artifacts(
+            "0.1.0".to_owned(),
+            "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            1_795_400_000,
+            "sha256:39f68a3e8e3ff425f8945ffa91128e60ff930d53e17fbb5214e95824bdd46f1b".to_owned(),
+            ToolchainVersions {
+                rustc: "1.97.1".to_owned(),
+                wasm_bindgen_cli: "0.2.130".to_owned(),
+                binaryen: "version_133".to_owned(),
+            },
+            vec![js_art, wasm_art],
+        )?;
+        Ok(TestManifestFixture {
+            manifest,
+            js_bytes,
+            wasm_bytes,
+            js_sri,
+        })
+    }
+
+    #[test]
+    fn allows_strict_static_assets_fonts_woff2_and_blocks_all_exfiltration_variants() {
+        let valid = "@font-face{font-family:'Barlow Condensed';src:url('/assets/fonts/barlow-condensed-latin-700-normal.woff2') format('woff2');font-weight:700;font-style:normal;font-display:swap;}\n:root{color:#111;}";
+        assert!(audit_css_text(valid, "<style>", true).is_ok());
+
+        // All bundled static fonts must pass with their canonical family.
+        for &(file, family) in ALLOWED_STATIC_FONTS {
+            let css = format!(
+                "@font-face{{font-family:'{family}';src:url('/assets/fonts/{file}') format('woff2');font-display:swap;}}"
+            );
+            assert!(
+                audit_css_text(&css, "<style>", true).is_ok(),
+                "expected bundled font {file} ({family}) to pass"
+            );
+        }
+
+        // Inline style attributes must NEVER allow @font-face.
+        assert!(audit_css_text(valid, "<div style=...>", false).is_err());
+
+        // unicode-range keystroke exfiltration oracle must fail closed.
+        let unicode_oracle = "@font-face{font-family:'Barlow Condensed';src:url('/assets/fonts/barlow-condensed-latin-700-normal.woff2') format('woff2');unicode-range:U+0061;}";
+        assert!(audit_css_text(unicode_oracle, "<style>", true).is_err());
+
+        // Query strings, fragments, path traversal, external origins, unallowlisted filenames, and
+        // non-/assets/fonts/ paths must fail closed.
+        for bad_src in [
+            "/assets/fonts/barlow.woff2?leak=1",
+            "/assets/fonts/barlow.woff2#frag",
+            "/assets/fonts/../secret.woff2",
+            "/assets/fonts/.hidden.woff2",
+            "/assets/fonts/oracle-0.woff2",
+            "/assets/fonts/Inter-Latin-Wght-Normal.woff2",
+            "/media/custom.woff2",
+            "/theme-assets/mountain/a.woff2",
+            "https://evil.example/a.woff2",
+        ] {
+            let css = format!(
+                "@font-face{{font-family:'Barlow Condensed';src:url('{bad_src}') format('woff2');font-weight:700;}}"
+            );
+            assert!(
+                audit_css_text(&css, "<style>", true).is_err(),
+                "expected rejection for src={bad_src}"
+            );
+        }
+
+        // Family/file mismatch (e.g., alias oracle `'Leak0'` or cross-family mismatch) must fail closed.
+        for (bad_family, file) in [
+            ("Leak0", "inter-latin-wght-normal.woff2"),
+            ("Inter", "barlow-condensed-latin-700-normal.woff2"),
+        ] {
+            let css = format!(
+                "@font-face{{font-family:'{bad_family}';src:url('/assets/fonts/{file}') format('woff2');}}"
+            );
+            assert!(
+                audit_css_text(&css, "<style>", true).is_err(),
+                "expected rejection for family={bad_family} file={file}"
+            );
+        }
+
+        // Nested @font-face inside a selector/media rule or trailing url() must fail closed.
+        let nested = "@media screen{@font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}}";
+        assert!(audit_css_text(nested, "<style>", true).is_err());
+        let trailing_url = format!(
+            "{valid}\ninput[value^='a']{{background:url('/assets/fonts/inter-latin-wght-normal.woff2');}}"
+        );
+        assert!(audit_css_text(&trailing_url, "<style>", true).is_err());
+    }
+
+    #[test]
+    fn handles_massive_whitespace_in_linear_time_without_cpu_dos() {
+        let padding = " ".repeat(MAX_AUDIT_BODY_LEN - 256);
+        let css = format!(
+            "{padding}\n@font-face{{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}}\n:root{{color:#111;}}"
+        );
+        let started = Instant::now();
+        assert!(audit_css_text(&css, "<style>", true).is_ok());
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "CSS audit took {:?} on {} bytes",
+            started.elapsed(),
+            css.len()
+        );
+
+        let all_ws = " \t\n\r".repeat(MAX_AUDIT_BODY_LEN / 4);
+        let started_ws = Instant::now();
+        assert!(audit_css_text(&all_ws, "<style>", true).is_ok());
+        assert!(
+            started_ws.elapsed().as_secs() < 5,
+            "whitespace CSS audit took {:?}",
+            started_ws.elapsed()
+        );
+    }
+
+    #[test]
+    fn enforces_css_comments_strings_brace_depth_and_rule_boundaries() {
+        // Comment or string containing unmatched '}' MUST NOT drop brace_depth to 0.
+        for bypass in [
+            "@media screen { /* } */ @font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');} }",
+            ".x { content: \"}\"; @font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');} }",
+            ".x { content: '}'; @font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');} }",
+            // Non-boundary token splice or non-at-rule prelude before @font-face MUST fail.
+            "/@font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}*",
+            "div @font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}",
+            "body; @font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}",
+            // @font-face inside comment or string MUST NOT be stripped (fails closed).
+            "/* @font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');} */",
+            ".x { content: \"@font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}\"; }",
+            // Unterminated / multiline strings MUST fail closed.
+            ".x { content: \"unclosed; }",
+            ".x { content: \"line1\n} @font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}",
+        ] {
+            assert!(
+                audit_css_text(bypass, "<style>", true).is_err(),
+                "expected rejection for CSS bypass/malformed case: {bypass}"
+            );
+        }
+
+        // Comment or string containing '{' or '/*' MUST NOT break legitimate top-level @font-face.
+        for valid in [
+            "/* { */ @font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}",
+            "/* don't desync { */ @font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}",
+            ".x { content: \"{\"; } @font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}",
+            ".x { content: \"/*\"; } @font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}",
+            "@layer base; @font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}",
+        ] {
+            assert!(
+                audit_css_text(valid, "<style>", true).is_ok(),
+                "expected valid CSS to pass: {valid}"
+            );
+        }
+    }
+
+    fn run_live_font_audit_server(
+        fixture: &TestManifestFixture,
+        html_doc: String,
+        css_body: Vec<u8>,
+        font_resp: &MockLiveFontResponse,
+    ) -> Result<SiteAuditReport, VerifyError> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| VerifyError::Io(format!("bind failed: {e}")))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| VerifyError::Io(format!("local_addr failed: {e}")))?;
+        let js_c = fixture.js_bytes.clone();
+        let wasm_c = fixture.wasm_bytes.clone();
+        let font_status = font_resp.status;
+        let font_hdrs = font_resp.headers;
+        let font_body = font_resp.body;
+        let expected_reqs = font_resp.expected_reqs;
+        let server = thread::spawn(move || {
+            for _ in 0..expected_reqs {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0_u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let path = req_str
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status_line, hdrs, body): (&str, String, &[u8]) = match path {
+                        "/checkout" => (
+                            "200 OK",
+                            "Content-Type: text/html; charset=utf-8\r\n\
+                             Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; form-action 'self'; frame-ancestors 'none'\r\n\
+                             X-Content-Type-Options: nosniff\r\n"
+                                .to_owned(),
+                            html_doc.as_bytes(),
+                        ),
+                        "/assets/v0.1.0/store.css" => (
+                            "200 OK",
+                            "Content-Type: text/css; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n"
+                                .to_owned(),
+                            &css_body,
+                        ),
+                        "/assets/fonts/inter-latin-wght-normal.woff2" => {
+                            (font_status, font_hdrs.to_owned(), font_body)
+                        }
+                        "/assets/v0.1.0/sovret_crypto_wasm.js" => (
+                            "200 OK",
+                            "Content-Type: text/javascript; charset=utf-8\r\nCache-Control: public, max-age=31536000, immutable\r\n"
+                                .to_owned(),
+                            &js_c,
+                        ),
+                        "/assets/v0.1.0/sovret_crypto_wasm_bg.wasm" => (
+                            "200 OK",
+                            "Content-Type: application/wasm\r\nCache-Control: public, max-age=31536000, immutable\r\n"
+                                .to_owned(),
+                            &wasm_c,
+                        ),
+                        _ => (
+                            "404 Not Found",
+                            "Content-Type: text/plain\r\n".to_owned(),
+                            b"not found",
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\n{hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+        let res = audit_live_site(
+            &format!("http://{addr}/checkout"),
+            &fixture.manifest,
+            true,
+            true,
+        );
+        let _ = server.join();
+        res
+    }
+
+    #[test]
+    fn enforces_cumulative_font_face_cap_across_style_tags_and_stylesheets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = test_manifest()?;
+        let one_face = "@font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}";
+
+        // 16 <style> blocks with 1 @font-face each pass; 17th fails cumulatively.
+        let ok_styles = format!("<style>{one_face}</style>").repeat(MAX_STATIC_FONT_FACE_BLOCKS);
+        let ok_html = format!(
+            "<!doctype html><html><head>{ok_styles}\
+             <script type=\"module\" src=\"/assets/v0.1.0/sovret_crypto_wasm.js\" integrity=\"{}\"></script>\
+             </head><body>ok</body></html>",
+            fixture.js_sri
+        );
+        assert!(audit_html_page(&ok_html, &fixture.manifest).is_ok());
+
+        let too_many_styles =
+            format!("<style>{one_face}</style>").repeat(MAX_STATIC_FONT_FACE_BLOCKS + 1);
+        let bad_html = format!(
+            "<!doctype html><html><head>{too_many_styles}\
+             <script type=\"module\" src=\"/assets/v0.1.0/sovret_crypto_wasm.js\" integrity=\"{}\"></script>\
+             </head><body>ok</body></html>",
+            fixture.js_sri
+        );
+        assert!(audit_html_page(&bad_html, &fixture.manifest).is_err());
+
+        // Live audit: cumulative cap across <style> (10) + external stylesheet (7) MUST fail.
+        let html_split_cap = format!(
+            "<!doctype html><html><head>\
+             <style>{}</style>\
+             <link rel=\"stylesheet\" href=\"/assets/v0.1.0/store.css\">\
+             <script type=\"module\" src=\"/assets/v0.1.0/sovret_crypto_wasm.js\" integrity=\"{}\"></script>\
+             </head><body>ok</body></html>",
+            one_face.repeat(10),
+            fixture.js_sri
+        );
+        let cap_err = run_live_font_audit_server(
+            &fixture,
+            html_split_cap,
+            one_face.repeat(7).into_bytes(),
+            &MockLiveFontResponse {
+                status: "200 OK",
+                headers: "Content-Type: font/woff2\r\nX-Content-Type-Options: nosniff\r\nCache-Control: public, max-age=31536000, immutable\r\n",
+                body: b"wOF2mockfont",
+                expected_reqs: 2,
+            },
+        );
+        assert!(matches!(cap_err, Err(VerifyError::HtmlScriptViolation(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_live_font_asset_status_mime_nosniff_and_immutable_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = test_manifest()?;
+        let one_face = "@font-face{font-family:'Inter';src:url('/assets/fonts/inter-latin-wght-normal.woff2') format('woff2');}";
+        let html_with_font = format!(
+            "<!doctype html><html><head>\
+             <style>{one_face}</style>\
+             <link rel=\"stylesheet\" href=\"/assets/v0.1.0/store.css\">\
+             <script type=\"module\" src=\"/assets/v0.1.0/sovret_crypto_wasm.js\" integrity=\"{}\"></script>\
+             </head><body>ok</body></html>",
+            fixture.js_sri
+        );
+
+        let ok_res = run_live_font_audit_server(
+            &fixture,
+            html_with_font.clone(),
+            b"body{color:#111}".to_vec(),
+            &MockLiveFontResponse {
+                status: "200 OK",
+                headers: "Content-Type: font/woff2\r\nX-Content-Type-Options: nosniff\r\nCache-Control: public, max-age=31536000, immutable\r\n",
+                body: b"wOF2mockfont",
+                expected_reqs: 5,
+            },
+        );
+        assert!(
+            ok_res.is_ok(),
+            "expected valid live font audit to pass: {ok_res:?}"
+        );
+
+        for (status, headers, body) in [
+            (
+                "404 Not Found",
+                "Content-Type: text/plain\r\n",
+                b"missing".as_slice(),
+            ),
+            (
+                "204 No Content",
+                "Content-Type: font/woff2\r\nX-Content-Type-Options: nosniff\r\nCache-Control: public, max-age=31536000, immutable\r\n",
+                b"".as_slice(),
+            ),
+            (
+                "200 OK",
+                "Content-Type: text/plain\r\nX-Content-Type-Options: nosniff\r\nCache-Control: public, max-age=31536000, immutable\r\n",
+                b"wOF2mockfont".as_slice(),
+            ),
+            (
+                "200 OK",
+                "Content-Type: font/woff2\r\nCache-Control: public, max-age=31536000, immutable\r\n",
+                b"wOF2mockfont".as_slice(),
+            ),
+            (
+                "200 OK",
+                "Content-Type: font/woff2\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
+                b"wOF2mockfont".as_slice(),
+            ),
+            (
+                "200 OK",
+                "Content-Type: font/woff2\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store, immutable\r\n",
+                b"wOF2mockfont".as_slice(),
+            ),
+            (
+                "200 OK",
+                "Content-Type: font/woff2\r\nX-Content-Type-Options: nosniff\r\nCache-Control: public, max-age=300\r\n",
+                b"wOF2mockfont".as_slice(),
+            ),
+        ] {
+            let bad_res = run_live_font_audit_server(
+                &fixture,
+                html_with_font.clone(),
+                b"body{color:#111}".to_vec(),
+                &MockLiveFontResponse {
+                    status,
+                    headers,
+                    body,
+                    expected_reqs: 3,
+                },
+            );
+            assert!(
+                bad_res.is_err(),
+                "expected live audit failure for font status={status} hdrs={headers:?}"
+            );
+        }
+
+        Ok(())
+    }
 }
