@@ -71,7 +71,7 @@ build_in_path() {
 
   local cargo_home="${CARGO_HOME:-/usr/local/cargo}"
   # Keep target_features intact for wasm-bindgen; wasm-opt strips debug/producers afterwards.
-  local rustflags="--remap-path-prefix=${home_dir}=/home --remap-path-prefix=${work_src}=/src --remap-path-prefix=${cargo_home}=/cargo -C debuginfo=0 -C strip=none"
+  local rustflags="--remap-path-prefix=${home_dir}=/user --remap-path-prefix=${work_src}=/src --remap-path-prefix=${cargo_home}=/cargo -C debuginfo=0 -C strip=none"
 
   echo "[${label}] Building sovret-crypto-wasm in ${work_src} ..."
   (
@@ -87,6 +87,12 @@ build_in_path() {
     --no-typescript \
     --out-dir "${dist_dir}" \
     "${target_dir}/wasm32-unknown-unknown/release/sovret_crypto_wasm.wasm"
+
+  local harden_script="/usr/local/bin/harden-wasm-js.sh"
+  if [ -f "${SRC_DIR}/scripts/harden-wasm-js.sh" ]; then
+    harden_script="${SRC_DIR}/scripts/harden-wasm-js.sh"
+  fi
+  bash "${harden_script}" "${dist_dir}/sovret_crypto_wasm.js"
 
   wasm-opt \
     -Oz \
@@ -165,11 +171,19 @@ for sym in "${FORBIDDEN_ADMIN_EXPORTS[@]}"; do
   fi
 done
 REQUIRED_BUYER_EXPORTS=(
-  "protocol_info_json"
+  "protocol_info"
   "verify_skl_json"
   "encrypt_rcenc_xwing"
   "decrypt_rcenc_strict_customer"
   "unwrap_vip_group_key_strict_customer"
+  "decrypt_rcstr_with_file_dek"
+  "decrypt_private_product_vip_seed"
+  "opaque_register_start"
+  "opaque_register_finish"
+  "opaque_login_start"
+  "opaque_login_finish"
+  "opaque_discard_state"
+  "wipe_bytes"
 )
 for sym in "${REQUIRED_BUYER_EXPORTS[@]}"; do
   if ! grep -Eq "^export function ${sym}\(" "${OUT_DIR}/sovret_crypto_wasm.js"; then
@@ -177,6 +191,14 @@ for sym in "${REQUIRED_BUYER_EXPORTS[@]}"; do
     exit 1
   fi
 done
+if ! grep -Eq "^function zeroAndFreeWasm0\(" "${OUT_DIR}/sovret_crypto_wasm.js"; then
+  echo "FATAL: zeroAndFreeWasm0 WASM memory-zeroization guard missing from sovret_crypto_wasm.js!" >&2
+  exit 1
+fi
+if grep -aEq '(/home/|/mnt/|/Users/)' "${OUT_DIR}/sovret_crypto_wasm_bg.wasm"; then
+  echo "FATAL: local filesystem path leaked into built sovret_crypto_wasm_bg.wasm!" >&2
+  exit 1
+fi
 if [ "${ALLOW_CHECKED_IN_WASM_DRIFT:-0}" != "1" ]; then
   if [ ! -f "${SRC_DIR}/storefront-js/sovret_crypto_wasm.js" ] || [ ! -f "${SRC_DIR}/storefront-js/sovret_crypto_wasm_bg.wasm" ]; then
     echo "FATAL: checked-in storefront-js/sovret_crypto_wasm.{js,wasm} missing!" >&2

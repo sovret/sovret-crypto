@@ -12,8 +12,10 @@
 //!
 //! # WASM/JS Memory Boundary Contract
 //! All secret material inside Rust/WASM is held in `ZeroizeOnDrop` / `Zeroizing` storage and
-//! wiped before deallocation. Once a return value crosses the `wasm-bindgen` FFI boundary into
-//! JavaScript, Rust can no longer control its lifetime:
+//! wiped before deallocation. In addition, the built `sovret_crypto_wasm.js` glue zeroes every
+//! WASM linear-memory return/argument slice via `zeroAndFreeWasm0` before `__wbindgen_free`
+//! releases it back to `dlmalloc`. Once a return value crosses the `wasm-bindgen` FFI boundary
+//! into JavaScript, Rust can no longer control its JS-heap lifetime:
 //! - Prefer binary `Uint8Array`-returning functions (`derive_strict_auth_secret`,
 //!   `generate_strict_account_id_bytes`, `generate_recovery_mnemonic_bytes`,
 //!   `combine_shamir_shares_to_mnemonic_bytes`, and all `decrypt_*` functions) over immutable

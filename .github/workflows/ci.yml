@@ -68,9 +68,14 @@ jobs:
           echo "${WASM_BINDGEN_SHA256}  ${tmp_dir}/wasm-bindgen.tar.gz" | sha256sum -c -
           tar -xzf "${tmp_dir}/wasm-bindgen.tar.gz" -C "${tmp_dir}"
           WASM_BINDGEN="${tmp_dir}/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen"
-          cargo build --locked --release --target wasm32-unknown-unknown -p sovret-crypto-wasm
+          RUSTFLAGS="-C debuginfo=0 -C strip=none" cargo build --locked --release --target wasm32-unknown-unknown -p sovret-crypto-wasm
           "${WASM_BINDGEN}" --target web --no-typescript --out-dir "${tmp_dir}/out" \
             target/wasm32-unknown-unknown/release/sovret_crypto_wasm.wasm
+          bash scripts/harden-wasm-js.sh "${tmp_dir}/out/sovret_crypto_wasm.js"
+          if ! grep -Eq "^function zeroAndFreeWasm0\(" "${tmp_dir}/out/sovret_crypto_wasm.js"; then
+            echo "ERROR: zeroAndFreeWasm0 WASM memory-zeroization guard missing from sovret_crypto_wasm.js!" >&2
+            exit 1
+          fi
           FORBIDDEN_ADMIN_EXPORTS=(
             "generate_recovery_mnemonic"
             "generate_recovery_mnemonic_bytes"

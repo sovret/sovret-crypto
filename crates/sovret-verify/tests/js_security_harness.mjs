@@ -8790,6 +8790,502 @@ async function main() {
     }
   }
 
+  // =========================================================================
+  // 24. Checkout Hardening: Double-Submit Guards, Strict Autocomplete Gate,
+  //     Fetch Race Protection, QR v15-v40, Clipboard try/catch, Polling Cap & Portal #token=
+  // =========================================================================
+  {
+    // 24a & 24b: Concurrent checkout submit & promo preview double-submit guards
+    {
+      let checkoutCalls = 0;
+      let promoCalls = 0;
+      let resolveCheckout;
+      let resolvePromo;
+      const env = createDomEnvironment({
+        url: "https://store.example/checkout?store=demo",
+        htmlDataset: { storeSlug: "demo", privacyTier: "legacy", tenantIdHex: vectors.tenant_id_hex },
+        fetchImpl: async (href) => {
+          if (href.includes("/api/v1/store/checkout")) {
+            checkoutCalls += 1;
+            await new Promise((r) => {
+              resolveCheckout = r;
+            });
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ order_number: "SOV-DBL-1", status: "paid", portal_access_token: "ptok-dbl-1" }),
+            };
+          }
+          if (href.includes("/api/v1/store/promo-preview")) {
+            promoCalls += 1;
+            await new Promise((r) => {
+              resolvePromo = r;
+            });
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ valid: true, code: "SAVE10", discount_minor: 500 }),
+            };
+          }
+          if (href.includes("/api/v1/store/cart/items")) {
+            return { ok: true, status: 200, json: async () => ({}) };
+          }
+          throw new Error("unexpected fetch in 24a/b: " + href);
+        },
+      });
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        `<form id="sovret-checkout-form" data-order-id-hex="${vectors.order_id_hex}" data-currency="EUR" data-subtotal-minor="2000" data-lines-json='[{"variant_id":"v1","quantity":1}]'>` +
+          '<input name="destination_country" value="DE">' +
+          '<input id="sovret-promo-input" value="SAVE10">' +
+          '<button id="sovret-promo-apply" type="button">Apply</button>' +
+          '<button id="sovret-promo-clear" type="button" hidden>Clear</button>' +
+          '<span id="sovret-promo-feedback"></span>' +
+          '<span id="sovret-checkout-status"></span>' +
+          '<button id="sovret-checkout-submit" type="submit">Pay</button>' +
+          "</form>",
+      );
+      env.evalScript(jsFiles.datastar);
+      env.window.SovretLive = {
+        async fetchAndSolvePow() {
+          return { sessionNonce: "n-dbl", powPayloadB64: "p-dbl" };
+        },
+      };
+      env.evalScript(jsFiles.checkout);
+
+      // 24b: Fire two Enter keydowns concurrently on promo input -> only 1 promo-preview fetch
+      const promoInput = env.document.getElementById("sovret-promo-input");
+      const p1 = promoInput.dispatchAsync({ type: "keydown", key: "Enter", preventDefault() {} });
+      const p2 = promoInput.dispatchAsync({ type: "keydown", key: "Enter", preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(promoCalls, 1, "24b: concurrent promo Enter presses MUST NOT fire duplicate promo-preview requests");
+      resolvePromo();
+      await Promise.all([p1, p2]);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // 24a: Fire two concurrent checkout form submits -> only 1 checkout POST
+      const form = env.document.getElementById("sovret-checkout-form");
+      const s1 = form.dispatchAsync({ type: "submit", preventDefault() {} });
+      const s2 = form.dispatchAsync({ type: "submit", preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(checkoutCalls, 1, "24a: concurrent checkout submits MUST NOT fire duplicate POST /checkout");
+      resolveCheckout();
+      await Promise.all([s1, s2]);
+    }
+
+    // 24c: Strict-tier defense-in-depth blocks address autocomplete + non-strict race guard
+    {
+      let strictAutoCalls = 0;
+      const strictEnv = createDomEnvironment({
+        url: "https://store.example/checkout?store=demo",
+        htmlDataset: { storeSlug: "demo", privacyTier: "strict", tenantIdHex: vectors.tenant_id_hex },
+        fetchImpl: async (href) => {
+          if (href.includes("/api/v1/store/address-autocomplete")) {
+            strictAutoCalls += 1;
+            return { ok: true, status: 200, json: async () => ({ suggestions: [{ label: "123 Secret St", street: "123 Secret St" }] }) };
+          }
+          throw new Error("unexpected fetch in 24c-strict: " + href);
+        },
+      });
+      strictEnv.parseSimpleHtmlInto(
+        strictEnv.document.body,
+        `<form id="sovret-checkout-form" data-order-id-hex="${vectors.order_id_hex}" data-currency="EUR" data-lines-json='[{"variant_id":"v1","quantity":1}]'>` +
+          '<input id="co-street" data-address-autocomplete="1" list="sovret-addr-suggestions" value="">' +
+          '<datalist id="sovret-addr-suggestions"></datalist>' +
+          '<select id="co-country" name="destination_country"><option value="DE" selected>DE</option></select>' +
+          "</form>",
+      );
+      strictEnv.evalScript(jsFiles.datastar);
+      strictEnv.evalScript(jsFiles.checkout);
+      const street = strictEnv.document.getElementById("co-street");
+      street.value = "123 Main Street";
+      await street.dispatchAsync({ type: "input" });
+      for (const tm of strictEnv.timers.slice()) {
+        if (!tm.cleared) tm.fn();
+      }
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(strictAutoCalls, 0, "24c: Strict checkout MUST NEVER call /api/v1/store/address-autocomplete even if DOM has data-address-autocomplete=1");
+
+      // Non-strict autocomplete out-of-order response race: earlier query must NOT overwrite newer query
+      const resolvers = {};
+      const legacyEnv = createDomEnvironment({
+        url: "https://store.example/checkout?store=demo",
+        htmlDataset: { storeSlug: "demo", privacyTier: "enhanced", tenantIdHex: vectors.tenant_id_hex },
+        fetchImpl: async (href) => {
+          if (href.includes("/api/v1/store/address-autocomplete")) {
+            const q = new URL(href).searchParams.get("q");
+            await new Promise((r) => {
+              resolvers[q] = r;
+            });
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ suggestions: [{ label: "Match for " + q, street: q }] }),
+            };
+          }
+          throw new Error("unexpected fetch in 24c-race: " + href);
+        },
+      });
+      legacyEnv.parseSimpleHtmlInto(
+        legacyEnv.document.body,
+        `<form id="sovret-checkout-form" data-order-id-hex="${vectors.order_id_hex}" data-currency="EUR" data-lines-json='[{"variant_id":"v1","quantity":1}]'>` +
+          '<input id="co-street" data-address-autocomplete="1" list="sovret-addr-suggestions" value="">' +
+          '<datalist id="sovret-addr-suggestions"></datalist>' +
+          '<select id="co-country" name="destination_country"><option value="DE" selected>DE</option></select>' +
+          "</form>",
+      );
+      legacyEnv.evalScript(jsFiles.datastar);
+      legacyEnv.evalScript(jsFiles.checkout);
+      const sInp = legacyEnv.document.getElementById("co-street");
+      sInp.value = "Old St";
+      await sInp.dispatchAsync({ type: "input" });
+      legacyEnv.timers[legacyEnv.timers.length - 1].fn();
+      sInp.value = "New Ave";
+      await sInp.dispatchAsync({ type: "input" });
+      legacyEnv.timers[legacyEnv.timers.length - 1].fn();
+      await new Promise((r) => setTimeout(r, 10));
+      // Resolve newer first, then older stale response
+      resolvers["New Ave"]();
+      await new Promise((r) => setTimeout(r, 10));
+      resolvers["Old St"]();
+      await new Promise((r) => setTimeout(r, 10));
+      const opts = legacyEnv.document.getElementById("sovret-addr-suggestions").querySelectorAll("option");
+      assert.equal(opts.length, 1);
+      assert.equal(opts[0].getAttribute("value"), "Match for New Ave", "24c: stale address-autocomplete response MUST NOT overwrite newer suggestions");
+    }
+
+    // 24d: Shipping quotes (KZ) & payment methods (FX) concurrent fetch race guards
+    {
+      const shipResolvers = {};
+      const pmResolvers = {};
+      const env = createDomEnvironment({
+        url: "https://store.example/checkout?store=demo",
+        htmlDataset: { storeSlug: "demo", privacyTier: "legacy", tenantIdHex: vectors.tenant_id_hex },
+        fetchImpl: async (href, opts) => {
+          if (href.includes("/api/v1/store/shipping-quotes")) {
+            const body = JSON.parse(opts.body);
+            const c = body.destination_country;
+            await new Promise((r) => {
+              (shipResolvers[c] ||= []).push(r);
+            });
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                shipping_options: [{ option_code: "ship_" + c, name: "Ship " + c, total_amount_minor: c === "US" ? 1500 : 500, currency: "EUR" }],
+              }),
+            };
+          }
+          if (href.includes("/api/v1/store/payment-methods")) {
+            const c = new URL(href).searchParams.get("country");
+            await new Promise((r) => {
+              (pmResolvers[c] ||= []).push(r);
+            });
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ methods: [{ id: "pm_" + c, display_name: "Pay " + c }] }),
+            };
+          }
+          throw new Error("unexpected fetch in 24d: " + href);
+        },
+      });
+      const flushAll = (map, key) => {
+        for (const fn of (map[key] || []).splice(0)) fn();
+      };
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        `<form id="sovret-checkout-form" data-order-id-hex="${vectors.order_id_hex}" data-currency="EUR" data-subtotal-minor="3000" data-lines-json='[{"variant_id":"v1","quantity":1}]'>` +
+          '<select id="co-country" name="destination_country"><option value="DE" selected>DE</option><option value="US">US</option></select>' +
+          '<div id="sovret-shipping-options"></div>' +
+          '<div id="sovret-payment-methods"></div>' +
+          '<span id="sovret-summary-shipping"></span><span id="sovret-summary-total"></span>' +
+          "</form>",
+      );
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.checkout);
+      await new Promise((r) => setTimeout(r, 10));
+      // Switch country DE -> US while DE shipping-quotes is still in flight
+      const sel = env.document.getElementById("co-country");
+      sel.value = "US";
+      const chgPromise = sel.dispatchAsync({ type: "change" });
+      await new Promise((r) => setTimeout(r, 10));
+      // Resolve US shipping first, then stale DE shipping
+      flushAll(shipResolvers, "US");
+      await new Promise((r) => setTimeout(r, 10));
+      flushAll(shipResolvers, "DE");
+      await new Promise((r) => setTimeout(r, 10));
+      // Resolve all payment-methods requests (US then any DE)
+      flushAll(pmResolvers, "US");
+      await new Promise((r) => setTimeout(r, 10));
+      flushAll(pmResolvers, "DE");
+      await chgPromise;
+      await new Promise((r) => setTimeout(r, 10));
+      const shipInput = env.document.querySelector('#sovret-shipping-options input[name="shipping_option_code"]');
+      assert.equal(shipInput && shipInput.value, "ship_US", "24d: stale DE shipping quote MUST NOT overwrite newer US quote");
+      const pmInput = env.document.querySelector('#sovret-payment-methods input[name="payment_method_id"]');
+      assert.equal(pmInput && pmInput.value, "pm_US", "24d: stale DE payment methods MUST NOT overwrite newer US payment methods");
+
+      // Direct FX race: trigger DE payment-methods, then US payment-methods, resolve US first then stale DE
+      const vatInp = env.document.createElement("input");
+      vatInp.setAttribute("name", "buyer_vat_id");
+      env.document.getElementById("sovret-checkout-form").appendChild(vatInp);
+      sel.value = "DE";
+      const deChg = sel.dispatchAsync({ type: "change" });
+      await new Promise((r) => setTimeout(r, 5));
+      flushAll(shipResolvers, "DE");
+      await new Promise((r) => setTimeout(r, 10));
+      // DE payment-methods is now in flight; switch to US and resolve US shipping + US payment-methods first
+      sel.value = "US";
+      const usChg = sel.dispatchAsync({ type: "change" });
+      await new Promise((r) => setTimeout(r, 5));
+      flushAll(shipResolvers, "US");
+      await new Promise((r) => setTimeout(r, 10));
+      flushAll(pmResolvers, "US");
+      await new Promise((r) => setTimeout(r, 10));
+      // Now resolve the stale DE payment-methods response AFTER US finished
+      flushAll(pmResolvers, "DE");
+      await Promise.all([deChg, usChg]);
+      await new Promise((r) => setTimeout(r, 10));
+      const pmAfterRace = env.document.querySelector('#sovret-payment-methods input[name="payment_method_id"]');
+      assert.equal(pmAfterRace && pmAfterRace.value, "pm_US", "24d: delayed stale DE payment-methods MUST NOT overwrite newer US payment methods");
+    }
+
+    // 24e: Long >1,200B BIP-21+BOLT-11 QR (v25+), clipboard rejection try/catch, and 90-tick polling cap
+    {
+      const hugeUri = "bitcoin:bc1qlongroutehint00000000000000000000?amount=0.05&lightning=lnbc1" + "q".repeat(1220);
+      let pollCount = 0;
+      const env = createDomEnvironment({
+        url: "https://store.example/checkout?store=demo",
+        htmlDataset: { storeSlug: "demo", privacyTier: "legacy", tenantIdHex: vectors.tenant_id_hex },
+        fetchImpl: async (href) => {
+          if (href.includes("/api/v1/store/checkout")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                order_number: "SOV-QR-90",
+                status: "pending_payment",
+                currency: "EUR",
+                amount_due_minor: 5000,
+                payment_uri: hugeUri,
+                portal_access_token: "ptok-qr-90",
+              }),
+            };
+          }
+          if (href.includes("/api/v1/store/cart/items")) return { ok: true, status: 200, json: async () => ({}) };
+          if (href.includes("/api/v1/store/portal/order")) {
+            pollCount += 1;
+            return { ok: true, status: 200, json: async () => ({ status: "pending_payment" }) };
+          }
+          throw new Error("unexpected fetch in 24e: " + href);
+        },
+      });
+      // Force clipboard.writeText rejection to verify try/catch handles it cleanly without unhandled rejection
+      env.vmRun("navigator.clipboard.writeText = () => Promise.reject(new Error('clipboard denied'));");
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        `<form id="sovret-checkout-form" data-order-id-hex="${vectors.order_id_hex}" data-currency="EUR" data-lines-json='[{"variant_id":"v1","quantity":1}]'>` +
+          '<input name="destination_country" value="DE"><span id="sovret-checkout-status"></span><button type="submit">Pay</button></form>',
+      );
+      env.evalScript(jsFiles.datastar);
+      env.window.SovretLive = {
+        async fetchAndSolvePow() {
+          return { sessionNonce: "n-qr90", powPayloadB64: "p-qr90" };
+        },
+      };
+      env.evalScript(jsFiles.checkout);
+      await env.document.getElementById("sovret-checkout-form").dispatchAsync({ type: "submit", preventDefault() {} });
+
+      const panel = env.document.getElementById("sovret-payment-uri-panel");
+      const qrSvg = panel.querySelector("svg[data-qr-size]");
+      assert.ok(qrSvg, "24e: >1,200B BIP-21+LN URI MUST render SVG QR (beyond v14)");
+      assert.ok(Number(qrSvg.getAttribute("data-qr-size")) >= 117, "24e: >1,200B URI uses QR v25+ (>=117x117)");
+
+      // Copy button handles rejected clipboard without throwing and updates status text
+      await panel.querySelector("[data-sovret-copy-payment-uri]").click();
+      const pollStatus = panel.querySelector("[data-sovret-payment-poll-status]");
+      assert.match(pollStatus.textContent, /copy/i, "24e: clipboard failure shows fallback copy status text");
+
+      // Drive all 90 auto-poll ticks
+      for (let tick = 0; tick < 90; tick += 1) {
+        const active = env.timers.filter((t) => t.ms === 4000 && !t.cleared);
+        assert.equal(active.length, 1, `24e: expected 1 active 4s timer at tick ${tick}`);
+        active[0].cleared = true;
+        active[0].fn();
+        await new Promise((r) => setImmediate(r));
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(pollCount, 90, "24e: auto-polling executes 90 ticks");
+      assert.equal(
+        env.timers.filter((t) => t.ms === 4000 && !t.cleared).length,
+        0,
+        "24e: auto-polling stops scheduling after 90 ticks",
+      );
+      assert.equal(env.document._listenerCount("visibilitychange"), 0, "24e: visibilitychange cleaned up at 90-tick cap");
+      assert.match(pollStatus.textContent, /paused.*Check/i, "24e: 90-tick cap informs buyer polling paused & prompts Check");
+
+      // Manual Check button STILL works after 90-tick auto-poll cap
+      await panel.querySelector("[data-sovret-check-payment-status]").click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(pollCount, 91, "24e: manual Check still polls after 90-tick cap");
+    }
+
+    // 24f: portal.js immediately strips #token= on load (preserving + & other hash params, surviving replaceState throw) & on hashchange
+    {
+      const env = createDomEnvironment({
+        url: "https://store.example/portal?store=demo#keep=1&token=tok%2Bplus%2F1&z=2",
+        htmlDataset: { storeSlug: "demo", privacyTier: "legacy", tenantIdHex: vectors.tenant_id_hex },
+        fetchImpl: async (href, opts) => {
+          if (href.includes("/api/v1/store/portal/order")) {
+            assert.equal(opts.headers["X-Sovret-Portal-Token"], "tok+plus/1");
+            return { ok: true, status: 200, json: async () => ({ order_number: "ORD-TOK-1", status: "paid", items: [] }) };
+          }
+          throw new Error("unexpected fetch in 24f: " + href);
+        },
+      });
+      env.parseSimpleHtmlInto(env.document.body, '<div id="sovret-portal-live-root" hidden></div>');
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.portal);
+      assert.equal(env.historyCalls[0], "/portal?store=demo#keep=1&z=2", "24f: portal.js strips #token= immediately while preserving other hash params");
+      assert.equal(env.sessionStorageMap.get("sovret_portal_token:" + vectors.tenant_id_hex), "tok+plus/1", "24f: token with '+' persisted cleanly to sessionStorage");
+      // Subsequent hashchange with #TOKEN= is also scrubbed
+      env.window.location.hash = "#TOKEN=leaked_later";
+      await env.window.dispatchWindowEvent("hashchange");
+      assert.equal(env.window.location.hash, "", "24f: hashchange scrubs subsequent #TOKEN= fragment");
+
+      // Throwing history.replaceState MUST NOT crash portal.js boot or token persistence
+      const throwEnv = createDomEnvironment({
+        url: "https://store.example/portal?store=demo#token=tok-throw-1",
+        htmlDataset: { storeSlug: "demo", privacyTier: "legacy", tenantIdHex: vectors.tenant_id_hex },
+        fetchImpl: async (href, opts) => {
+          if (href.includes("/api/v1/store/portal/order")) {
+            assert.equal(opts.headers["X-Sovret-Portal-Token"], "tok-throw-1");
+            return { ok: true, status: 200, json: async () => ({ order_number: "ORD-THROW-1", status: "paid", items: [] }) };
+          }
+          throw new Error("unexpected fetch in 24f-throw: " + href);
+        },
+      });
+      throwEnv.window.history.replaceState = () => {
+        throw new Error("SecurityError");
+      };
+      throwEnv.parseSimpleHtmlInto(throwEnv.document.body, '<div id="sovret-portal-live-root" hidden></div>');
+      throwEnv.evalScript(jsFiles.datastar);
+      throwEnv.evalScript(jsFiles.portal);
+      assert.equal(throwEnv.sessionStorageMap.get("sovret_portal_token:" + vectors.tenant_id_hex), "tok-throw-1", "24f: portal.js survives replaceState SecurityError");
+    }
+
+    // 24g: storefront-live.js review submission (no TDZ ReferenceError on rating) & drawer category preview (no shadowed pickI18n TypeError)
+    {
+      const reviewPayloads = [];
+      let drawerFetches = 0;
+      const env = createDomEnvironment({
+        url: "https://store.example/de/products/mug?store=demo",
+        htmlDataset: { storeSlug: "demo", catalogEpoch: "1", cartVersion: "1" },
+        fetchImpl: async (href, opts) => {
+          if (href.includes("/api/v1/store/reviews")) {
+            assert.equal(opts.method, "POST");
+            reviewPayloads.push(JSON.parse(opts.body));
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          }
+          if (href.includes("/api/v1/store/collections/ceramic-ware")) {
+            drawerFetches += 1;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                currency: "EUR",
+                total_count: 5,
+                items: [
+                  {
+                    custom_path: "/products/steel-mug",
+                    title_i18n: { de: "Stahlbecher", en: "Steel Mug" },
+                    brand: "Nordic Studio",
+                    primary_image: { fallback_url: "/media/mug-thumb.webp" },
+                    variants: [{ price_minor: 2400, currency: "EUR", stock_status: "in_stock" }],
+                  },
+                  {
+                    custom_path: "/products/locked-item",
+                    title_i18n: { en: "Secret Item" },
+                    is_locked_private: true,
+                    variants: [{ price_minor: 9900, currency: "EUR", stock_status: "in_stock" }],
+                  },
+                  {
+                    custom_path: "/products/sold-out-cup",
+                    title_i18n: { en: "Clay Cup" },
+                    brand: "Atelier",
+                    variants: [{ price_minor: 1800, currency: "EUR", stock_status: "out_of_stock" }],
+                  },
+                ],
+              }),
+            };
+          }
+          throw new Error("unexpected fetch in 24g: " + href);
+        },
+      });
+      env.document.documentElement.setAttribute("lang", "de");
+      env.parseSimpleHtmlInto(
+        env.document.body,
+        '<script id="sovret-i18n" type="application/json">{"live.review_published":"Review published!","live.review_submitting":"Submitting...","live.out_of_stock":"Out of Stock","live.search_view_all":"View all ({count})"}</script>' +
+          '<form id="rev-form" data-sovret-review-form>' +
+          '  <input name="token_wire" value="test-tok-1">' +
+          '  <input name="rating" value="4">' +
+          '  <input name="display_alias" value="Ada">' +
+          '  <input name="title" value="Solid build">' +
+          '  <textarea name="body">Keeps coffee hot for hours.</textarea>' +
+          '  <span id="rev-status" data-sovret-review-status></span>' +
+          '  <button type="submit">Post review</button>' +
+          '</form>' +
+          '<nav id="sovret-mobile-nav" data-locale-prefix="/de" data-view-all-label="Explore">' +
+          '  <button id="drawer-cat-btn" type="button" data-sovret-drawer-cat="ceramic-ware" data-drawer-label="Ceramics" aria-expanded="false">Ceramics</button>' +
+          '  <div id="sovret-drawer-subpanel" hidden>' +
+          '    <a id="sovret-drawer-sub-cta" href="#"></a>' +
+          '    <div id="sovret-drawer-sub-list"></div>' +
+          '  </div>' +
+          '</nav>',
+      );
+      env.evalScript(jsFiles.datastar);
+      env.evalScript(jsFiles.live);
+
+      // Submit verified review form -> must POST with parsed rating (4) and update status (no TDZ ReferenceError)
+      const revForm = env.document.getElementById("rev-form");
+      revForm.querySelector('textarea[name="body"]').value = "Keeps coffee hot for hours.";
+      await revForm.dispatchAsync({ type: "submit", bubbles: true, preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(reviewPayloads.length, 1, "24g: review form submission MUST POST to /api/v1/store/reviews");
+      assert.deepEqual(reviewPayloads[0], {
+        token_wire: "test-tok-1",
+        rating: 4,
+        display_alias: "Ada",
+        title: "Solid build",
+        body: "Keeps coffee hot for hours.",
+      });
+      assert.equal(
+        env.document.getElementById("rev-status").textContent,
+        "Review published!",
+        "24g: review status MUST update to published message after submission",
+      );
+
+      // Click drawer category -> must fetch collection, invoke pickI18n without TypeError, and render cards
+      const catBtn = env.document.getElementById("drawer-cat-btn");
+      await catBtn.dispatchAsync({ type: "click", bubbles: true, button: 0, preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(drawerFetches, 1, "24g: clicking [data-sovret-drawer-cat] MUST fetch collection preview");
+      const subList = env.document.getElementById("sovret-drawer-sub-list");
+      const cards = subList.querySelectorAll("a.sv-drawer-prod-card");
+      assert.equal(cards.length, 2, "24g: drawer subpanel MUST render 2 visible product cards (filtering locked private items)");
+      assert.equal(cards[0].getAttribute("href"), "/de/products/steel-mug?store=demo");
+      assert.equal(cards[0].querySelector(".sv-drawer-prod-title").textContent, "Stahlbecher", "24g: drawer card MUST localize title_i18n via pickI18n");
+      assert.match(cards[0].querySelector(".sv-drawer-prod-sub").textContent, /Nordic Studio/);
+      assert.equal(cards[1].querySelector(".sv-drawer-prod-title").textContent, "Clay Cup");
+      assert.match(cards[1].querySelector(".sv-drawer-prod-sub").textContent, /Out of Stock/);
+      assert.equal(subList.querySelectorAll(".sv-drawer-prod-skel").length, 0, "24g: loading skeletons MUST be replaced once items render");
+      const moreLink = subList.querySelector("a.sv-drawer-sub-more");
+      assert.ok(moreLink, "24g: View all link MUST render when total_count > rendered items");
+      assert.equal(moreLink.textContent, "View all (5)");
+    }
+  }
+
   process.stdout.write(
     JSON.stringify({
       ok: true,

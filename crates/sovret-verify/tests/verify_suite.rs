@@ -4223,6 +4223,17 @@ fn wave5_security_remediation_f19_f21_f54() -> Result<(), Box<dyn std::error::Er
             "{name} must enforce checked-in storefront-js/sovret_crypto_wasm.js parity"
         );
     }
+    assert!(
+        build_sh.contains("harden-wasm-js.sh")
+            && build_sh.contains("zeroAndFreeWasm0")
+            && build_sh.contains("\"protocol_info\"")
+            && !build_sh.contains("\"protocol_info_json\""),
+        "build-wasm-deterministic.sh must enforce harden-wasm-js.sh, zeroAndFreeWasm0, and protocol_info"
+    );
+    assert!(
+        ci_wf.contains("harden-wasm-js.sh") && ci_wf.contains("zeroAndFreeWasm0"),
+        "ci.yml must enforce harden-wasm-js.sh and zeroAndFreeWasm0 parity"
+    );
 
     // Extracted pre-sign script in release-wasm.yml MUST reject dist/sovret_crypto_wasm.js containing admin-tools exports!
     let marker = "- name: Verify downloaded dist artifacts against release-manifest.json before signing\n        run: |\n";

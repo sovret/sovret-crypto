@@ -40,7 +40,8 @@ RUN set -eu; \
     wasm-opt --version
 
 COPY scripts/build-wasm-deterministic.sh /usr/local/bin/build-wasm-deterministic.sh
-RUN chmod 0755 /usr/local/bin/build-wasm-deterministic.sh
+COPY scripts/harden-wasm-js.sh /usr/local/bin/harden-wasm-js.sh
+RUN chmod 0755 /usr/local/bin/build-wasm-deterministic.sh /usr/local/bin/harden-wasm-js.sh
 
 USER builder
 ENTRYPOINT ["/usr/local/bin/build-wasm-deterministic.sh"]
